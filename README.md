@@ -1,8 +1,7 @@
 # Hawkeye
 
-Final year project — detecting a football (and later a sliotar) with a camera + YOLOv8.
-
-Works with an Arducam UC-844 USB camera on Mac, Windows, or Raspberry Pi (OpenCV, not Picamera2).
+Final year project — stereo goal-line system for a football (sliotar later).
+Arducam UC-844 USB cameras + YOLOv8, OpenCV (Mac / Windows / Raspberry Pi).
 
 ## Setup
 
@@ -16,108 +15,71 @@ source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-On Pi you might also need:
+Copy `models/football_yolov8n.pt` onto the machine if you already trained.
+
+## Main app
 
 ```bash
-sudo apt install -y python3-venv python3-pip libgl1 libglib2.0-0
+python hawkeye.py              # auto-finds two cameras
+python hawkeye.py --list       # probe indexes
+python hawkeye.py --left 2 --right 1   # optional override
 ```
 
-Copy `models/football_yolov8n.pt` onto the machine if you already trained (do not retrain just to move).
+Camera pick order: CLI → last saved pair → first two devices that open.
 
-## Scripts
+### Flow
 
-**Record video (pitch / outdoor)**
+1. **Align** — guided 4-click far-post calibrate (auto-saves `exports/stereo/plane.json`)
+2. **Play (event pipeline)** — Pi-efficient:
+   - **WATCH** — motion only + pre-roll buffer (no YOLO)
+   - **CHECK** — YOLO only after motion
+   - **REC** — record clip until ball leaves both cams
+   - **Decide** — background thread → **GOAL / WIDE / NO CROSS** (plane crossing)
+   - **RESULT / REPLAY** — GOAL/WIDE auto-replays; **Space** pauses; **Enter** = watch again
+
+### Pi-friendly flags
+
+Defaults are already Pi-oriented:
 
 ```bash
-python capture/record_video.py
+python hawkeye.py --left 2 --right 1 --imgsz 320 --buffer-scale 0.5
+python hawkeye.py --left 2 --right 1 --crop          # optional heavier motion-crop YOLO
+python hawkeye.py --left 2 --right 1 --no-ae
 ```
 
-- R = start/stop recording → `dataset/football/videos/`
-- Q = quit
-- Exposure auto-adjusts from scene brightness
+| Flag | Default | Role |
+|------|---------|------|
+| `--imgsz` | `320` | YOLO input size |
+| `--buffer-scale` | `0.5` | Downscale recorded frames |
+| `--pre-roll` | `1.2` | Seconds kept before ball confirm |
+| `--lost-s` | `0.8` | Both cams miss ball → end REC |
+| `--confirm-s` | `1.4` | Motion without ball → back to WATCH |
+| `--crop` | off | Motion-crop YOLO (more CPU) |
 
-**Review a video and save ball frames by hand**
+Events save under `exports/stereo/events/` (MP4 + JSON).
 
-```bash
-python capture/review_video.py dataset/football/videos/football_000003.mp4
-```
+Edit rig geometry in `hawkeye/stereo_config.py` when the mount changes.
 
-- SPACE = save frame → `dataset/football/raw/`
-- A / D = back / forward 3 seconds
-- P = pause | Q = quit
+## Layout
 
-**Auto-extract every Nth frame from all videos**
+| Folder | Purpose |
+|--------|---------|
+| `hawkeye/` | Product code — live app, event pipeline, stereo, UI |
+| `tools/` | Technique tests & offline utilities |
+| `training/` | Model training |
+| `dataset/` | Images / videos / YOLO export |
+| `models/` | Weights |
+| `exports/` | Plane JSON, event clips, recordings |
 
-```bash
-python capture/extract_frames.py
-python capture/extract_frames.py --every 8
-```
-
-**Still capture (SPACE to save)**
-
-```bash
-python capture/capture_images.py
-```
-
-**Live detect with your trained model**
+## Tools (optional)
 
 ```bash
-python capture/test_detect.py
-```
-
-- Loads `models/football_yolov8n.pt`
-- Draws a box on the ball
-- Saves every frame with a ball to `dataset/football/detections/`
-- Q = quit
-
-**Detect + track path (Phase 1 — single camera)**
-
-```bash
-python capture/track_video.py dataset/football/videos/football_000003.mp4
-python capture/track_video.py dataset/football/videos/football_000003.mp4 --save-video
-python capture/track_video.py --camera
-```
-
-Uses **YOLO + ByteTrack** (built into Ultralytics). Draws a trail, speed (px/s), and direction. Saves path CSV to `exports/football/paths/`. Annotated video (optional) → `exports/football/tracked/`.
-
-If the wrong camera opens, use `--camera-index 1` (track) or change `CAMERA_INDEX` in `test_detect.py`.
-
-**Train (after Roboflow YOLOv8 export is in `dataset/football/yolo/`)**
-
-```bash
+python tools/record_video.py
+python tools/review_video.py dataset/football/videos/football_000003.mp4
+python tools/extract_frames.py
+python tools/test_detect.py
+python tools/track_video.py dataset/football/videos/football_000003.mp4
+python tools/stereo_record.py --left 0 --right 1
+python tools/plane_overlay.py --left 0 --right 1
 python training/train_football.py
 ```
-
-Best weights → `models/football_yolov8n.pt`
-
-## Folders
-
-- `capture/` — camera + detection scripts
-- `dataset/football/raw/` — hand-picked / extracted stills
-- `dataset/football/videos/` — recorded clips
-- `dataset/football/yolo/` — labeled Roboflow export (train/valid)
-- `dataset/football/detections/` — frames saved when live detect sees a ball
-- `exports/football/tracked/` — annotated videos with ball trail
-- `exports/football/paths/` — CSV path data (frame, time, x, y)
-- `dataset/sliotar/` — for later
-- `training/` / `models/` / `exports/` — training output
-
-## Data collection (what goes where)
-
-| Goal | What to collect | Where it goes | Then |
-|------|-----------------|---------------|------|
-| **Train detector** | Ball in frame (still + moving) | `dataset/football/raw/` via review/capture | Label in Roboflow → export to `dataset/football/yolo/` → retrain |
-| **Hard negatives** | Heads, cups, empty pitch — **no box** | Same Roboflow project, upload, leave unlabeled | Retrain — reduces false positives |
-| **Test tracking** | Clips with ball crossing the frame | `dataset/football/videos/` | Run `track_video.py` on them |
-| **More moving ball** | Kicks, rolls, far + close | Record → review video → save key frames **and** keep full videos for tracking | Both labeling and `track_video.py` |
-
-You do **not** need 1000 images. Aim for ~200–400 labeled ball images + ~50–100 negatives, plus a few good pitch videos for tracking tests.
-
-Tracking quality depends on detection — improve the model first if the trail keeps breaking.
-
-## Next steps
-
-1. Improve dataset (negatives + varied ball shots) and retrain
-2. Run `track_video.py` on your pitch videos; tune `CONFIDENCE` in `track_video.py`
-3. Same pipeline for sliotar later
-4. Phase 2: camera calibration + ground plane; Phase 3: second camera + 3D
