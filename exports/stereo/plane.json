@@ -1,6 +1,6 @@
 {
   "baseline_m": 1.0,
-  "cam_behind_post_m": 0.1,
+  "cam_behind_post_m": 0.05,
   "h_angle_deg": 90.0,
   "h_left_deg": 90.0,
   "h_right_deg": -90.0,
@@ -23,14 +23,14 @@
   ],
   "overlay_snap_right": [
     [
-      0.9948608204784368,
-      -0.10125190307827074,
-      100.3896754972192
+      0.9935830097461106,
+      -0.11310527283845087,
+      103.2782473305603
     ],
     [
-      0.10125190307827074,
-      0.9948608204784368,
-      -26.838094171331363
+      0.11310527283845087,
+      0.9935830097461106,
+      -29.178660073047865
     ]
   ],
   "extend_up_m": 4.0,
@@ -39,6 +39,8 @@
   "image_height": 640,
   "cameras_sideways": true,
   "rotate_deg": 90,
+  "left_index": null,
+  "right_index": null,
   "plane": {
     "origin": "midpoint of crossbar on the goal plane",
     "equation": "Z = 0 (goal plane / posts / crossbar)",
@@ -61,12 +63,12 @@
     ],
     "far_right": [
       [
-        337,
-        612
+        332,
+        629
       ],
       [
-        338,
-        327
+        337,
+        305
       ]
     ],
     "near_left": [],

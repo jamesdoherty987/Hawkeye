@@ -524,6 +524,29 @@ def draw_line_world(
         cv2.line(img, pts[i], pts[i + 1], color, thickness, cv2.LINE_AA)
 
 
+def draw_post_through_clicks(
+    img: np.ndarray,
+    bot: tuple[float, float] | tuple[int, int],
+    top: tuple[float, float] | tuple[int, int],
+    color: tuple[int, int, int] = COL_POST,
+    thickness: int = 3,
+    extend: float = 0.45,
+) -> None:
+    """Draw the upright exactly on the BOT→TOP click line (extends past both ends)."""
+    b = np.array(bot, dtype=np.float64)
+    t = np.array(top, dtype=np.float64)
+    d = t - b
+    n = float(np.linalg.norm(d))
+    if n < 2.0:
+        return
+    u = d / n
+    a = b - extend * n * u
+    c = t + extend * n * u
+    p0 = (int(round(a[0])), int(round(a[1])))
+    p1 = (int(round(c[0])), int(round(c[1])))
+    cv2.line(img, p0, p1, color, thickness, cv2.LINE_AA)
+
+
 def draw_goal_plane(
     img: np.ndarray,
     P: np.ndarray,
@@ -538,43 +561,65 @@ def draw_goal_plane(
     y_vis_min: float = 0.0,
     affine: np.ndarray | None = None,
     compact: bool = False,
+    posts_only: bool = False,
+    pin_uv: tuple[tuple[float, float], tuple[float, float]] | None = None,
+    pin_post_x: float | None = None,
 ) -> None:
-    """Draw posts, orange crossbar at Y=0, and grid. Optional 2D snap affine."""
+    """Draw posts, orange crossbar at Y=0, and grid. Optional 2D snap affine.
+
+    posts_only: bar + two posts only (fast path for WATCH / Pi).
+    compact: light grid. full: denser grid + optional labels.
+    pin_uv / pin_post_x: draw that upright exactly through BOT→TOP clicks.
+    """
     half = baseline_m / 2.0
     y1 = max(0.4, float(extend_up_m))
-    if compact:
-        grid_nx, grid_ny = 3, 4
+    seg = 6 if posts_only else (8 if compact else 16)
+    thick = 2 if (compact or posts_only) else 3
 
     # Orange = real crossbar (Y = 0). Yellow posts run from the bar upward.
     draw_line_world(
         img, P, np.array([-half, 0.0, 0.0]), np.array([half, 0.0, 0.0]),
-        COL_BAR, 3 if not compact else 2, affine=affine,
+        COL_BAR, thick, n_seg=seg, affine=affine,
     )
-    draw_line_world(
-        img, P, np.array([-half, 0.0, 0.0]), np.array([-half, y1, 0.0]),
-        COL_POST, 3, affine=affine,
-    )
-    draw_line_world(
-        img, P, np.array([half, 0.0, 0.0]), np.array([half, y1, 0.0]),
-        COL_POST, 3, affine=affine,
-    )
+
+    def _draw_post(px: float) -> None:
+        if (
+            pin_uv is not None
+            and pin_post_x is not None
+            and abs(float(px) - float(pin_post_x)) < 1e-6
+        ):
+            draw_post_through_clicks(img, pin_uv[0], pin_uv[1], COL_POST, thick)
+            return
+        draw_line_world(
+            img, P, np.array([px, 0.0, 0.0]), np.array([px, y1, 0.0]),
+            COL_POST, thick, n_seg=seg, affine=affine,
+        )
+
+    _draw_post(-half)
+    _draw_post(+half)
+    if posts_only:
+        return
+
+    if compact:
+        grid_nx, grid_ny = 3, 4
+
     if not compact:
         draw_line_world(
             img, P, np.array([-half, y1, 0.0]), np.array([half, y1, 0.0]),
-            COL_GRID, 1, affine=affine,
+            COL_GRID, 1, n_seg=seg, affine=affine,
         )
 
     for i in range(grid_nx + 1):
         x = -half + (baseline_m * i / grid_nx)
         a = np.array([x, 0.0, 0.0])
         b = np.array([x, y1, 0.0])
-        draw_line_world(img, P, a, b, COL_GRID, 1, n_seg=12 if compact else 16, affine=affine)
+        draw_line_world(img, P, a, b, COL_GRID, 1, n_seg=seg, affine=affine)
 
     for j in range(1, grid_ny + 1):
         y = y1 * j / grid_ny
         a = np.array([-half, y, 0.0])
         b = np.array([half, y, 0.0])
-        draw_line_world(img, P, a, b, COL_GRID, 1, n_seg=12 if compact else 16, affine=affine)
+        draw_line_world(img, P, a, b, COL_GRID, 1, n_seg=seg, affine=affine)
 
     if compact:
         return
@@ -597,6 +642,55 @@ def draw_goal_plane(
     ]
     for name, xyz in landmarks:
         label_world_point(img, P, xyz, pos_l, pos_r, name, which_cam, affine)
+
+
+def stamp_plane_overlay(frame: np.ndarray, overlay: np.ndarray) -> None:
+    """Copy non-black overlay pixels onto frame (cached plane draw)."""
+    if overlay.shape[:2] != frame.shape[:2]:
+        return
+    mask = overlay.any(axis=2)
+    frame[mask] = overlay[mask]
+
+
+def nudge_affine(
+    affine: np.ndarray | None,
+    dx: float,
+    dy: float,
+) -> np.ndarray:
+    """Translate a 2×3 overlay snap (or create identity+offset)."""
+    if affine is None:
+        return np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float64)
+    out = np.asarray(affine, dtype=np.float64).copy()
+    out[0, 2] += float(dx)
+    out[1, 2] += float(dy)
+    return out
+
+
+def build_plane_overlay(
+    shape_hw: tuple[int, int],
+    P: np.ndarray,
+    baseline_m: float,
+    extend_up_m: float,
+    pos_l: np.ndarray,
+    pos_r: np.ndarray,
+    which_cam: str,
+    *,
+    affine: np.ndarray | None = None,
+    compact: bool = False,
+    posts_only: bool = False,
+    pin_uv: tuple[tuple[float, float], tuple[float, float]] | None = None,
+    pin_post_x: float | None = None,
+) -> np.ndarray:
+    """Rasterize goal plane once; stamp each frame with stamp_plane_overlay."""
+    h, w = shape_hw
+    overlay = np.zeros((h, w, 3), dtype=np.uint8)
+    draw_goal_plane(
+        overlay, P, baseline_m, extend_up_m, pos_l, pos_r, which_cam,
+        show_point_labels=False, affine=affine,
+        compact=compact, posts_only=posts_only,
+        pin_uv=pin_uv, pin_post_x=pin_post_x,
+    )
+    return overlay
 
 
 def fit_height(img: np.ndarray, target_h: int) -> np.ndarray:
@@ -642,10 +736,16 @@ def window_client_size() -> tuple[int, int] | None:
     return None
 
 
-def letterbox(img: np.ndarray, win_w: int, win_h: int) -> tuple[np.ndarray, int, int, int, int]:
+def letterbox(
+    img: np.ndarray,
+    win_w: int,
+    win_h: int,
+    canvas: np.ndarray | None = None,
+) -> tuple[np.ndarray, int, int, int, int]:
     """
     Fit the whole image into the window with black bars. No crop, no stretch.
     Returns (canvas, x0, y0, content_w, content_h).
+    Pass a reused `canvas` to avoid reallocating every frame.
     """
     ih, iw = img.shape[:2]
     if win_w <= 0 or win_h <= 0 or iw <= 0 or ih <= 0:
@@ -656,9 +756,18 @@ def letterbox(img: np.ndarray, win_w: int, win_h: int) -> tuple[np.ndarray, int,
     if (nw, nh) == (iw, ih):
         resized = img
     else:
-        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+        # NEAREST is much cheaper for UI preview; quality is fine at this size
+        interp = cv2.INTER_NEAREST if scale < 1.0 else cv2.INTER_LINEAR
         resized = cv2.resize(img, (nw, nh), interpolation=interp)
-    canvas = np.zeros((win_h, win_w, 3), dtype=img.dtype)
+    if (
+        canvas is None
+        or canvas.shape[0] != win_h
+        or canvas.shape[1] != win_w
+        or canvas.dtype != img.dtype
+    ):
+        canvas = np.zeros((win_h, win_w, 3), dtype=img.dtype)
+    else:
+        canvas[:] = 0
     x0 = (win_w - nw) // 2
     y0 = (win_h - nh) // 2
     canvas[y0:y0 + nh, x0:x0 + nw] = resized
@@ -973,72 +1082,142 @@ def plane_side_label(z: float, eps: float = PLANE_CROSS_M) -> str:
     return "on-plane"
 
 
+def _project_post_uv(
+    P: np.ndarray,
+    post_x: float,
+    y: float,
+) -> np.ndarray | None:
+    cand = project_world(P, np.array([post_x, y, 0.0], dtype=np.float64))
+    if cand is None:
+        return None
+    if not all(math.isfinite(v) for v in cand):
+        return None
+    if max(abs(cand[0]), abs(cand[1])) > 1e5:
+        return None
+    return np.array(cand, dtype=np.float64)
+
+
+def _ordered_bot_top(
+    pts: list[tuple[int, int]],
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """BOT = lower on the image (larger v), TOP = higher (smaller v)."""
+    if len(pts) < 2:
+        return None
+    a = np.array(pts[0], dtype=np.float64)
+    b = np.array(pts[1], dtype=np.float64)
+    if float(np.linalg.norm(b - a)) < 4.0:
+        return None
+    # Image Y grows downward — bottom of post has the larger v.
+    if a[1] >= b[1]:
+        return a, b
+    return b, a
+
+
+def _pick_post_x(
+    P: np.ndarray,
+    bot: np.ndarray,
+    top: np.ndarray,
+    half: float,
+    y0: float,
+    y1: float,
+    preferred: float | None = None,
+) -> float:
+    """Choose ±half whose projection is closest to the click segment."""
+    mid = 0.5 * (bot + top)
+    y_mid = 0.5 * (y0 + y1)
+    candidates = [half, -half]
+    if preferred is not None:
+        candidates = [preferred] + [c for c in candidates if abs(c - preferred) > 1e-9]
+
+    best_x = candidates[0]
+    best_d = float("inf")
+    for px in candidates:
+        cand = _project_post_uv(P, px, y_mid)
+        if cand is None:
+            cand = _project_post_uv(P, px, y1)
+        if cand is None:
+            continue
+        d = float(np.linalg.norm(cand - mid))
+        if d < best_d:
+            best_d = d
+            best_x = px
+    return float(best_x)
+
+
 def overlay_snap_to_clicks(
     P: np.ndarray,
     pts: list[tuple[int, int]],
     post_x: float,
     y0: float,
     y1: float,
-) -> tuple[np.ndarray | None, float, str]:
+) -> tuple[np.ndarray | None, float, str, float | None]:
     """
-    Keep the default 3D plane. Slide/rotate the whole overlay in the image
-    so the yellow far post lies on BOT→TOP. Orange bar and grid move with it.
-    Returns (2x3 affine, mean pixel shift, note).
+    2D post alignment: map the theoretical upright onto your BOT→TOP clicks
+    exactly (similarity = scale + rotate + translate).
+
+    Click order does not matter (image-Y decides BOT vs TOP). The closer of
+    ±post is used if the preferred post_x is a poor match.
+
+    Returns (2x3 affine, mean endpoint error px, note, pinned_post_x).
     """
-    if len(pts) < 2:
-        return None, -1.0, "need BOTTOM then TOP"
-    bot = np.array(pts[0], dtype=np.float64)
-    top = np.array(pts[1], dtype=np.float64)
+    ordered = _ordered_bot_top(pts)
+    if ordered is None:
+        return None, -1.0, "need BOTTOM and TOP clicks", None
+    bot, top = ordered
     dst = top - bot
-    if float(np.linalg.norm(dst)) < 4.0:
-        return None, -1.0, "BOT and TOP are too close"
+    dst_len = float(np.linalg.norm(dst))
+    if dst_len < 4.0:
+        return None, -1.0, "BOT and TOP are too close", None
 
-    uv_hi = project_world(P, np.array([post_x, y1, 0.0], dtype=np.float64))
-    uv_lo = None
-    for y in (y0, y0 + 0.25 * (y1 - y0), 0.5 * (y0 + y1)):
-        cand = project_world(P, np.array([post_x, y, 0.0], dtype=np.float64))
-        if cand is None:
-            continue
-        if not all(math.isfinite(v) for v in cand):
-            continue
-        if max(abs(cand[0]), abs(cand[1])) > 1e5:
-            continue
-        uv_lo = cand
-        break
-    if uv_lo is None or uv_hi is None:
-        return None, -1.0, "far post did not project"
-    if not all(math.isfinite(v) for v in (*uv_lo, *uv_hi)):
-        return None, -1.0, "far post did not project"
-    sa = np.array(uv_lo, dtype=np.float64)
-    sb = np.array(uv_hi, dtype=np.float64)
+    half = abs(float(post_x)) if abs(float(post_x)) > 1e-6 else 0.5
+    post_x = _pick_post_x(P, bot, top, half, y0, y1, preferred=float(post_x))
+
+    # Top of the drawn post (Y = y1). Bottom: first projectable Y from y0 up
+    # (crossbar is often below the FOV — use the lowest visible post point).
+    sb = _project_post_uv(P, post_x, y1)
+    sa = None
+    for t in np.linspace(0.0, 0.85, 18):
+        y = float(y0 + t * (y1 - y0))
+        cand = _project_post_uv(P, post_x, y)
+        if cand is not None:
+            sa = cand
+            break
+    if sa is None or sb is None:
+        return None, -1.0, "far post did not project", None
+
     src = sb - sa
-    if float(np.linalg.norm(src)) < 4.0:
-        return None, -1.0, "far post projection is too short"
+    src_len = float(np.linalg.norm(src))
+    if src_len < 4.0:
+        return None, -1.0, "far post projection is too short", None
+    # Direction should agree after BOT/TOP ordering; flip if needed
     if float(np.dot(src, dst)) <= 0.0:
-        return None, -1.0, "click BOTTOM of the post first, then TOP"
+        bot, top = top, bot
+        dst = top - bot
+        if float(np.dot(src, dst)) <= 0.0:
+            return None, -1.0, "clicks are not along the post", None
 
+    # Similarity: sa → bot, sb → top (exact for both endpoints)
+    scale = dst_len / src_len
     ang = math.atan2(dst[1], dst[0]) - math.atan2(src[1], src[0])
     c, s = math.cos(ang), math.sin(ang)
-    rot = np.array([[c, -s], [s, c]], dtype=np.float64)
-    mid = 0.5 * (sa + sb)
-    sa_r = rot @ (sa - mid) + mid
-    sb_r = rot @ (sb - mid) + mid
-
-    def closest(a: np.ndarray, b: np.ndarray, p: np.ndarray) -> np.ndarray:
-        ab = b - a
-        denom = float(np.dot(ab, ab))
-        t = float(np.dot(p - a, ab)) / denom
-        return a + t * ab
-
-    shift = 0.5 * (
-        (bot - closest(sa_r, sb_r, bot)) + (top - closest(sa_r, sb_r, top))
-    )
-    # x' = rot @ (x - mid) + mid + shift
-    tcol = mid - rot @ mid + shift
+    rot = scale * np.array([[c, -s], [s, c]], dtype=np.float64)
+    tcol = bot - rot @ sa
     affine = np.hstack([rot, tcol.reshape(2, 1)])
-    moved = float(np.linalg.norm(shift))
+
+    def _apply(p: np.ndarray) -> np.ndarray:
+        return rot @ p + tcol
+
+    err = 0.5 * (
+        float(np.linalg.norm(_apply(sa) - bot))
+        + float(np.linalg.norm(_apply(sb) - top))
+    )
     deg = math.degrees(ang)
-    return affine, moved, f"shift {shift[0]:+.0f},{shift[1]:+.0f}px  rot {deg:+.1f}°"
+    return (
+        affine,
+        err,
+        f"pinned to clicks  scale {scale:.2f}×  rot {deg:+.1f}°  err {err:.1f}px",
+        float(post_x),
+    )
 
 
 def reproj_err_px(P: np.ndarray, xyz: np.ndarray, uv: tuple[float, float]) -> float:
@@ -1053,6 +1232,18 @@ def inside_posts(x: float, baseline: float, radius: float = 0.0) -> bool:
     return abs(x) + radius <= baseline / 2.0 + POST_MARGIN_M
 
 
+def outside_posts(x: float, baseline: float, radius: float = 0.0) -> bool:
+    """True if the whole ball is clearly outside the posts."""
+    return abs(x) - radius >= baseline / 2.0 + POST_MARGIN_M
+
+
+def on_post_line(x: float, baseline: float, radius: float = 0.0) -> bool:
+    """Ball overlaps a post line at X=±baseline/2 (skim / directly above post)."""
+    return (not inside_posts(x, baseline, radius)) and (
+        not outside_posts(x, baseline, radius)
+    )
+
+
 def live_ball_call(
     x: float,
     z: float,
@@ -1061,13 +1252,18 @@ def live_ball_call(
 ) -> str:
     """
     Score uses the 3D centre, expanded by ball radius.
-    A 22 cm ball on a 1 m goal is IN only if |X| + 0.11 m ≤ 0.50 m.
+
+    At / through the plane (Z ≤ plane_cross):
+      goal  — whole ball between the posts
+      wide  — whole ball outside
+      post  — ball overlaps a post (directly above / clipping the upright)
     """
-    in_posts = inside_posts(x, baseline, radius)
     if z > PLANE_CROSS_M:
-        return "approaching" if in_posts else "wide_field"
-    if in_posts:
+        return "approaching" if inside_posts(x, baseline, radius) else "wide_field"
+    if inside_posts(x, baseline, radius):
         return "goal"
+    if on_post_line(x, baseline, radius):
+        return "post"
     return "wide"
 
 
@@ -1077,7 +1273,7 @@ def update_call_latch(
     now: float,
     state: dict,
 ) -> str:
-    """Latch GOAL/WIDE briefly after a crossing, but never if the ball is gone or 1-cam."""
+    """Latch GOAL/WIDE/POST briefly after a crossing, but never if 1-cam/gone."""
     if call in ("none", "one", "reject"):
         if call == "none":
             state["prev_z"] = None
@@ -1085,26 +1281,30 @@ def update_call_latch(
         return call
 
     prev_z = state.get("prev_z")
+    decisive = ("goal", "wide", "post")
     if (
         z is not None
         and prev_z is not None
         and prev_z > PLANE_CROSS_M
         and z <= PLANE_CROSS_M
-        and call in ("goal", "wide")
+        and call in decisive
     ):
         state["latch"] = call
         state["latch_until"] = now + CALL_LATCH_S
         print(f"  Plane crossed → {call.upper()}")
     state["prev_z"] = z
 
-    # A later WIDE reading must not keep a stale GOAL flash
+    # Priority if readings fight: WIDE > POST > GOAL (never keep a stale GOAL)
     if call == "wide":
         state["latch"] = "wide"
         return "wide"
+    if call == "post":
+        state["latch"] = "post"
+        return "post"
 
     latch = state.get("latch")
     until = float(state.get("latch_until") or 0.0)
-    if latch in ("goal", "wide") and now < until:
+    if latch in decisive and now < until:
         return latch
     return call
 
@@ -1117,6 +1317,8 @@ def call_style(call: str) -> tuple[tuple[int, int, int], str, bool]:
         return COL_CALL_BLUE, "WIDE", True
     if call == "goal":
         return COL_CALL_GREEN, "GOAL", False
+    if call == "post":
+        return COL_CALL_BLUE, "ON POST", False
     if call == "wide":
         return COL_CALL_RED, "WIDE", False
     return (80, 80, 80), "", False
@@ -1748,7 +1950,7 @@ def main() -> int:
                                 n = clicks.add("L", (x, y))
                                 if clicks.mode == "far" and n >= 2:
                                     half = baseline / 2.0
-                                    aff, _moved, note = overlay_snap_to_clicks(
+                                    aff, _moved, note, _px = overlay_snap_to_clicks(
                                         P1, clicks.far_l, +half, 0.0, extend_up,
                                     )
                                     if aff is None:
@@ -1764,7 +1966,7 @@ def main() -> int:
                                 n = clicks.add("R", (x, y))
                                 if clicks.mode == "far" and n >= 2:
                                     half = baseline / 2.0
-                                    aff, _moved, note = overlay_snap_to_clicks(
+                                    aff, _moved, note, _px = overlay_snap_to_clicks(
                                         P2, clicks.far_r, -half, 0.0, extend_up,
                                     )
                                     if aff is None:
@@ -1835,7 +2037,7 @@ def main() -> int:
                 half = baseline / 2.0
                 did = False
                 if len(clicks.far_l) >= 2:
-                    aff, _moved, note = overlay_snap_to_clicks(
+                    aff, _moved, note, _px = overlay_snap_to_clicks(
                         P1, clicks.far_l, +half, 0.0, extend_up,
                     )
                     if aff is None:
@@ -1845,7 +2047,7 @@ def main() -> int:
                         print(f"  Left overlay moved with yellow post  {note}")
                     did = True
                 if len(clicks.far_r) >= 2:
-                    aff, _moved, note = overlay_snap_to_clicks(
+                    aff, _moved, note, _px = overlay_snap_to_clicks(
                         P2, clicks.far_r, -half, 0.0, extend_up,
                     )
                     if aff is None:
@@ -1900,10 +2102,7 @@ def main() -> int:
                     h_right = float(data.get("h_right_deg", -abs(h_left)))
                     v_angle = float(data.get("v_angle_deg", v_angle))
                     extend_up = float(data.get("extend_up_m", extend_up))
-                    behind = float(data.get("cam_behind_post_m", behind))
-                    xyz_l, xyz_r = cfg.camera_positions(baseline, behind)
-                    pos_l = np.array(xyz_l)
-                    pos_r = np.array(xyz_r)
+                    # behind_m stays from CLI/config — load only post snaps / angles
                     rd = int(data.get("rotate_deg", rotate_deg))
                     if rd in (0, 90, 270) and rd != rotate_deg:
                         rotate_deg = rd
@@ -1918,7 +2117,7 @@ def main() -> int:
                     snap_r = None if sr is None else np.array(sr, dtype=np.float64)
                     print(
                         f"  Loaded {PLANE_PATH}  HL={h_left:.1f} HR={h_right:.1f} "
-                        f"V={v_angle:.1f}  behind={behind:.3f} m  {rotate_label(rotate_deg)}"
+                        f"V={v_angle:.1f}  behind={behind:.3f} m (config)  {rotate_label(rotate_deg)}"
                     )
 
     except RuntimeError as e:

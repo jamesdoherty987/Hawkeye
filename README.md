@@ -17,15 +17,47 @@ pip install -r requirements.txt
 
 Copy `models/football_yolov8n.pt` onto the machine if you already trained.
 
-## Main app
+## Main app — three ways to run
+
+### 1) Local live (cams on this machine)
 
 ```bash
-python hawkeye.py              # auto-finds two cameras
-python hawkeye.py --list       # probe indexes
-python hawkeye.py --left 2 --right 1   # optional override
+python hawkeye.py              # start screen → auto-finds two cameras
+python hawkeye.py --gaa-goal   # 6.5 m GAA posts, behind 5 cm
+python hawkeye.py --list
+python hawkeye.py --left 2 --right 1
+python hawkeye.py --fast
 ```
 
-Camera pick order: CLI → last saved pair → first two devices that open.
+Motion → YOLO → decide all happen on this PC.
+
+### 2) Offline video pair (no cameras)
+
+```bash
+python hawkeye.py --video-left exports/stereo/pairs/pair_…_left.mp4 --video-right exports/stereo/pairs/pair_…_right.mp4
+```
+
+### 3) Pi → laptop (Ethernet)
+
+Pi watches cams and saves a short clip when something moves. Laptop runs YOLO and shows GOAL/WIDE.
+
+```bash
+# Both use the same shared folder (default: exports/stereo/pi_events)
+
+# On the Pi:
+python -m hawkeye.edge
+python -m hawkeye.edge --out /mnt/share/pi_events --preview
+
+# On the laptop:
+python hawkeye.py --from-pi
+python hawkeye.py --from-pi /mnt/share/pi_events --gaa-goal
+```
+
+### Config (`hawkeye.toml`)
+
+Edit **`hawkeye.toml`** for rig geometry (`gaa_goal`, baseline, behind), FOV, YOLO, motion, etc. Alignment snaps save to `exports/stereo/plane.json`. CLI overrides toml.
+
+Camera pick order (local live): CLI → last saved pair → first two devices that open.
 
 ### Flow
 
@@ -42,23 +74,29 @@ Camera pick order: CLI → last saved pair → first two devices that open.
 Defaults are already Pi-oriented:
 
 ```bash
-python hawkeye.py --left 2 --right 1 --imgsz 320 --buffer-scale 0.5
+python hawkeye.py --left 2 --right 1 --imgsz 256 --buffer-scale 0.5
 python hawkeye.py --left 2 --right 1 --crop          # optional heavier motion-crop YOLO
 python hawkeye.py --left 2 --right 1 --no-ae
 ```
 
 | Flag | Default | Role |
 |------|---------|------|
-| `--imgsz` | `320` | YOLO input size |
+| `--imgsz` | `256` | YOLO input size |
 | `--buffer-scale` | `0.5` | Downscale recorded frames |
 | `--pre-roll` | `1.2` | Seconds kept before ball confirm |
 | `--lost-s` | `0.8` | Both cams miss ball → end REC |
 | `--confirm-s` | `1.4` | Motion without ball → back to WATCH |
 | `--crop` | off | Motion-crop YOLO (more CPU) |
 
-Events save under `exports/stereo/events/` (MP4 + JSON).
+Call results also save under `exports/stereo/events/`. Pi clips land in `exports/stereo/pi_events/`.
 
-Edit rig geometry in `hawkeye/stereo_config.py` when the mount changes.
+### Pi → laptop checklist
+
+1. Share one folder both can see (Ethernet SMB/NFS), or use the repo’s `exports/stereo/pi_events`.
+2. Pi: `python -m hawkeye.edge` (or `--out` that shared folder).
+3. Laptop: `python hawkeye.py --from-pi` (same folder; add `--gaa-goal` for a full GAA goal).
+4. Align once if needed (first clip can open Align).
+5. If a clip gets stuck: delete `CLAIMED` or `FAILED` inside that event folder to retry.
 
 ## Layout
 

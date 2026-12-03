@@ -1,52 +1,76 @@
 """
-Premium broadcast-style HUD for Hawkeye live.
+Polished Hawkeye UI — start screen + live chrome.
 
-Dark charcoal panels, lime/amber accents, clear hierarchy — easy to scan
-on a pitch laptop without covering the ball.
+Clean dark surfaces, soft accent, clear hierarchy. Designed for a
+laptop pitch session: readable at a glance, minimal clutter on the ball.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
 
 # ── Palette (BGR) ────────────────────────────────────────────────────────────
-BG = (16, 18, 22)
-BG_SOFT = (28, 30, 36)
-LINE = (48, 52, 60)
-TEXT = (245, 245, 245)
-MUTED = (160, 165, 175)
-ACCENT = (90, 200, 255)       # amber/sky — setup & align
-PLAY = (110, 230, 150)        # lime — live
-REPLAY = (100, 170, 255)      # warm — replay
-OK = (90, 210, 130)
-WARN = (80, 160, 255)
-BAD = (70, 70, 255)
-GOAL = (70, 230, 120)
-WIDE = (60, 60, 255)
+BG = (18, 18, 20)
+BG_ELEV = (28, 28, 32)
+BG_SOFT = (36, 36, 42)
+LINE = (52, 54, 60)
+LINE_SOFT = (42, 44, 50)
+TEXT = (242, 242, 245)
+MUTED = (150, 154, 162)
+FAINT = (100, 104, 112)
+ACCENT = (210, 170, 70)       # soft steel-blue — brand / setup
+PLAY = (130, 210, 140)        # mint — live
+REPLAY = (200, 160, 90)       # cool — replay
+OK = (120, 200, 140)
+WARN = (80, 170, 240)
+BAD = (70, 70, 240)
+GOAL = (90, 220, 130)
+WIDE = (70, 70, 240)
 
 
-def _fill_round(img: np.ndarray, x1: int, y1: int, x2: int, y2: int,
-                color: tuple[int, int, int], radius: int = 10, alpha: float = 0.88) -> None:
-    """Soft rounded panel (approx with filled rect + corner circles)."""
+def _clamp(v: int, lo: int, hi: int) -> int:
+    return max(lo, min(hi, v))
+
+
+def _fill_round(
+    img: np.ndarray,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    color: tuple[int, int, int],
+    radius: int = 10,
+    alpha: float = 0.92,
+) -> None:
+    """Alpha panel — blends only the ROI (full-frame copy was a major FPS hit)."""
     h, w = img.shape[:2]
-    x1, y1 = max(0, x1), max(0, y1)
-    x2, y2 = min(w - 1, x2), min(h - 1, y2)
+    x1, y1 = _clamp(x1, 0, w - 1), _clamp(y1, 0, h - 1)
+    x2, y2 = _clamp(x2, 0, w - 1), _clamp(y2, 0, h - 1)
     if x2 <= x1 or y2 <= y1:
         return
-    overlay = img.copy()
-    r = max(1, min(radius, (x2 - x1) // 2, (y2 - y1) // 2))
-    cv2.rectangle(overlay, (x1 + r, y1), (x2 - r, y2), color, -1)
-    cv2.rectangle(overlay, (x1, y1 + r), (x2, y2 - r), color, -1)
-    for cx, cy in ((x1 + r, y1 + r), (x2 - r, y1 + r), (x1 + r, y2 - r), (x2 - r, y2 - r)):
+    roi = img[y1:y2 + 1, x1:x2 + 1]
+    overlay = roi.copy()
+    rh, rw = overlay.shape[:2]
+    r = max(1, min(radius, rw // 2, rh // 2))
+    # Local coords inside ROI
+    cv2.rectangle(overlay, (r, 0), (rw - 1 - r, rh - 1), color, -1)
+    cv2.rectangle(overlay, (0, r), (rw - 1, rh - 1 - r), color, -1)
+    for cx, cy in ((r, r), (rw - 1 - r, r), (r, rh - 1 - r), (rw - 1 - r, rh - 1 - r)):
         cv2.circle(overlay, (cx, cy), r, color, -1, cv2.LINE_AA)
-    cv2.addWeighted(overlay, alpha, img, 1.0 - alpha, 0, img)
+    cv2.addWeighted(overlay, alpha, roi, 1.0 - alpha, 0, roi)
 
 
-def _text(img: np.ndarray, s: str, org: tuple[int, int], scale: float,
-          color: tuple[int, int, int], thick: int = 1) -> None:
+def _text(
+    img: np.ndarray,
+    s: str,
+    org: tuple[int, int],
+    scale: float,
+    color: tuple[int, int, int],
+    thick: int = 1,
+) -> None:
     cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA)
 
 
@@ -55,8 +79,30 @@ def _text_size(s: str, scale: float, thick: int = 1) -> tuple[int, int]:
     return tw, th
 
 
+def _chip(
+    img: np.ndarray,
+    x: int,
+    y: int,
+    label: str,
+    *,
+    fg: tuple[int, int, int] = TEXT,
+    border: tuple[int, int, int] = LINE,
+    fill: tuple[int, int, int] = BG_SOFT,
+    scale: float = 0.40,
+) -> int:
+    """Draw a compact status chip; returns right edge x."""
+    tw, th = _text_size(label, scale, 1)
+    pad_x, pad_y = 10, 6
+    x2, y2 = x + tw + pad_x * 2, y + th + pad_y * 2
+    _fill_round(img, x, y, x2, y2, fill, 8, 0.96)
+    cv2.rectangle(img, (x, y), (x2, y2), border, 1, cv2.LINE_AA)
+    _text(img, label, (x + pad_x, y + th + pad_y - 1), scale, fg, 1)
+    return x2
+
+
 def mode_color(mode_name: str) -> tuple[int, int, int]:
     return {
+        "START": ACCENT,
         "HELP": ACCENT,
         "ALIGN": ACCENT,
         "PLAY": PLAY,
@@ -68,37 +114,198 @@ def mode_color(mode_name: str) -> tuple[int, int, int]:
     }.get(mode_name, TEXT)
 
 
-def draw_top_bar(
-    img: np.ndarray,
-    mode_name: str,
-    fps: float,
-    subtitle: str = "",
-) -> int:
-    """Brand strip across the top. Returns bar height."""
+# ── Start screen ─────────────────────────────────────────────────────────────
+
+@dataclass
+class StartInfo:
+    source_l: str
+    source_r: str
+    model_name: str
+    plane_ready: bool
+    video_mode: bool
+    ae_on: bool
+    imgsz: int
+    goal_txt: str = ""
+    mode_label: str = ""   # overrides MODE row when set (e.g. "From Pi")
+    hint: str = ""         # overrides bottom hint when set
+
+
+def draw_start_screen(
+    width: int,
+    height: int,
+    info: StartInfo,
+    now: float,
+) -> np.ndarray:
+    """Full-window branded start page — no live/video feed."""
+    w = max(960, int(width))
+    h = max(640, int(height))
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    img[:] = BG
+
+    # Soft vertical gradient wash
+    for y in range(h):
+        t = y / max(h - 1, 1)
+        tone = int(18 + 10 * (1.0 - abs(t - 0.35) * 1.4))
+        img[y, :] = (tone, tone, min(tone + 4, 36))
+
+    # Subtle diagonal accent plane
+    pulse = 0.55 + 0.45 * abs((now * 0.7) % 2.0 - 1.0)
+    accent_soft = tuple(int(c * (0.35 + 0.25 * pulse)) for c in ACCENT)
+    cv2.line(img, (0, int(h * 0.22)), (w, int(h * 0.08)), accent_soft, 2, cv2.LINE_AA)
+    cv2.line(img, (0, int(h * 0.78)), (w, int(h * 0.92)), LINE_SOFT, 1, cv2.LINE_AA)
+
+    # Brand block
+    brand = "HAWKEYE"
+    bw, bh = _text_size(brand, 1.85, 3)
+    bx = (w - bw) // 2
+    by = int(h * 0.26)
+    _text(img, brand, (bx, by), 1.85, TEXT, 3)
+
+    tag = "Stereo goal-line  ·  both cams must see the ball"
+    tw, _ = _text_size(tag, 0.55, 1)
+    _text(img, tag, ((w - tw) // 2, by + 36), 0.55, MUTED, 1)
+
+    # Status card
+    card_w = min(560, w - 80)
+    card_h = 196 if info.goal_txt else 168
+    cx0 = (w - card_w) // 2
+    cy0 = by + 70
+    _fill_round(img, cx0, cy0, cx0 + card_w, cy0 + card_h, BG_ELEV, 16, 0.94)
+    cv2.rectangle(img, (cx0, cy0), (cx0 + card_w, cy0 + card_h), LINE, 1, cv2.LINE_AA)
+
+    mode_txt = info.mode_label or (
+        "Offline video" if info.video_mode else "Live cameras"
+    )
+    rows = [
+        ("SOURCE", f"L  {info.source_l}"),
+        ("", f"R  {info.source_r}"),
+        ("GOAL", info.goal_txt or "Custom"),
+        ("MODEL", info.model_name),
+        ("PLANE", "Ready" if info.plane_ready else "Needs Align"),
+        ("MODE", mode_txt),
+    ]
+    y = cy0 + 28
+    for label, value in rows:
+        if label:
+            _text(img, label, (cx0 + 24, y), 0.38, FAINT, 1)
+            _text(img, value, (cx0 + 110, y), 0.42, TEXT, 1)
+        else:
+            _text(img, value, (cx0 + 110, y), 0.42, MUTED, 1)
+        y += 24
+
+    # CTA
+    cta = "Press  Enter  to  Start"
+    cw, ch = _text_size(cta, 0.70, 2)
+    btn_w, btn_h = cw + 56, ch + 28
+    bx0 = (w - btn_w) // 2
+    by0 = cy0 + card_h + 36
+    border = tuple(int(c * (0.65 + 0.35 * pulse)) for c in ACCENT)
+    _fill_round(img, bx0, by0, bx0 + btn_w, by0 + btn_h, BG_SOFT, 14, 0.98)
+    cv2.rectangle(img, (bx0, by0), (bx0 + btn_w, by0 + btn_h), border, 2, cv2.LINE_AA)
+    _text(img, cta, (bx0 + 28, by0 + btn_h - 14), 0.70, TEXT, 2)
+
+    if info.hint:
+        hint = info.hint
+    elif info.plane_ready:
+        hint = "Enter starts Watch   ·   A later = re-align posts   ·   Q quit   ·   H help"
+    else:
+        hint = "Enter opens Align (4 clicks on far post)   ·   Q quit   ·   H help"
+    hw, _ = _text_size(hint, 0.42, 1)
+    _text(img, hint, ((w - hw) // 2, by0 + btn_h + 32), 0.42, FAINT, 1)
+
+    # Tiny footer meta
+    meta = f"imgsz {info.imgsz}   AE {'on' if info.ae_on else 'off'}"
+    mw, _ = _text_size(meta, 0.36, 1)
+    _text(img, meta, ((w - mw) // 2, h - 28), 0.36, FAINT, 1)
+    return img
+
+
+# ── Live chrome ──────────────────────────────────────────────────────────────
+
+@dataclass
+class HudInfo:
+    """Telemetry shown on the main video screen."""
+
+    mode_name: str
+    fps: float
+    source_l: str = ""
+    source_r: str = ""
+    phase: str = ""
+    imgsz: int = 256
+    ae_on: bool = False
+    aligned: bool = False
+    video_mode: bool = False
+    frame_note: str = ""
+    buffer_scale: float = 0.5
+    extra_chips: list[str] = field(default_factory=list)
+
+
+def draw_top_bar(img: np.ndarray, hud: HudInfo) -> int:
+    """Brand + mode + FPS + telemetry strip. Returns content start y."""
     h, w = img.shape[:2]
-    bar_h = 44
-    _fill_round(img, 8, 8, w - 8, 8 + bar_h, BG, radius=12, alpha=0.82)
-    cv2.rectangle(img, (8, 8), (w - 8, 8 + bar_h), LINE, 1, cv2.LINE_AA)
+    bar_h = 52
+    _fill_round(img, 10, 10, w - 10, 10 + bar_h, BG, radius=14, alpha=0.90)
+    cv2.rectangle(img, (10, 10), (w - 10, 10 + bar_h), LINE, 1, cv2.LINE_AA)
 
-    _text(img, "HAWKEYE", (22, 38), 0.72, TEXT, 2)
-    brand_w, _ = _text_size("HAWKEYE", 0.72, 2)
+    _text(img, "HAWKEYE", (24, 44), 0.68, TEXT, 2)
+    brand_w, _ = _text_size("HAWKEYE", 0.68, 2)
 
-    col = mode_color(mode_name)
-    chip = mode_name
-    cw, ch = _text_size(chip, 0.48, 1)
-    cx0 = 22 + brand_w + 18
-    cy0 = 16
-    _fill_round(img, cx0, cy0, cx0 + cw + 18, cy0 + ch + 12, BG_SOFT, 8, 0.95)
-    cv2.rectangle(img, (cx0, cy0), (cx0 + cw + 18, cy0 + ch + 12), col, 1, cv2.LINE_AA)
-    _text(img, chip, (cx0 + 9, cy0 + ch + 6), 0.48, col, 1)
+    col = mode_color(hud.mode_name)
+    chip = hud.mode_name
+    cx0 = 24 + brand_w + 16
+    _chip(img, cx0, 20, chip, fg=col, border=col, fill=BG_ELEV, scale=0.46)
 
-    right = f"{fps:.0f} fps"
-    rw, _ = _text_size(right, 0.48, 1)
-    _text(img, right, (w - 22 - rw, 38), 0.48, MUTED, 1)
+    # Mid telemetry chips
+    x = cx0 + _text_size(chip, 0.46, 1)[0] + 40
+    mid_chips: list[tuple[str, tuple[int, int, int]]] = []
+    if hud.phase and hud.phase != hud.mode_name:
+        mid_chips.append((hud.phase, mode_color(hud.phase)))
+    mid_chips.append(("ALIGNED" if hud.aligned else "ALIGN NEEDED", OK if hud.aligned else WARN))
+    if hud.video_mode:
+        mid_chips.append(("VIDEO", ACCENT))
+    for label, fg in mid_chips:
+        if x > w - 220:
+            break
+        x = _chip(img, x, 20, label, fg=fg, border=LINE, fill=BG_ELEV) + 8
 
-    if subtitle:
-        _text(img, subtitle, (cx0 + cw + 32, 38), 0.42, MUTED, 1)
-    return bar_h + 12
+    # Right: FPS + imgsz
+    fps_s = f"{hud.fps:.0f} FPS"
+    fw, _ = _text_size(fps_s, 0.50, 1)
+    _text(img, fps_s, (w - 24 - fw, 44), 0.50, PLAY if hud.fps >= 20 else WARN, 1)
+    meta = f"imgsz {hud.imgsz}"
+    mw, _ = _text_size(meta, 0.36, 1)
+    _text(img, meta, (w - 24 - fw - mw - 16, 44), 0.36, FAINT, 1)
+    return bar_h + 18
+
+
+def draw_info_rail(img: np.ndarray, hud: HudInfo) -> None:
+    """Compact left info stack under the top bar — sources + system."""
+    h, w = img.shape[:2]
+    x0, y0 = 16, 72
+    lines = [
+        f"L  {hud.source_l or '—'}",
+        f"R  {hud.source_r or '—'}",
+        f"AE {'ON' if hud.ae_on else 'OFF'}   buf×{hud.buffer_scale:.2f}",
+    ]
+    if hud.frame_note:
+        lines.append(hud.frame_note)
+    lines.extend(hud.extra_chips)
+
+    max_tw = 0
+    for line in lines:
+        tw, _ = _text_size(line, 0.38, 1)
+        max_tw = max(max_tw, tw)
+    box_w = min(max(180, max_tw + 28), w // 3)
+    box_h = 16 + len(lines) * 20
+    _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG, 10, 0.78)
+    cv2.rectangle(img, (x0, y0), (x0 + box_w, y0 + box_h), LINE_SOFT, 1, cv2.LINE_AA)
+    y = y0 + 20
+    for i, line in enumerate(lines):
+        col = MUTED if i < 2 else FAINT
+        if i == 2:
+            col = MUTED
+        _text(img, line, (x0 + 12, y), 0.38, col, 1)
+        y += 20
 
 
 def draw_bottom_dock(
@@ -107,11 +314,10 @@ def draw_bottom_dock(
     keys: list[str],
     accent: tuple[int, int, int] | None = None,
 ) -> int:
-    """Bottom instruction dock — one primary line + key chips. Returns dock height."""
     h, w = img.shape[:2]
     dock_h = 64 if keys else 48
     y1 = h - dock_h - 8
-    _fill_round(img, 8, y1, w - 8, h - 8, BG, 12, 0.88)
+    _fill_round(img, 8, y1, w - 8, h - 8, BG, 12, 0.90)
     border = accent or LINE
     cv2.rectangle(img, (8, y1), (w - 8, h - 8), border, 1, cv2.LINE_AA)
 
@@ -134,9 +340,9 @@ def draw_bottom_dock(
 class CalibStep:
     """One guided click in the Align wizard."""
 
-    index: int          # 0..3, or 4 when done
-    side: str           # "L" | "R" | ""
-    point: str          # "BOTTOM" | "TOP" | ""
+    index: int
+    side: str
+    point: str
     title: str
     detail: str
     done: bool
@@ -148,46 +354,45 @@ def get_calib_step(
     snap_l: bool,
     snap_r: bool,
 ) -> CalibStep:
-    """Next action for guided calibration (4 clicks total)."""
     if far_l < 1:
         return CalibStep(
             0, "L", "BOTTOM",
-            "Click BOTTOM of the FAR post",
-            "Use the LEFT image only  ·  the post across the goal from this camera",
+            "Mark BOTTOM of far post",
+            "Use the LEFT view  ·  far post = across the goal mouth",
             False,
         )
     if far_l < 2:
         return CalibStep(
             1, "L", "TOP",
-            "Click TOP of the same post",
-            "LEFT image  ·  higher up the same far post",
+            "Mark TOP of the same post",
+            "Same upright on LEFT  ·  crossbar can be out of frame",
             False,
         )
     if far_r < 1:
         return CalibStep(
             2, "R", "BOTTOM",
-            "Click BOTTOM of the FAR post",
-            "Use the RIGHT image only  ·  the post across the goal from this camera",
+            "Mark BOTTOM of far post",
+            "Now the RIGHT view  ·  far post across the goal",
             False,
         )
     if far_r < 2:
         return CalibStep(
             3, "R", "TOP",
-            "Click TOP of the same post",
-            "RIGHT image  ·  higher up the same far post",
+            "Mark TOP of the same post",
+            "Same upright on RIGHT  ·  last click locks both cams",
             False,
         )
     if snap_l and snap_r:
         return CalibStep(
             4, "", "",
-            "Calibration locked",
-            "Overlay matches both cameras  ·  press Enter to Play  (auto-saved)",
+            "Posts locked on both cameras",
+            "Drag to fine-tune  ·  Enter when ready  ·  auto-saved",
             True,
         )
     return CalibStep(
         3, "R", "TOP",
-        "Almost there — finish the last click",
-        "Need TOP on the RIGHT image",
+        "Finish the last mark",
+        "Need TOP on the RIGHT view",
         False,
     )
 
@@ -199,10 +404,9 @@ def draw_align_progress(
     snap_l: bool,
     snap_r: bool,
 ) -> None:
-    """Four-step calibrate wizard — current step is emphasized."""
     h, w = img.shape[:2]
     step = get_calib_step(far_l, far_r, snap_l, snap_r)
-    labels = ["1 · L bottom", "2 · L top", "3 · R bottom", "4 · R top"]
+    labels = ["L · bottom", "L · top", "R · bottom", "R · top"]
     done_flags = [
         far_l >= 1,
         far_l >= 2 or snap_l,
@@ -210,13 +414,21 @@ def draw_align_progress(
         far_r >= 2 or snap_r,
     ]
     n = 4
-    total_w = min(640, w - 48)
+    total_w = min(720, w - 40)
     x0 = (w - total_w) // 2
-    y = 28
+    y = 26
     gap = total_w // n
 
-    # Soft backdrop so steps read on busy sky
-    _fill_round(img, x0 - 12, y - 18, x0 + total_w + 12, y + 36, BG, 12, 0.55)
+    _fill_round(img, x0 - 16, y - 16, x0 + total_w + 16, y + 52, BG, 14, 0.72)
+    cv2.rectangle(
+        img, (x0 - 16, y - 16), (x0 + total_w + 16, y + 52), LINE_SOFT, 1, cv2.LINE_AA,
+    )
+    hdr = "ALIGN POSTS" if not step.done else "ALIGN COMPLETE"
+    hw, _ = _text_size(hdr, 0.42, 1)
+    _text(img, hdr, (x0, y - 2), 0.42, ACCENT if not step.done else OK, 1)
+    if not step.done:
+        sub = f"Step {step.index + 1} of 4"
+        _text(img, sub, (x0 + hw + 14, y - 2), 0.38, MUTED, 1)
 
     for i, label in enumerate(labels):
         cx = x0 + i * gap + gap // 2
@@ -228,18 +440,69 @@ def draw_align_progress(
             col = ACCENT
         else:
             col = MUTED
-        radius = 11 if current else 8
-        cv2.circle(img, (cx, y), radius, col if done or current else LINE, -1, cv2.LINE_AA)
-        cv2.circle(img, (cx, y), radius, col, 2, cv2.LINE_AA)
+        radius = 12 if current else 9
+        fill = col if done else (BG_SOFT if current else LINE)
+        cv2.circle(img, (cx, y + 22), radius, fill, -1, cv2.LINE_AA)
+        cv2.circle(img, (cx, y + 22), radius, col, 2, cv2.LINE_AA)
         if current:
-            cv2.circle(img, (cx, y), radius + 5, col, 1, cv2.LINE_AA)
+            cv2.circle(img, (cx, y + 22), radius + 5, col, 1, cv2.LINE_AA)
+        if done:
+            # check mark
+            cv2.line(
+                img, (cx - 4, y + 22), (cx - 1, y + 25), TEXT, 2, cv2.LINE_AA,
+            )
+            cv2.line(
+                img, (cx - 1, y + 25), (cx + 5, y + 18), TEXT, 2, cv2.LINE_AA,
+            )
+        else:
+            _text(img, str(i + 1), (cx - 4, y + 27), 0.40, TEXT if current else MUTED, 1)
         if i < n - 1:
-            x1 = cx + radius + 2
-            x2 = x0 + (i + 1) * gap + gap // 2 - 10
-            link = OK if done and done_flags[i + 1] else LINE
-            cv2.line(img, (x1, y), (x2, y), link, 2, cv2.LINE_AA)
-        tw, _ = _text_size(label, 0.38, 1)
-        _text(img, label, (cx - tw // 2, y + 24), 0.38, col, 1)
+            x1 = cx + radius + 3
+            x2 = x0 + (i + 1) * gap + gap // 2 - 12
+            link = OK if done else LINE
+            cv2.line(img, (x1, y + 22), (x2, y + 22), link, 2, cv2.LINE_AA)
+        tw, _ = _text_size(label, 0.36, 1)
+        _text(img, label, (cx - tw // 2, y + 46), 0.36, col, 1)
+
+
+def _draw_post_guide(
+    img: np.ndarray,
+    point: str,
+    pulse: float,
+) -> None:
+    """Simple upright silhouette so the operator knows where to click."""
+    h, w = img.shape[:2]
+    x = int(w * 0.82)
+    y_top = int(h * 0.22)
+    y_bot = int(h * 0.78)
+    col = ACCENT
+    cv2.line(img, (x, y_top), (x, y_bot), col, 3, cv2.LINE_AA)
+    for yy, name, active in (
+        (y_bot, "BOT", point == "BOTTOM"),
+        (y_top, "TOP", point == "TOP"),
+    ):
+        r = int((14 if active else 9) + (4 * pulse if active else 0))
+        fill = col if active else BG_SOFT
+        cv2.circle(img, (x, yy), r, fill, -1, cv2.LINE_AA)
+        cv2.circle(img, (x, yy), r, col, 2, cv2.LINE_AA)
+        tw, _ = _text_size(name, 0.40, 1)
+        _text(img, name, (x - tw // 2, yy - r - 8), 0.40, col if active else MUTED, 1)
+    tip = "far post"
+    tw, _ = _text_size(tip, 0.36, 1)
+    _text(img, tip, (x - tw // 2, y_bot + 28), 0.36, MUTED, 1)
+
+
+def draw_toast(img: np.ndarray, toast: str, now: float = 0.0) -> None:
+    """Centered bottom toast — works on any single panel or full frame."""
+    if not toast:
+        return
+    h, w = img.shape[:2]
+    tw, th = _text_size(toast, 0.50, 1)
+    x0 = (w - tw) // 2 - 14
+    y0 = h - 56
+    _fill_round(img, x0, y0, x0 + tw + 28, y0 + th + 18, BG, 10, 0.9)
+    cv2.rectangle(img, (x0, y0), (x0 + tw + 28, y0 + th + 18), WARN, 1, cv2.LINE_AA)
+    _text(img, toast, (x0 + 14, y0 + th + 8), 0.50, WARN, 1)
 
 
 def draw_calib_coach(
@@ -249,102 +512,110 @@ def draw_calib_coach(
     now: float,
     toast: str = "",
 ) -> None:
-    """
-    Guided Align overlays:
-      • Dim the inactive camera
-      • Thick border on the active camera
-      • Large prompt card: what to click
-      • Soft target hint (bottom vs top of frame)
-    """
     pulse = 0.55 + 0.45 * abs((now * 2.0) % 2.0 - 1.0)
 
-    def _dim(img: np.ndarray, amount: float = 0.48) -> None:
+    def _dim(img: np.ndarray, amount: float = 0.55) -> None:
         overlay = np.zeros_like(img)
         cv2.addWeighted(overlay, amount, img, 1.0 - amount, 0, img)
 
     def _active_border(img: np.ndarray, color: tuple[int, int, int]) -> None:
         h, w = img.shape[:2]
-        cv2.rectangle(img, (3, 3), (w - 4, h - 4), color, 5, cv2.LINE_AA)
-        cv2.rectangle(img, (8, 8), (w - 9, h - 9), color, 1, cv2.LINE_AA)
+        cv2.rectangle(img, (2, 2), (w - 3, h - 3), color, 6, cv2.LINE_AA)
+        cv2.rectangle(img, (9, 9), (w - 10, h - 10), color, 1, cv2.LINE_AA)
+
+    def _idle_badge(img: np.ndarray, label: str) -> None:
+        h, w = img.shape[:2]
+        tw, th = _text_size(label, 0.50, 1)
+        x0 = (w - tw) // 2 - 14
+        y0 = 20
+        _fill_round(img, x0, y0, x0 + tw + 28, y0 + th + 16, BG, 10, 0.75)
+        _text(img, label, (x0 + 14, y0 + th + 6), 0.50, FAINT, 1)
 
     def _prompt(img: np.ndarray, side_label: str) -> None:
         h, w = img.shape[:2]
-        lines = [
-            f"{side_label}  ·  step {step.index + 1}/4",
-            step.title,
-            step.detail,
-        ]
-        scales = (0.45, 0.70, 0.40)
-        thicks = (1, 2, 1)
-        colors = (MUTED, TEXT, ACCENT)
-        pad_x, pad_y = 18, 14
+        step_lbl = f"STEP  {step.index + 1}  /  4"
+        lines = [step_lbl, side_label, step.title, step.detail]
+        scales = (0.40, 0.52, 0.78, 0.40)
+        thicks = (1, 1, 2, 1)
+        colors = (ACCENT, MUTED, TEXT, MUTED)
+        pad_x, pad_y = 20, 16
         widths, heights = [], []
         for line, sc, th in zip(lines, scales, thicks):
             tw, thh = _text_size(line, sc, th)
             widths.append(tw)
             heights.append(thh)
-        box_w = min(w - 24, max(widths) + pad_x * 2)
-        box_h = sum(heights) + pad_y * 2 + 16
+        box_w = min(w - 20, max(widths) + pad_x * 2)
+        box_h = sum(heights) + pad_y * 2 + 22
         x0 = (w - box_w) // 2
-        y0 = 56
-        _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG, 14, 0.88)
-        border = tuple(int(c * pulse + 40 * (1 - pulse)) for c in ACCENT)
+        y0 = 64
+        _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG, 16, 0.90)
+        border = tuple(int(c * pulse + 50 * (1 - pulse)) for c in ACCENT)
         cv2.rectangle(img, (x0, y0), (x0 + box_w, y0 + box_h), border, 2, cv2.LINE_AA)
         y = y0 + pad_y + heights[0]
         for line, sc, th, col, hh in zip(lines, scales, thicks, colors, heights):
             tw, _ = _text_size(line, sc, th)
             _text(img, line, (x0 + (box_w - tw) // 2, y), sc, col, th)
-            y += hh + 8
+            y += hh + 7
 
-        # Soft target ring: bottom third for BOTTOM, upper third for TOP
+        _draw_post_guide(img, step.point, pulse)
+
         if step.point == "BOTTOM":
-            ty = int(h * 0.72)
+            ty = int(h * 0.70)
         elif step.point == "TOP":
-            ty = int(h * 0.28)
+            ty = int(h * 0.30)
         else:
             return
         tx = w // 2
-        r = int(28 + 8 * pulse)
+        r = int(32 + 10 * pulse)
         cv2.circle(img, (tx, ty), r, ACCENT, 2, cv2.LINE_AA)
-        cv2.circle(img, (tx, ty), 4, ACCENT, -1, cv2.LINE_AA)
-        tip = f"aim here ≈ {step.point.lower()} of far post"
-        tw, _ = _text_size(tip, 0.40, 1)
-        _fill_round(img, tx - tw // 2 - 10, ty + r + 6, tx + tw // 2 + 10, ty + r + 28, BG, 8, 0.75)
-        _text(img, tip, (tx - tw // 2, ty + r + 22), 0.40, ACCENT, 1)
+        cv2.drawMarker(img, (tx, ty), ACCENT, cv2.MARKER_CROSS, 22, 2, cv2.LINE_AA)
+        tip = f"Click {step.point.lower()} of the far upright"
+        tw, _ = _text_size(tip, 0.42, 1)
+        _fill_round(
+            img, tx - tw // 2 - 12, ty + r + 8, tx + tw // 2 + 12, ty + r + 32, BG, 8, 0.80,
+        )
+        _text(img, tip, (tx - tw // 2, ty + r + 26), 0.42, ACCENT, 1)
+
+        help_l = "Z undo   ·   C restart"
+        tw, _ = _text_size(help_l, 0.36, 1)
+        _text(img, help_l, ((w - tw) // 2, h - 18), 0.36, FAINT, 1)
 
     def _ready(img: np.ndarray) -> None:
         h, w = img.shape[:2]
         _active_border(img, OK)
-        msg = "LOCKED"
-        tw, th = _text_size(msg, 0.7, 2)
-        x0 = (w - tw) // 2 - 16
+        lines = ("POSTS LOCKED", "Drag to fine-tune  ·  Enter when ready")
+        scales = (0.72, 0.42)
+        heights = [_text_size(l, sc, 2 if i == 0 else 1)[1] for i, (l, sc) in enumerate(zip(lines, scales))]
+        widths = [_text_size(l, sc, 2 if i == 0 else 1)[0] for i, (l, sc) in enumerate(zip(lines, scales))]
+        box_w = max(widths) + 40
+        box_h = sum(heights) + 36
+        x0 = (w - box_w) // 2
         y0 = 58
-        _fill_round(img, x0, y0, x0 + tw + 32, y0 + th + 20, BG, 12, 0.8)
-        cv2.rectangle(img, (x0, y0), (x0 + tw + 32, y0 + th + 20), OK, 2, cv2.LINE_AA)
-        _text(img, msg, (x0 + 16, y0 + th + 10), 0.7, OK, 2)
+        _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG, 14, 0.88)
+        cv2.rectangle(img, (x0, y0), (x0 + box_w, y0 + box_h), OK, 2, cv2.LINE_AA)
+        y = y0 + 22 + heights[0]
+        for i, (line, sc) in enumerate(zip(lines, scales)):
+            tw, _ = _text_size(line, sc, 2 if i == 0 else 1)
+            _text(img, line, (x0 + (box_w - tw) // 2, y), sc, OK if i == 0 else MUTED, 2 if i == 0 else 1)
+            y += heights[i] + 10
 
     if step.done:
         _ready(img_l)
         _ready(img_r)
     elif step.side == "L":
-        _dim(img_r, 0.52)
+        _dim(img_r, 0.58)
+        _idle_badge(img_r, "RIGHT  ·  waiting")
         _active_border(img_l, ACCENT)
         _prompt(img_l, "LEFT CAMERA")
     elif step.side == "R":
-        _dim(img_l, 0.52)
+        _dim(img_l, 0.58)
+        _idle_badge(img_l, "LEFT  ·  done")
         _active_border(img_r, ACCENT)
         _prompt(img_r, "RIGHT CAMERA")
 
     if toast:
-        # Toast on both for visibility
-        for img in (img_l, img_r):
-            h, w = img.shape[:2]
-            tw, th = _text_size(toast, 0.50, 1)
-            x0 = (w - tw) // 2 - 14
-            y0 = h - 56
-            _fill_round(img, x0, y0, x0 + tw + 28, y0 + th + 18, BG, 10, 0.9)
-            cv2.rectangle(img, (x0, y0), (x0 + tw + 28, y0 + th + 18), WARN, 1, cv2.LINE_AA)
-            _text(img, toast, (x0 + 14, y0 + th + 8), 0.50, WARN, 1)
+        draw_toast(img_l, toast)
+        draw_toast(img_r, toast)
 
 
 def draw_call_banner(
@@ -366,8 +637,46 @@ def draw_call_banner(
     _text(img, label, (x0 + 24, y0 + ph - 14), 1.1, color, 3)
 
 
+def draw_distance_chip(
+    img: np.ndarray,
+    xyz: tuple[float, float, float],
+    pos_l: np.ndarray,
+    pos_r: np.ndarray,
+    *,
+    side_label: str = "",
+) -> None:
+    """
+    Replay-only distance readout. Pure draw — xyz already triangulated offline.
+    Shows range to each camera + depth past the goal plane (Z).
+    """
+    h, w = img.shape[:2]
+    x, y, z = xyz
+    p = np.asarray(xyz, dtype=np.float64)
+    d_l = float(np.linalg.norm(p - np.asarray(pos_l, dtype=np.float64)))
+    d_r = float(np.linalg.norm(p - np.asarray(pos_r, dtype=np.float64)))
+    if z > 0.02:
+        z_txt = f"Z {z:+.2f}m field"
+    elif z < -0.02:
+        z_txt = f"Z {z:+.2f}m through"
+    else:
+        z_txt = f"Z {z:+.2f}m on plane"
+    line1 = z_txt if not side_label else f"{z_txt}  ·  {side_label}"
+    line2 = f"L {d_l:.2f}m   R {d_r:.2f}m   X {x:+.2f}  Y {y:+.2f}"
+
+    s1, s2 = 0.48, 0.40
+    tw1, th1 = _text_size(line1, s1, 1)
+    tw2, th2 = _text_size(line2, s2, 1)
+    box_w = max(tw1, tw2) + 28
+    box_h = th1 + th2 + 28
+    x0 = (w - box_w) // 2
+    y0 = h - box_h - 16
+    _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG, 12, 0.88)
+    cv2.rectangle(img, (x0, y0), (x0 + box_w, y0 + box_h), ACCENT, 1, cv2.LINE_AA)
+    _text(img, line1, (x0 + 14, y0 + th1 + 10), s1, TEXT, 1)
+    _text(img, line2, (x0 + 14, y0 + th1 + th2 + 18), s2, MUTED, 1)
+
+
 def draw_rec_chip(img: np.ndarray, frames: int, now: float) -> None:
-    """Top-right recording indicator."""
     h, w = img.shape[:2]
     pulse = 0.5 + 0.5 * abs((now * 2.4) % 2.0 - 1.0)
     label = f"REC  {frames}"
@@ -378,19 +687,20 @@ def draw_rec_chip(img: np.ndarray, frames: int, now: float) -> None:
     cv2.rectangle(img, (x1, y1), (x2, y2), BAD, 2, cv2.LINE_AA)
     r = 6
     cv2.circle(img, (x1 + 14, (y1 + y2) // 2), r, BAD, -1, cv2.LINE_AA)
-    cv2.circle(img, (x1 + 14, (y1 + y2) // 2), r + 2, tuple(int(c * pulse) for c in BAD), 1, cv2.LINE_AA)
+    cv2.circle(
+        img, (x1 + 14, (y1 + y2) // 2), r + 2,
+        tuple(int(c * pulse) for c in BAD), 1, cv2.LINE_AA,
+    )
     _text(img, label, (x1 + 26, y2 - 10), 0.55, TEXT, 2)
 
 
 def draw_processing_strip(img: np.ndarray, now: float, busy: bool = True) -> None:
-    """Subtle bottom-of-pair processing bar (non-blocking)."""
     h, w = img.shape[:2]
     y1 = h - 28
     _fill_round(img, 12, y1, w - 12, h - 8, BG, 8, 0.75)
     msg = "Processing event…" if busy else "Worker busy — wait"
     col = WARN if busy else MUTED
     _text(img, msg, (24, h - 14), 0.42, col, 1)
-    # Simple moving tick
     span = max(40, w - 200)
     t = int((now * 180) % span)
     cv2.rectangle(img, (160 + t, y1 + 8), (160 + t + 36, h - 12), col, -1)
@@ -401,30 +711,28 @@ def draw_help_card(
     checklist: list[tuple[str, bool]],
     aligned: bool,
 ) -> None:
-    """Centered setup card — checklist first, then short how-to."""
     h, w = img.shape[:2]
     panel_w = min(560, max(400, int(w * 0.42)))
     panel_h = min(h - 40, 560)
     x0 = (w - panel_w) // 2
     y0 = max(20, (h - panel_h) // 2)
 
-    # Dim the scene behind the card
     dim = img.copy()
     cv2.rectangle(dim, (0, 0), (w, h), (0, 0, 0), -1)
-    cv2.addWeighted(dim, 0.35, img, 0.65, 0, img)
+    cv2.addWeighted(dim, 0.40, img, 0.60, 0, img)
 
-    _fill_round(img, x0, y0, x0 + panel_w, y0 + panel_h, BG, 16, 0.94)
+    _fill_round(img, x0, y0, x0 + panel_w, y0 + panel_h, BG, 16, 0.96)
     cv2.rectangle(img, (x0, y0), (x0 + panel_w, y0 + panel_h), ACCENT, 2, cv2.LINE_AA)
 
     y = y0 + 36
     _text(img, "HAWKEYE", (x0 + 28, y), 0.85, TEXT, 2)
     y += 26
-    _text(img, "Stereo goal line  ·  setup & controls", (x0 + 28, y), 0.42, MUTED, 1)
+    _text(img, "Controls & checklist", (x0 + 28, y), 0.42, MUTED, 1)
     y += 28
     cv2.line(img, (x0 + 28, y), (x0 + panel_w - 28, y), LINE, 1, cv2.LINE_AA)
     y += 28
 
-    _text(img, "CHECKLIST", (x0 + 28, y), 0.48, ACCENT, 1)
+    _text(img, "STATUS", (x0 + 28, y), 0.48, ACCENT, 1)
     y += 24
     for label, ok in checklist:
         mark = "OK" if ok else "--"
@@ -436,12 +744,12 @@ def draw_help_card(
     cv2.line(img, (x0 + 28, y), (x0 + panel_w - 28, y), LINE, 1, cv2.LINE_AA)
     y += 26
 
-    _text(img, "CALIBRATE  (guided)", (x0 + 28, y), 0.48, ACCENT, 1)
+    _text(img, "FLOW", (x0 + 28, y), 0.48, ACCENT, 1)
     y += 22
     for line in (
-        "1. Follow glowing cam — 4 clicks (BOT→TOP)",
-        "2. Enter Play — listens for motion",
-        "3. Auto REC → GOAL/WIDE · Space = replay",
+        "Align  →  Watch  →  Check  →  Rec  →  Decide",
+        "GOAL / WIDE / ON POST  ·  both cams must see ball",
+        "Space pauses replay  ·  A re-align  ·  G plane",
     ):
         _text(img, line, (x0 + 28, y), 0.40, TEXT, 1)
         y += 20
@@ -450,26 +758,28 @@ def draw_help_card(
     _text(img, "KEYS", (x0 + 28, y), 0.48, ACCENT, 1)
     y += 22
     for line in (
-        "H help   A align   I replay   B ball   E AE",
-        "O rotate   R reset   D dbg   Q quit",
-        "Replay scrub:  left/right arrows or A/D",
+        "Enter start/play   A align   I replay   E AE",
+        "O rotate   R reset   H help   Q quit",
+        "Replay scrub:  ←/→  or  A/D",
     ):
         _text(img, line, (x0 + 28, y), 0.40, MUTED, 1)
         y += 20
 
     y = y0 + panel_h - 36
-    cta = "Enter  —  continue to Align" if not aligned else "Enter  —  go to Play"
+    cta = "Enter  —  close help" if aligned else "Enter  —  go to Align"
     tw, th = _text_size(cta, 0.48, 1)
     cx = x0 + (panel_w - tw) // 2
     _fill_round(img, cx - 16, y - th - 8, cx + tw + 16, y + 8, BG_SOFT, 10, 0.98)
-    cv2.rectangle(img, (cx - 16, y - th - 8), (cx + tw + 16, y + 8), PLAY if aligned else ACCENT, 1, cv2.LINE_AA)
+    cv2.rectangle(
+        img, (cx - 16, y - th - 8), (cx + tw + 16, y + 8),
+        PLAY if aligned else ACCENT, 1, cv2.LINE_AA,
+    )
     _text(img, cta, (cx, y), 0.48, PLAY if aligned else ACCENT, 1)
 
 
 def compose_chrome(
     pair: np.ndarray,
-    mode_name: str,
-    fps: float,
+    hud: HudInfo,
     primary: str,
     keys: list[str],
     accent: tuple[int, int, int] | None,
@@ -478,28 +788,35 @@ def compose_chrome(
     call_banner: tuple[str, str, tuple[int, int, int]] | None = None,
     help_checklist: list[tuple[str, bool]] | None = None,
     help_aligned: bool = False,
-    subtitle: str = "",
     rec_frames: int | None = None,
     processing: bool = False,
     processing_busy: bool = True,
     now: float = 0.0,
+    distance_xyz: tuple[float, float, float] | None = None,
+    distance_pos_l: np.ndarray | None = None,
+    distance_pos_r: np.ndarray | None = None,
+    distance_side: str = "",
 ) -> tuple[np.ndarray, int, int]:
     """
     Stack top bar + camera pair + bottom dock.
     Returns (frame, pair_y0, pair_h) for click mapping into the pair only.
     """
     ph, pw = pair.shape[:2]
-    top_h = 56
-    bot_h = 72
+    top_h = 64
+    bot_h = 76
     out = np.zeros((top_h + ph + bot_h, pw, 3), dtype=pair.dtype)
     out[:top_h] = BG
     out[top_h:top_h + ph] = pair
     out[top_h + ph:] = BG
 
-    draw_top_bar(out, mode_name, fps, subtitle=subtitle)
+    draw_top_bar(out, hud)
 
     region = out[top_h:top_h + ph]
-    if align_progress is not None and mode_name == "ALIGN":
+    # Info rail only when aligning / result — skip in WATCH to save FPS
+    if hud.mode_name in ("ALIGN", "RESULT", "REPLAY", "CHECK", "REC"):
+        draw_info_rail(region, hud)
+
+    if align_progress is not None and hud.mode_name == "ALIGN":
         draw_align_progress(region, *align_progress)
 
     if call_banner is not None and call_banner[1]:
@@ -508,16 +825,26 @@ def compose_chrome(
     if rec_frames is not None:
         draw_rec_chip(region, rec_frames, now)
 
+    if (
+        distance_xyz is not None
+        and distance_pos_l is not None
+        and distance_pos_r is not None
+    ):
+        draw_distance_chip(
+            region, distance_xyz, distance_pos_l, distance_pos_r,
+            side_label=distance_side,
+        )
+
     if processing:
         draw_processing_strip(region, now, busy=processing_busy)
 
-    y1 = top_h + ph + 4
-    _fill_round(out, 8, y1, pw - 8, top_h + ph + bot_h - 4, BG_SOFT, 12, 0.98)
+    y1 = top_h + ph + 6
+    _fill_round(out, 8, y1, pw - 8, top_h + ph + bot_h - 6, BG_SOFT, 12, 0.98)
     border = accent or LINE
-    cv2.rectangle(out, (8, y1), (pw - 8, top_h + ph + bot_h - 4), border, 1, cv2.LINE_AA)
-    _text(out, primary, (22, y1 + 26), 0.55, TEXT if accent is None else accent, 1)
+    cv2.rectangle(out, (8, y1), (pw - 8, top_h + ph + bot_h - 6), border, 1, cv2.LINE_AA)
+    _text(out, primary, (22, y1 + 28), 0.55, TEXT if accent is None else accent, 1)
     x = 22
-    y = y1 + 52
+    y = y1 + 54
     for chip in keys:
         tw, th = _text_size(chip, 0.38, 1)
         _fill_round(out, x, y - th - 4, x + tw + 14, y + 4, BG, 6, 0.95)
@@ -549,43 +876,53 @@ def dock_for_mode(
     play_phase: str = "WATCH",
     rec_frames: int = 0,
     processing: bool = False,
+    result_eta: str = "",
 ) -> tuple[str, list[str], tuple[int, int, int] | None]:
-    """Return (primary hint, key chips, accent)."""
+    if mode_name == "START":
+        return (
+            "Ready when you are",
+            ["Enter start", "H help", "Q quit"],
+            ACCENT,
+        )
     if mode_name == "HELP":
         return (
-            "Welcome — review the checklist, then press Enter",
-            ["Enter continue", "H close", "Q quit"],
+            "Help — press Enter or H to close",
+            ["Enter close", "H close", "Q quit"],
             ACCENT,
         )
     if mode_name == "ALIGN":
         step = get_calib_step(far_l, far_r, snap_l, snap_r)
         if step.done or aligned:
             return (
-                "Calibration locked — press Enter to Play",
-                ["Enter play", "Z undo", "C restart", "H help"],
+                "Posts locked — drag to nudge  ·  click a cam to re-mark  ·  Enter when ready",
+                ["Drag nudge", "Click re-mark", "Z undo", "Enter"],
                 PLAY,
             )
         return (
-            f"Step {step.index + 1}/4  ·  {step.title}",
-            ["Click glowing camera", "Z undo", "C restart", "H help"],
+            f"{step.title}  ·  {step.detail}",
+            ["Click mark", "Z undo", "C restart", "H help"],
             ACCENT,
         )
     if mode_name == "RESULT":
+        label = (event or "—").upper().replace("_", " ")
+        eta = f" in {result_eta}" if result_eta else ""
+        accent = GOAL if label == "GOAL" else (
+            WIDE if label == "WIDE" else (ACCENT if label == "ON POST" else WARN)
+        )
         return (
-            f"Call: {(event or '—').upper()}   ·   Space/I = replay",
-            ["Space replay", "Enter watch", "A align", "H help"],
-            GOAL if (event or "").lower() == "goal" else (WIDE if (event or "").lower() == "wide" else WARN),
+            f"{label}   ·   returning to watch{eta}",
+            ["Enter watch now", "I replay", "A align", "H help"],
+            accent,
         )
     if mode_name == "REPLAY":
         return (
-            f"Replay  {replay_idx + 1}/{max(replay_n, 1)}   {(event or '—').upper()}",
+            f"Replay  {replay_idx + 1}/{max(replay_n, 1)}   {(event or '—').upper()}   ·   distance on frame",
             ["Space pause", "←/→ scrub", "Enter watch", "H help"],
             REPLAY,
         )
-    # PLAY / event phases
     if processing:
         return (
-            "Deciding GOAL / WIDE in background — still watching",
+            "Deciding call in background — still watching",
             ["A align", "E AE", "H help"],
             WARN,
         )

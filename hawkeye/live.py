@@ -10,8 +10,11 @@ Play pipeline (Pi-efficient):
 
 Usage
 ─────
-  python hawkeye.py
-  python hawkeye.py --left 2 --right 1   # optional override
+  python hawkeye.py                         # local live cams
+  python hawkeye.py --gaa-goal              # 6.5 m GAA posts, behind 5 cm
+  python hawkeye.py --video-left L.mp4 --video-right R.mp4
+  python hawkeye.py --from-pi               # laptop: clips from Pi
+  python -m hawkeye.edge                    # Pi: record into same folder
   python hawkeye.py --list
 """
 
@@ -21,12 +24,20 @@ import argparse
 import sys
 import time
 from dataclasses import dataclass, field
-from enum import Enum, auto
 from pathlib import Path
 
 import cv2
 import numpy as np
 from ultralytics import YOLO
+
+# Keep OpenCV / torch from oversubscribing CPU (hurts Pi + laptop FPS)
+cv2.setNumThreads(2)
+try:
+    import torch
+
+    torch.set_num_threads(2)
+except Exception:  # noqa: BLE001
+    pass
 
 from hawkeye import event_pipeline as ev
 from hawkeye import stereo_config as cfg
@@ -36,21 +47,22 @@ from hawkeye.auto_exposure import SoftwareAutoExposure
 from hawkeye.ball_fusion import fuse_ball_detection
 from hawkeye.ball_kalman import BallKalman
 from hawkeye.ball_physics import BallFlightModel
+from hawkeye.app_common import (
+    WINDOW,
+    Mode,
+    click_to_panel as _click_to_panel,
+    nudge_click_pts as _nudge_click_pts,
+    pin_from_clicks as _pin_from_clicks,
+    print_mode_banner,
+    try_snap as _try_snap,
+    window_client_size,
+)
+from hawkeye.settings import apply_settings, get_settings, goal_label, resolve_goal_rig
 from hawkeye.sky_motion import SkyMotionDetector
 from hawkeye.stereo_calibrate import make_proj_matrix
 
-
-WINDOW = "Hawkeye"
 KALMAN_SEARCH_RADIUS = 120.0
 KALMAN_MAX_MISSES = 8
-
-
-class Mode(Enum):
-    HELP = auto()
-    ALIGN = auto()
-    PLAY = auto()
-    RESULT = auto()
-    REPLAY = auto()
 
 
 @dataclass
@@ -119,22 +131,14 @@ def _pick_to_det(pick) -> tuple[float, float, float, np.ndarray]:
     return float(pick.cx), float(pick.cy), float(pick.conf), xyxy
 
 
-def window_client_size(name: str = WINDOW) -> tuple[int, int] | None:
-    try:
-        rect = cv2.getWindowImageRect(name)
-        if rect is not None and len(rect) >= 4 and int(rect[2]) > 16 and int(rect[3]) > 16:
-            return int(rect[2]), int(rect[3])
-    except cv2.error:
-        pass
-    return None
-
-
 def print_startup_guide(
-    left: int,
-    right: int,
+    left: int | str,
+    right: int | str,
     model_path: str,
     plane_loaded: bool,
     ae_on: bool,
+    *,
+    goal_txt: str = "",
 ) -> None:
     bar = "═" * 64
     thin = "─" * 64
@@ -142,93 +146,26 @@ def print_startup_guide(
         f"\n{bar}\n"
         f"  HAWKEYE  —  event goal line (Pi-efficient)\n"
         f"{bar}\n"
-        f"  Cameras   L={left}   R={right}\n"
+        f"  Sources   L={left}   R={right}\n"
+        f"  Goal      {goal_txt or '—'}\n"
         f"  Model     {model_path}\n"
         f"  Plane     {'loaded' if plane_loaded else 'Align first'}\n"
         f"  Exposure  {'sky AE on' if ae_on else 'off'}\n"
         f"{thin}\n"
         f"  PLAY FLOW\n"
         f"    WATCH → motion → CHECK ball → REC → decide GOAL/WIDE\n"
-        f"    GOAL/WIDE auto-replays  ·  Space pauses  ·  Enter watches again\n"
+        f"    GOAL/WIDE auto-replay → brief RESULT → Watch\n"
+        f"    NO CROSS / NO 3D flash briefly then Watch (Enter skips wait)\n"
         f"{thin}\n"
         f"  CALIBRATE\n"
-        f"    Follow glowing camera — 4 clicks (BOT→TOP far post)\n"
-        f"    Z undo · auto-save · Enter → Play\n"
+        f"    Bright panel = active camera · 4 clicks BOT→TOP on far post\n"
+        f"    Z undo · drag nudge · auto-save · Enter → Watch\n"
         f"{thin}\n"
         f"  KEYS\n"
         f"    H help  A align  Enter watch/play  Space/I replay\n"
         f"    E AE    O rotate  Q quit\n"
         f"{bar}\n"
     )
-
-
-def _click_to_panel(
-    mx: int,
-    my: int,
-    layout: dict,
-    view_l: np.ndarray,
-    view_r: np.ndarray,
-) -> tuple[str, tuple[int, int]] | None:
-    nw, nh = layout["nw"], layout["nh"]
-    if nw <= 0 or nh <= 0:
-        return None
-    x0, y0 = layout["x0"], layout["y0"]
-    if not (x0 <= mx < x0 + nw and y0 <= my < y0 + nh):
-        return None
-    sx = (mx - x0) * layout["src_w"] / nw
-    sy = (my - y0) * layout["src_h"] / nh
-    pair_y0 = layout.get("pair_y0", 0)
-    pair_h = layout["pair_h"]
-    split_x = layout["split_x"]
-    if not (pair_y0 <= sy < pair_y0 + pair_h):
-        return None
-    sy_pair = sy - pair_y0
-    if sx < split_x and split_x > 0:
-        x = max(0, min(view_l.shape[1] - 1, int(sx * view_l.shape[1] / split_x)))
-        y = max(0, min(view_l.shape[0] - 1, int(sy_pair * view_l.shape[0] / pair_h)))
-        return "L", (x, y)
-    if layout["src_w"] > split_x:
-        lx = sx - split_x
-        rw = layout["src_w"] - split_x
-        x = max(0, min(view_r.shape[1] - 1, int(lx * view_r.shape[1] / rw)))
-        y = max(0, min(view_r.shape[0] - 1, int(sy_pair * view_r.shape[0] / pair_h)))
-        return "R", (x, y)
-    return None
-
-
-def _try_snap(
-    side: str,
-    clicks: plane.ClickState,
-    P1: np.ndarray,
-    P2: np.ndarray,
-    baseline: float,
-    extend_up: float,
-    snap_l: np.ndarray | None,
-    snap_r: np.ndarray | None,
-) -> tuple[np.ndarray | None, np.ndarray | None, bool]:
-    half = baseline / 2.0
-    changed = False
-    if side == "L" and len(clicks.far_l) >= 2:
-        aff, _m, note = plane.overlay_snap_to_clicks(
-            P1, clicks.far_l, +half, 0.0, extend_up,
-        )
-        if aff is None:
-            print(f"  Left snap skipped — {note}")
-        else:
-            snap_l = aff
-            changed = True
-            print(f"  Left overlay locked  {note}")
-    if side == "R" and len(clicks.far_r) >= 2:
-        aff, _m, note = plane.overlay_snap_to_clicks(
-            P2, clicks.far_r, -half, 0.0, extend_up,
-        )
-        if aff is None:
-            print(f"  Right snap skipped — {note}")
-        else:
-            snap_r = aff
-            changed = True
-            print(f"  Right overlay locked  {note}")
-    return snap_l, snap_r, changed
 
 
 def _fuse_side(
@@ -264,14 +201,52 @@ def _fuse_side(
     return track.accept(pick, time_s, fps)
 
 
+def _scale_motion_result(mr, inv: float):
+    """Map motion blobs from downscaled space back to full-frame pixels."""
+    if inv == 1.0 or not mr.blobs:
+        return mr
+    from hawkeye.sky_motion import MotionBlob, MotionResult
+
+    blobs = [
+        MotionBlob(
+            x1=int(b.x1 * inv),
+            y1=int(b.y1 * inv),
+            x2=int(b.x2 * inv),
+            y2=int(b.y2 * inv),
+            cx=b.cx * inv,
+            cy=b.cy * inv,
+            area=b.area * inv * inv,
+            compactness=b.compactness,
+        )
+        for b in mr.blobs
+    ]
+    return MotionResult(blobs=blobs, ready=mr.ready, mask=None)
+
+
 def run_motion(
     motion_l: SkyMotionDetector,
     motion_r: SkyMotionDetector,
     view_l: np.ndarray,
     view_r: np.ndarray,
+    scale: float = 0.5,
 ):
-    """Cheap path — always safe to call every frame."""
-    return motion_l.process(view_l), motion_r.process(view_r)
+    """Cheap path — motion on half-res by default (big Pi win)."""
+    scale = float(np.clip(scale, 0.25, 1.0))
+    if scale >= 0.999:
+        return motion_l.process(view_l), motion_r.process(view_r)
+
+    def _small(frame: np.ndarray) -> np.ndarray:
+        h, w = frame.shape[:2]
+        return cv2.resize(
+            frame,
+            (max(1, int(w * scale)), max(1, int(h * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+
+    inv = 1.0 / scale
+    mr_l = _scale_motion_result(motion_l.process(_small(view_l)), inv)
+    mr_r = _scale_motion_result(motion_r.process(_small(view_r)), inv)
+    return mr_l, mr_r
 
 
 def run_yolo_pair(
@@ -339,6 +314,8 @@ def _start_record_from_hit(
 
 
 def main() -> int:
+    settings = get_settings(reload=True)
+
     parser = argparse.ArgumentParser(
         description="Hawkeye live — Align + event Play (motion→ball→record→decide)",
     )
@@ -350,28 +327,95 @@ def main() -> int:
         "--right", type=int, default=None,
         help="Right camera index (default: auto-detect)",
     )
-    parser.add_argument("--baseline", type=float, default=cfg.BASELINE_M)
-    parser.add_argument("--behind", type=float, default=cfg.CAM_BEHIND_POST_M)
-    parser.add_argument("--h-angle", type=float, default=cfg.H_ANGLE_DEG)
-    parser.add_argument("--v-angle", type=float, default=cfg.V_ANGLE_DEG)
+    parser.add_argument(
+        "--video-left", type=str, default=None,
+        help="Left-camera video (use with --video-right instead of live cams)",
+    )
+    parser.add_argument(
+        "--video-right", type=str, default=None,
+        help="Right-camera video (use with --video-left instead of live cams)",
+    )
+    parser.add_argument(
+        "--gaa-goal",
+        action="store_true",
+        help="GAA goal: 6.5 m between posts, behind_m=5 cm (overrides compact 2 cm)",
+    )
+    parser.add_argument(
+        "--baseline", type=float, default=None,
+        help="Lens-to-lens baseline metres (default from toml / --gaa-goal)",
+    )
+    parser.add_argument(
+        "--behind", type=float, default=None,
+        help="Lens behind post face metres (GAA 0.05 / else 0.02 unless set)",
+    )
+    parser.add_argument("--h-angle", type=float, default=settings.h_angle_deg)
+    parser.add_argument("--v-angle", type=float, default=settings.v_angle_deg)
     parser.add_argument("--extend", type=float, default=4.0)
     parser.add_argument("--focal", type=float, default=None)
     parser.add_argument("--rotate", type=int, default=None, choices=(0, 90, 270))
     parser.add_argument("--model", type=str, default=None)
-    parser.add_argument("--conf", type=float, default=plane.CONFIDENCE)
+    parser.add_argument("--conf", type=float, default=settings.yolo_conf)
     parser.add_argument(
-        "--imgsz", type=int, default=ev.DEFAULT_IMGSZ,
-        help=f"YOLO size (default {ev.DEFAULT_IMGSZ} for Pi)",
+        "--imgsz", type=int, default=settings.imgsz,
+        help=f"YOLO size (default {settings.imgsz} from hawkeye.toml)",
     )
-    parser.add_argument("--buffer-scale", type=float, default=ev.BUFFER_SCALE)
-    parser.add_argument("--pre-roll", type=float, default=ev.PRE_ROLL_S)
-    parser.add_argument("--lost-s", type=float, default=ev.LOST_S)
-    parser.add_argument("--confirm-s", type=float, default=ev.CONFIRM_ARM_S)
-    parser.add_argument("--crop", action="store_true", help="Enable motion-crop YOLO (heavier)")
+    parser.add_argument("--buffer-scale", type=float, default=settings.buffer_scale)
+    parser.add_argument("--pre-roll", type=float, default=settings.pre_roll_s)
+    parser.add_argument("--lost-s", type=float, default=settings.lost_s)
+    parser.add_argument("--confirm-s", type=float, default=settings.confirm_s)
+    parser.add_argument(
+        "--crop", action="store_true", default=settings.crop_yolo,
+        help="Enable motion-crop YOLO (heavier)",
+    )
     parser.add_argument("--no-ae", action="store_true")
     parser.add_argument("--no-help", action="store_true")
+    parser.add_argument(
+        "--fast", action="store_true",
+        help="Extra boost: force process_every≥2 and start with plane off",
+    )
+    parser.add_argument(
+        "--process-every", type=int, default=None,
+        help="WATCH motion every Nth frame (default from hawkeye.toml, usually 2)",
+    )
+    parser.add_argument(
+        "--config", type=str, default=None,
+        help="Path to hawkeye.toml (default: ./hawkeye.toml)",
+    )
+    parser.add_argument(
+        "--from-pi",
+        nargs="?",
+        const="DEFAULT",
+        default=None,
+        metavar="FOLDER",
+        help="Laptop mode: process clips recorded by the Pi "
+             "(default folder: exports/stereo/pi_events). "
+             "On the Pi run: python -m hawkeye.edge",
+    )
+    parser.add_argument(
+        "--inbox",
+        nargs="?",
+        const="DEFAULT",
+        default=None,
+        metavar="FOLDER",
+        help=argparse.SUPPRESS,  # old name for --from-pi
+    )
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
+
+    if args.config:
+        settings = get_settings(Path(args.config), reload=True)
+
+    baseline, behind, gaa_mode = resolve_goal_rig(
+        settings,
+        gaa_goal=True if args.gaa_goal else None,
+        baseline=args.baseline,
+        behind=args.behind,
+    )
+    settings.baseline_m = baseline
+    settings.behind_m = behind
+    settings.gaa_goal = gaa_mode
+    apply_settings(settings)
+    goal_txt = goal_label(gaa_mode, baseline, behind)
 
     if args.list:
         print("Probing cameras:")
@@ -386,14 +430,16 @@ def main() -> int:
             print(f"  Saved pair: L={saved[0]} R={saved[1]}")
         return 0
 
-    try:
-        cam_left, cam_right = plane.resolve_camera_pair(args.left, args.right)
-    except RuntimeError as e:
-        print(f"ERROR: {e}", file=sys.stderr)
+    from_pi_arg = args.from_pi if args.from_pi is not None else args.inbox
+    want_from_pi = from_pi_arg is not None
+    want_video = bool(args.video_left or args.video_right)
+    if want_from_pi and want_video:
+        print("ERROR: use either --from-pi or --video-left/right, not both.", file=sys.stderr)
+        return 1
+    if want_video and not (args.video_left and args.video_right):
+        print("ERROR: pass both --video-left and --video-right.", file=sys.stderr)
         return 1
 
-    baseline = float(args.baseline)
-    behind = float(args.behind)
     extend_up = float(args.extend)
     h_left = float(args.h_angle)
     h_right = -float(args.h_angle)
@@ -409,18 +455,75 @@ def main() -> int:
     confirm_s = max(0.4, float(args.confirm_s))
     model_path = args.model or plane.default_ball_model()
 
+    # ── From Pi (shared folder → YOLO on this laptop) ───────────────────────
+    if want_from_pi:
+        from hawkeye import event_package as pkg
+        from hawkeye.from_pi_app import run_from_pi
+
+        if args.inbox is not None and args.from_pi is None:
+            print("  Note: --inbox is now --from-pi", file=sys.stderr)
+        if args.left is not None or args.right is not None:
+            print("  Note: --from-pi ignores --left/--right (cams are on the Pi).", file=sys.stderr)
+        events_dir = (
+            pkg.DEFAULT_PI_EVENTS
+            if from_pi_arg in (None, "", "DEFAULT")
+            else Path(from_pi_arg)
+        )
+        print_mode_banner("FROM PI", f"{goal_txt}  ·  {events_dir}")
+        return run_from_pi(
+            events_dir=events_dir,
+            settings=settings,
+            baseline=baseline,
+            behind=behind,
+            gaa_mode=gaa_mode,
+            goal_txt=goal_txt,
+            h_angle=h_left,
+            v_angle=v_angle,
+            extend_up=extend_up,
+            rotate_deg=rotate_deg,
+            yolo_imgsz=yolo_imgsz,
+            model_path=model_path,
+            conf=float(args.conf),
+            no_help=bool(args.no_help),
+        )
+
+    cam_left = cam_right = None
+    src_label_l: int | str
+    src_label_r: int | str
+    if not want_video:
+        try:
+            cam_left, cam_right = plane.resolve_camera_pair(args.left, args.right)
+        except RuntimeError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            return 1
+        src_label_l, src_label_r = cam_left, cam_right
+    else:
+        src_label_l, src_label_r = args.video_left, args.video_right
+
     clicks = plane.ClickState()
     clicks.mode = "far"
     snap_l: np.ndarray | None = None
     snap_r: np.ndarray | None = None
-    mode = Mode.HELP if not args.no_help else Mode.ALIGN
+    # Start screen first (video/cams idle). --no-help jumps straight in.
+    mode = Mode.ALIGN if args.no_help else Mode.START
     return_mode = Mode.ALIGN
-    show_help = mode == Mode.HELP
+    show_help = False
+    started = bool(args.no_help)
 
     model: YOLO | None = None
     ball_classes: list[int] | None = None
-    motion_l = SkyMotionDetector(warmup_frames=8)
-    motion_r = SkyMotionDetector(warmup_frames=8)
+    motion_l = SkyMotionDetector(
+        warmup_frames=settings.motion_warmup_frames,
+        min_blob_area=settings.motion_min_blob_area,
+        max_blob_area=settings.motion_max_blob_area,
+        diff_threshold=settings.motion_diff_threshold,
+    )
+    motion_r = SkyMotionDetector(
+        warmup_frames=settings.motion_warmup_frames,
+        min_blob_area=settings.motion_min_blob_area,
+        max_blob_area=settings.motion_max_blob_area,
+        diff_threshold=settings.motion_diff_threshold,
+    )
     track_l = CamTrackState()
     track_r = CamTrackState()
 
@@ -435,6 +538,10 @@ def main() -> int:
     replay_idx = 0
     replay_auto = True
     replay_last_advance = 0.0
+    result_until = 0.0  # auto-return to WATCH after brief RESULT hold
+    motion_cool_until = 0.0  # ignore motion after false CHECK
+    yolo_stride_i = 0
+    last_yolo_dets: tuple = (None, None)
     raw_wh_l = (640, 480)
     raw_wh_r = (640, 480)
     fps_ema = 0.0
@@ -443,8 +550,28 @@ def main() -> int:
     toast = ""
     toast_until = 0.0
     just_locked = False
+    view_l: np.ndarray | None = None
+    view_r: np.ndarray | None = None
+    display_canvas: np.ndarray | None = None
+    if args.process_every is not None:
+        process_every = int(args.process_every)
+    else:
+        process_every = int(settings.process_every)
+    if args.fast:
+        process_every = max(2, process_every)
+    process_every = max(1, min(4, process_every))
+    show_plane = bool(settings.show_plane) and not bool(args.fast)
+    last_mr_l = last_mr_r = None
+    motion_scale = float(np.clip(settings.motion_scale, 0.25, 1.0))
+    yolo_stride_check = int(settings.yolo_stride_check)
+    yolo_stride_rec = int(settings.yolo_stride_rec)
+    motion_cooldown_s = float(settings.motion_cooldown_s)
 
-    mouse = {"x": 0, "y": 0, "clicked": False}
+    mouse = {
+        "x": 0, "y": 0, "released": False,
+        "down": False, "dragging": False, "dragged": False,
+        "last_x": 0, "last_y": 0, "down_x": 0, "down_y": 0,
+    }
 
     def _flash(msg: str, seconds: float = 2.0) -> None:
         nonlocal toast, toast_until
@@ -455,7 +582,25 @@ def main() -> int:
         if event == cv2.EVENT_LBUTTONDOWN:
             mouse["x"] = x
             mouse["y"] = y
-            mouse["clicked"] = True
+            mouse["last_x"] = x
+            mouse["last_y"] = y
+            mouse["down_x"] = x
+            mouse["down_y"] = y
+            mouse["down"] = True
+            mouse["dragging"] = False
+            mouse["dragged"] = False
+        elif event == cv2.EVENT_MOUSEMOVE and mouse["down"]:
+            mouse["x"] = x
+            mouse["y"] = y
+            if abs(x - mouse["down_x"]) + abs(y - mouse["down_y"]) >= 4:
+                mouse["dragging"] = True
+                mouse["dragged"] = True
+        elif event == cv2.EVENT_LBUTTONUP:
+            mouse["x"] = x
+            mouse["y"] = y
+            mouse["down"] = False
+            mouse["released"] = True
+            mouse["dragging"] = False
 
     layout = {
         "x0": 0, "y0": 0, "nw": 1, "nh": 1,
@@ -463,15 +608,58 @@ def main() -> int:
         "pair_y0": 0,
     }
 
+    def result_hold_s(ev_result: ev.EventResult) -> float:
+        """How long RESULT stays before returning to Watch."""
+        if ev_result.call == ev.EventCall.GOAL:
+            return float(settings.hold_goal_s)
+        if ev_result.call == ev.EventCall.WIDE:
+            return float(settings.hold_wide_s)
+        if ev_result.call == ev.EventCall.POST:
+            return float(settings.hold_post_s)
+        if ev_result.call == ev.EventCall.SHORT:
+            return float(settings.hold_short_s)
+        if ev_result.n_stereo <= 0:
+            return float(settings.hold_no_3d_s)
+        return float(settings.hold_no_cross_s)
+
+    def enter_result(ev_result: ev.EventResult, *, after_replay: bool = False) -> None:
+        """Show call briefly, then auto-return to Watch (does not block forever)."""
+        nonlocal mode, result_until, replay_auto
+        mode = Mode.RESULT
+        hold = result_hold_s(ev_result)
+        if after_replay:
+            hold = min(hold, 1.8)
+        result_until = time.time() + hold
+        replay_auto = False
+
+    def persist_plane_if_ready() -> None:
+        """Keep plane.json in sync after nudge / angle tweaks."""
+        if snap_l is None or snap_r is None:
+            return
+        plane.save_plane(
+            baseline, behind, abs(h_left), v_angle, extend_up,
+            focal_px, img_w, img_h, clicks, rotate_deg,
+            h_left=h_left, h_right=h_right,
+            v_left=v_angle, v_right=v_angle,
+            snap_l=snap_l, snap_r=snap_r,
+            left_index=cam_left, right_index=cam_right,
+        )
+
     def enter_watch() -> None:
-        nonlocal mode, play_phase, confirm_until, processing_hint
+        nonlocal mode, play_phase, confirm_until, processing_hint, result_until
+        nonlocal last_yolo_dets, yolo_stride_i
         mode = Mode.PLAY
         play_phase = ev.PlayPhase.WATCH
         confirm_until = 0.0
+        result_until = 0.0
         processing_hint = worker.busy
         record.clear()
         track_l.reset()
         track_r.reset()
+        motion_l.reset()
+        motion_r.reset()
+        last_yolo_dets = (None, None)
+        yolo_stride_i = 0
 
     def ensure_model() -> bool:
         nonlocal model, ball_classes
@@ -482,19 +670,33 @@ def main() -> int:
 
     ae_l = ae_r = None
     cap_l = cap_r = None
+    video_n = 0
     try:
-        print(f"\nOpening left camera ({cam_left})...")
-        cap_l = plane.open_camera(cam_left)
-        time.sleep(0.4)
-        print(f"Opening right camera ({cam_right})...")
-        cap_r = plane.open_camera(cam_right)
-        plane.save_cameras(cam_left, cam_right)
+        if want_video:
+            path_l = plane.resolve_media_path(args.video_left, "Video")
+            path_r = plane.resolve_media_path(args.video_right, "Video")
+            print(f"\nOpening left video:  {path_l}")
+            cap_l = plane.open_video(path_l)
+            print(f"Opening right video: {path_r}")
+            cap_r = plane.open_video(path_r)
+            src_label_l, src_label_r = path_l.name, path_r.name
+            video_n = min(plane.video_frame_count(cap_l), plane.video_frame_count(cap_r))
+            plane.seek_videos(cap_l, cap_r, 0, video_n)
+            # File playback: skip camera AE (no UVC exposure controls)
+            ae_enabled = False
+        else:
+            print(f"\nOpening left camera ({cam_left})...")
+            cap_l = plane.open_camera(cam_left)
+            time.sleep(0.4)
+            print(f"Opening right camera ({cam_right})...")
+            cap_r = plane.open_camera(cam_right)
+            plane.save_cameras(cam_left, cam_right)
 
-        if ae_enabled:
-            print("Starting sky auto-exposure (left)...")
-            ae_l = SoftwareAutoExposure(cap_l)
-            print("Starting sky auto-exposure (right)...")
-            ae_r = SoftwareAutoExposure(cap_r)
+            if ae_enabled:
+                print("Starting sky auto-exposure (left)...")
+                ae_l = SoftwareAutoExposure(cap_l)
+                print("Starting sky auto-exposure (right)...")
+                ae_r = SoftwareAutoExposure(cap_r)
 
         ok_l, probe_l = plane.read_cam(cap_l)
         ok_r, probe_r = plane.read_cam(cap_r)
@@ -511,6 +713,7 @@ def main() -> int:
 
         view_l = plane.orient_frame(probe_l, rotate_deg)
         view_r = plane.orient_frame(probe_r, rotate_deg)
+        frame_l, frame_r = probe_l, probe_r
         img_w, img_h = view_l.shape[1], view_l.shape[0]
         img_w_r, img_h_r = view_r.shape[1], view_r.shape[0]
         if args.focal is not None:
@@ -524,15 +727,34 @@ def main() -> int:
         data = plane.load_plane()
         plane_loaded = data is not None
         cfg.print_summary(focal_px, focal_src, behind_m=behind)
-        print_startup_guide(cam_left, cam_right, model_path, plane_loaded, ae_enabled)
+        print_mode_banner(
+            "VIDEO" if want_video else "LOCAL LIVE",
+            goal_txt,
+        )
+        print_startup_guide(
+            src_label_l, src_label_r, model_path, plane_loaded, ae_enabled,
+            goal_txt=goal_txt,
+        )
+        cfg_note = settings.source_path.name if settings.source_path else "defaults"
         print(
+            f"  Config     {cfg_note}\n"
             f"  Event defaults: imgsz={yolo_imgsz}  buffer×{buf_scale:.2f}  "
-            f"crop={'on' if enable_crop else 'off'}\n"
+            f"crop={'on' if enable_crop else 'off'}  "
+            f"WATCH every {process_every} frame(s)  plane={'on' if show_plane else 'off'}"
+            + ("  [fast]" if args.fast else "")
+            + (f"  video frames={video_n}" if want_video else "")
+            + "\n"
         )
 
+        # behind_m = lens offset for stereo 3D only. Align snaps posts in the
+        # image against a Z=0 coplanar post model (behind=0) so changing behind
+        # never slides the goal-plane / post overlay.
         xyz_l, xyz_r = cfg.camera_positions(baseline, behind)
         pos_l = np.array(xyz_l)
         pos_r = np.array(xyz_r)
+        xyz_ol, xyz_or = cfg.camera_positions(baseline, 0.0)
+        pos_ol = np.array(xyz_ol)
+        pos_or = np.array(xyz_or)
 
         def build_projs():
             return (
@@ -540,15 +762,94 @@ def main() -> int:
                 make_proj_matrix(pos_r, h_right, v_angle, focal_r, img_w_r, img_h_r),
             )
 
+        def build_overlay_projs():
+            return (
+                make_proj_matrix(pos_ol, h_left, v_angle, focal_px, img_w, img_h),
+                make_proj_matrix(pos_or, h_right, v_angle, focal_r, img_w_r, img_h_r),
+            )
+
+        # Cache projection + plane overlays (rebuilding the grid every frame was expensive)
+        P1, P2 = build_projs()
+        Po1, Po2 = build_overlay_projs()
+        y_vis = max(0.0, float(cfg.lowest_visible_on_far_post(baseline, behind, v_angle)[1]))
+        plane_cache_key: tuple | None = None
+        plane_overlay_l: np.ndarray | None = None
+        plane_overlay_r: np.ndarray | None = None
+
+        def invalidate_plane_cache() -> None:
+            nonlocal plane_cache_key, plane_overlay_l, plane_overlay_r, P1, P2, Po1, Po2, y_vis
+            plane_cache_key = None
+            plane_overlay_l = plane_overlay_r = None
+            P1, P2 = build_projs()
+            Po1, Po2 = build_overlay_projs()
+            y_vis = max(
+                0.0,
+                float(cfg.lowest_visible_on_far_post(baseline, behind, v_angle)[1]),
+            )
+
+        def ensure_plane_overlays(
+            shape_l: tuple[int, int],
+            shape_r: tuple[int, int],
+            *,
+            posts_only: bool,
+            compact: bool,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            nonlocal plane_cache_key, plane_overlay_l, plane_overlay_r, P1, P2, Po1, Po2
+            half = baseline / 2.0
+            pin_l = pin_xl = pin_r = pin_xr = None
+            if snap_l is not None and len(clicks.far_l) >= 2:
+                pin_l, pin_xl = _pin_from_clicks(
+                    Po1, clicks.far_l, baseline, extend_up, +half,
+                )
+            if snap_r is not None and len(clicks.far_r) >= 2:
+                pin_r, pin_xr = _pin_from_clicks(
+                    Po2, clicks.far_r, baseline, extend_up, -half,
+                )
+            key = (
+                shape_l, shape_r, posts_only, compact,
+                round(h_left, 3), round(h_right, 3), round(v_angle, 3),
+                round(extend_up, 3), round(float(focal_px), 2), round(float(focal_r), 2),
+                rotate_deg,
+                None if snap_l is None else id(snap_l),
+                None if snap_r is None else id(snap_r),
+                tuple(clicks.far_l), tuple(clicks.far_r),
+                pin_xl, pin_xr,
+            )
+            if (
+                plane_cache_key != key
+                or plane_overlay_l is None
+                or plane_overlay_r is None
+            ):
+                P1, P2 = build_projs()
+                Po1, Po2 = build_overlay_projs()
+                # Recompute pins with fresh Po (size / aim may have changed)
+                if snap_l is not None and len(clicks.far_l) >= 2:
+                    pin_l, pin_xl = _pin_from_clicks(
+                        Po1, clicks.far_l, baseline, extend_up, +half,
+                    )
+                if snap_r is not None and len(clicks.far_r) >= 2:
+                    pin_r, pin_xr = _pin_from_clicks(
+                        Po2, clicks.far_r, baseline, extend_up, -half,
+                    )
+                plane_overlay_l = plane.build_plane_overlay(
+                    shape_l, Po1, baseline, extend_up, pos_ol, pos_or, "L",
+                    affine=snap_l, compact=compact, posts_only=posts_only,
+                    pin_uv=pin_l, pin_post_x=pin_xl,
+                )
+                plane_overlay_r = plane.build_plane_overlay(
+                    shape_r, Po2, baseline, extend_up, pos_ol, pos_or, "R",
+                    affine=snap_r, compact=compact, posts_only=posts_only,
+                    pin_uv=pin_r, pin_post_x=pin_xr,
+                )
+                plane_cache_key = key
+            return plane_overlay_l, plane_overlay_r
+
         if data is not None:
             h_left = float(data.get("h_left_deg", data.get("h_angle_deg", h_left)))
             h_right = float(data.get("h_right_deg", -abs(h_left)))
             v_angle = float(data.get("v_angle_deg", v_angle))
             extend_up = float(data.get("extend_up_m", extend_up))
-            behind = float(data.get("cam_behind_post_m", behind))
-            xyz_l, xyz_r = cfg.camera_positions(baseline, behind)
-            pos_l = np.array(xyz_l)
-            pos_r = np.array(xyz_r)
+            # behind_m stays from hawkeye.toml / --behind — Align never moves it
             rd = int(data.get("rotate_deg", rotate_deg))
             if rd in (0, 90, 270):
                 rotate_deg = rd
@@ -557,6 +858,7 @@ def main() -> int:
             sr = data.get("overlay_snap_right")
             snap_l = None if sl is None else np.array(sl, dtype=np.float64)
             snap_r = None if sr is None else np.array(sr, dtype=np.float64)
+            invalidate_plane_cache()
             if snap_l is not None and snap_r is not None:
                 return_mode = Mode.PLAY
                 if args.no_help:
@@ -565,54 +867,109 @@ def main() -> int:
             else:
                 print(f"  Loaded {plane.PLANE_PATH.name} — finish Align")
 
+        # Warm YOLO during idle start so the first ball hit doesn't stall FPS
+        if Path(model_path).exists():
+            print(f"  Preloading model {Path(model_path).name}…")
+            ensure_model()
+
         cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-        cv2.resizeWindow(WINDOW, 1400, 900)
+        cv2.resizeWindow(WINDOW, int(settings.window_width), int(settings.window_height))
         cv2.setMouseCallback(WINDOW, on_mouse)
+
+        def leave_start() -> None:
+            """Enter app from splash — Align if needed, else Play."""
+            nonlocal mode, show_help, started, return_mode
+            started = True
+            show_help = False
+            if want_video and cap_l is not None and cap_r is not None:
+                plane.seek_videos(cap_l, cap_r, 0, video_n)
+            if snap_l is not None and snap_r is not None:
+                enter_watch()
+                print("  → WATCH")
+            else:
+                mode = Mode.ALIGN
+                return_mode = Mode.ALIGN
+                print("  → ALIGN")
 
         while True:
             worker.pump()
+
+            # ── Start screen: no video advance / no processing ──────────────
+            if mode == Mode.START and not started:
+                win = window_client_size() or (1400, 900)
+                splash = ui.draw_start_screen(
+                    win[0],
+                    win[1],
+                    ui.StartInfo(
+                        source_l=str(src_label_l),
+                        source_r=str(src_label_r),
+                        model_name=Path(model_path).name,
+                        plane_ready=snap_l is not None and snap_r is not None,
+                        video_mode=want_video,
+                        ae_on=ae_enabled,
+                        imgsz=yolo_imgsz,
+                        goal_txt=goal_txt,
+                    ),
+                    time.time(),
+                )
+                if show_help:
+                    checklist = [
+                        (f"Source L  {src_label_l}", True),
+                        (f"Source R  {src_label_r}", True),
+                        (goal_txt, True),
+                        ("Sky auto-exposure", ae_enabled and (ae_l is not None or want_video)),
+                        (f"Model {Path(model_path).name}", True),
+                        ("Watch → Check → Rec → Decide", True),
+                        ("Posts aligned (both cams)", snap_l is not None and snap_r is not None),
+                        (f"Saved {plane.PLANE_PATH.name}", plane.PLANE_PATH.exists()),
+                    ]
+                    ui.draw_help_card(
+                        splash, checklist,
+                        snap_l is not None and snap_r is not None,
+                    )
+                cv2.imshow(WINDOW, splash)
+                key = cv2.waitKey(16) & 0xFF
+                if key in (ord("q"), ord("Q"), 27):
+                    break
+                if key in (ord("h"), ord("H")):
+                    show_help = not show_help
+                    continue
+                if key in (13, ord(" "), ord("p"), ord("P"), ord("s"), ord("S")):
+                    if show_help:
+                        show_help = False
+                    leave_start()
+                continue
+
             done = worker.pop_result()
             if done is not None:
                 last_event = done
                 processing_hint = False
-                mode = Mode.RESULT
-                if done.call == ev.EventCall.GOAL:
-                    banner_flash = "GOAL"
-                elif done.call == ev.EventCall.WIDE:
-                    banner_flash = "WIDE"
-                elif done.call == ev.EventCall.SHORT:
-                    banner_flash = "TOO SHORT"
-                else:
-                    banner_flash = "NO CROSS"
-                _flash(f"{banner_flash}  ·  Space/I replay  ·  Enter watch", 3.5)
+                banner_flash = done.banner or done.call.value.upper().replace("_", " ")
                 print(
-                    f"  Event → {done.call.value.upper()}  "
+                    f"  Event → {banner_flash}  "
                     f"({done.message})  saved={done.saved_path}"
                 )
-                # Instant replay for decisive calls feels like broadcast Hawkeye
-                if done.call in (ev.EventCall.GOAL, ev.EventCall.WIDE) and done.frames_l:
+                # Decisive calls: auto-replay, then brief RESULT, then Watch.
+                # NO CROSS / SHORT / NO 3D: short RESULT hold only (no forever stick).
+                if (
+                    done.call in (ev.EventCall.GOAL, ev.EventCall.WIDE, ev.EventCall.POST)
+                    and done.frames_l
+                ):
                     mode = Mode.REPLAY
+                    result_until = 0.0
                     replay_idx = 0
                     replay_auto = True
                     replay_last_advance = time.time()
+                    _flash(f"{banner_flash}  ·  replaying", 1.6)
+                else:
+                    enter_result(done)
+                    can_replay = bool(done.frames_l)
+                    tip = " ·  I replay" if can_replay else ""
+                    _flash(f"{banner_flash}{tip}  ·  back to watch", result_hold_s(done))
 
             ring_call = ""
-            if mode != Mode.REPLAY:
-                ok_l, next_l = plane.read_cam(cap_l)
-                ok_r, next_r = plane.read_cam(cap_r)
-                if not ok_l or next_l is None or not ok_r or next_r is None:
-                    time.sleep(0.02)
-                    continue
-                if ae_l is not None and ae_enabled:
-                    next_l = ae_l.process(next_l)
-                if ae_r is not None and ae_enabled:
-                    next_r = ae_r.process(next_r)
-                frame_l, frame_r = next_l, next_r
-                raw_wh_l = (frame_l.shape[1], frame_l.shape[0])
-                raw_wh_r = (frame_r.shape[1], frame_r.shape[0])
-                view_l = plane.orient_frame(frame_l, rotate_deg)
-                view_r = plane.orient_frame(frame_r, rotate_deg)
-            else:
+            # Freeze feed on RESULT so video doesn't burn through under a stuck banner
+            if mode == Mode.REPLAY:
                 if last_event is None or not last_event.frames_l:
                     enter_watch()
                     print("  Replay empty → WATCH")
@@ -625,46 +982,116 @@ def main() -> int:
                     if replay_idx < n_rep - 1:
                         replay_idx += 1
                     else:
-                        replay_auto = False
-                        mode = Mode.RESULT
+                        # End of auto-replay → brief RESULT, then Watch
+                        if last_event is not None:
+                            enter_result(last_event, after_replay=True)
+                            _flash(
+                                f"{last_event.banner}  ·  back to watch",
+                                result_hold_s(last_event),
+                            )
                 frame_l = last_event.frames_l[replay_idx]
                 frame_r = last_event.frames_r[replay_idx]
                 ring_call = last_event.call.value
                 view_l, view_r = frame_l, frame_r
+            elif mode != Mode.RESULT:
+                ok_l, next_l = plane.read_cam(cap_l)
+                ok_r, next_r = plane.read_cam(cap_r)
+                if want_video and (not ok_l or next_l is None or not ok_r or next_r is None):
+                    plane.seek_videos(cap_l, cap_r, 0, video_n)
+                    ok_l, next_l = plane.read_cam(cap_l)
+                    ok_r, next_r = plane.read_cam(cap_r)
+                    track_l.reset()
+                    track_r.reset()
+                    motion_l = SkyMotionDetector(
+                        warmup_frames=settings.motion_warmup_frames,
+                        min_blob_area=settings.motion_min_blob_area,
+                        max_blob_area=settings.motion_max_blob_area,
+                        diff_threshold=settings.motion_diff_threshold,
+                    )
+                    motion_r = SkyMotionDetector(
+                        warmup_frames=settings.motion_warmup_frames,
+                        min_blob_area=settings.motion_min_blob_area,
+                        max_blob_area=settings.motion_max_blob_area,
+                        diff_threshold=settings.motion_diff_threshold,
+                    )
+                if not ok_l or next_l is None or not ok_r or next_r is None:
+                    time.sleep(0.02)
+                    continue
+                if ae_l is not None and ae_enabled:
+                    next_l = ae_l.process(next_l)
+                if ae_r is not None and ae_enabled:
+                    next_r = ae_r.process(next_r)
+                frame_l, frame_r = next_l, next_r
+                raw_wh_l = (frame_l.shape[1], frame_l.shape[0])
+                raw_wh_r = (frame_r.shape[1], frame_r.shape[0])
+                view_l = plane.orient_frame(frame_l, rotate_deg)
+                view_r = plane.orient_frame(frame_r, rotate_deg)
+            elif view_l is None or view_r is None:
+                # RESULT with no frozen frame yet — grab one
+                ok_l, next_l = plane.read_cam(cap_l)
+                ok_r, next_r = plane.read_cam(cap_r)
+                if ok_l and next_l is not None and ok_r and next_r is not None:
+                    view_l = plane.orient_frame(next_l, rotate_deg)
+                    view_r = plane.orient_frame(next_r, rotate_deg)
 
-            img_w, img_h = view_l.shape[1], view_l.shape[0]
-            img_w_r, img_h_r = view_r.shape[1], view_r.shape[0]
-            if args.focal is not None:
-                focal_px = float(args.focal)
-                focal_r = focal_px * (img_w_r / img_w) if img_w else focal_px
-            else:
-                focal_px, _ = cfg.get_focal_px(img_w)
-                focal_r, _ = cfg.get_focal_px(img_w_r)
-            P1, P2 = build_projs()
+            if view_l is None or view_r is None:
+                time.sleep(0.02)
+                continue
+
+            # Size / focal can change if rotate flips portrait; refresh cache then
+            if (
+                view_l.shape[1] != img_w
+                or view_l.shape[0] != img_h
+                or view_r.shape[1] != img_w_r
+                or view_r.shape[0] != img_h_r
+            ):
+                img_w, img_h = view_l.shape[1], view_l.shape[0]
+                img_w_r, img_h_r = view_r.shape[1], view_r.shape[0]
+                if args.focal is not None:
+                    focal_px = float(args.focal)
+                    focal_r = focal_px * (img_w_r / img_w) if img_w else focal_px
+                else:
+                    focal_px, _ = cfg.get_focal_px(img_w)
+                    focal_r, _ = cfg.get_focal_px(img_w_r)
+                invalidate_plane_cache()
 
             now = time.time()
             dt = max(now - last_t, 1e-6)
             last_t = now
-            fps_ema = (1.0 / dt) if frame_i == 0 else (0.9 * fps_ema + 0.1 / dt)
+            inst_fps = 1.0 / dt
+            # Ignore the first frames (window / decode warmup) so EMA doesn't stick at 8–10
+            if frame_i < 12:
+                fps_ema = inst_fps
+            else:
+                fps_ema = 0.8 * fps_ema + 0.2 * inst_fps
             frame_i += 1
             if frame_i % 15 == 0:
                 preroll.resize_for_fps(fps_ema)
 
+            # RESULT is temporary — auto-return to Watch (NO CROSS used to stick forever)
+            if (
+                mode == Mode.RESULT
+                and result_until > 0.0
+                and now >= result_until
+                and not show_help
+            ):
+                enter_watch()
+                _flash("Watching", 0.9)
+                print("  → WATCH (auto)")
+                continue
+
             disp_l = view_l.copy()
             disp_r = view_r.copy()
-            _, y_vis, _ = cfg.lowest_visible_on_far_post(baseline, behind, v_angle)
-            y_vis = max(0.0, float(y_vis))
-            compact = mode not in (Mode.ALIGN, Mode.HELP)
-            # Skip heavy plane draw on replay buffers; keep it for live/align/result
-            if mode != Mode.REPLAY:
-                plane.draw_goal_plane(
-                    disp_l, P1, baseline, extend_up, pos_l, pos_r, "L",
-                    show_point_labels=False, y_vis_min=y_vis, affine=snap_l, compact=compact,
+            # ALIGN/PLAY: posts only (Align locks posts, not the plane). RESULT: compact grid.
+            if show_plane and mode != Mode.REPLAY:
+                posts_only = mode in (Mode.ALIGN, Mode.PLAY)
+                ov_l, ov_r = ensure_plane_overlays(
+                    disp_l.shape[:2], disp_r.shape[:2],
+                    posts_only=posts_only,
+                    compact=True,
                 )
-                plane.draw_goal_plane(
-                    disp_r, P2, baseline, extend_up, pos_l, pos_r, "R",
-                    show_point_labels=False, y_vis_min=y_vis, affine=snap_r, compact=compact,
-                )
+                plane.stamp_plane_overlay(disp_l, ov_l)
+                plane.stamp_plane_overlay(disp_r, ov_r)
 
             aligned = snap_l is not None and snap_r is not None
             calib = ui.get_calib_step(
@@ -684,47 +1111,76 @@ def main() -> int:
             rec_frames_ui = None
 
             if mode == Mode.PLAY and aligned:
-                mr_l, mr_r = run_motion(motion_l, motion_r, view_l, view_r)
+                # WATCH: optional frame skip for motion (display still updates every frame).
+                # CHECK/REC always process — skipping there misses the ball.
+                run_sense = (
+                    play_phase != ev.PlayPhase.WATCH
+                    or (frame_i % process_every) == 0
+                    or last_mr_l is None
+                )
+                if run_sense:
+                    last_mr_l, last_mr_r = run_motion(
+                        motion_l, motion_r, view_l, view_r, scale=motion_scale,
+                    )
+                mr_l, mr_r = last_mr_l, last_mr_r
                 has_motion = bool(mr_l.blobs) or bool(mr_r.blobs)
+                if now < motion_cool_until:
+                    has_motion = False
+
+                def _maybe_yolo(force: bool = False):
+                    """Run YOLO on a stride so CHECK/REC don't lock FPS at ~10."""
+                    nonlocal yolo_stride_i, last_yolo_dets
+                    yolo_stride_i += 1
+                    stride = (
+                        yolo_stride_check
+                        if play_phase == ev.PlayPhase.CONFIRM
+                        else yolo_stride_rec
+                    )
+                    if force or yolo_stride_i == 1 or (yolo_stride_i % stride) == 0:
+                        if ensure_model() and model is not None:
+                            last_yolo_dets = run_yolo_pair(
+                                model, view_l, view_r, mr_l, mr_r, track_l, track_r,
+                                args.conf, ball_classes, yolo_imgsz, now, fps_ema, enable_crop,
+                            )
+                    return last_yolo_dets
 
                 if play_phase == ev.PlayPhase.WATCH:
-                    preroll.push(view_l, view_r)
+                    preroll.push(view_l, view_r)  # keep every frame for pre-roll fidelity
                     phase_name = "WATCH"
-                    if has_motion and ensure_model() and model is not None:
+                    if has_motion and run_sense and ensure_model() and model is not None:
                         play_phase = ev.PlayPhase.CONFIRM
                         confirm_until = now + confirm_s
+                        yolo_stride_i = 0
                         print("  motion → CHECK")
-                        det_l, det_r = run_yolo_pair(
-                            model, view_l, view_r, mr_l, mr_r, track_l, track_r,
-                            args.conf, ball_classes, yolo_imgsz, now, fps_ema, enable_crop,
-                        )
+                        det_l, det_r = _maybe_yolo(force=True)
                         if det_l is not None or det_r is not None:
                             n_pre = _start_record_from_hit(
                                 record, preroll, now, view_l, view_r, det_l, det_r,
                             )
                             play_phase = ev.PlayPhase.RECORD
                             phase_name = "REC"
+                            yolo_stride_i = 0
                             print(f"  ball → REC  (preroll={n_pre})")
 
                 elif play_phase == ev.PlayPhase.CONFIRM:
                     preroll.push(view_l, view_r)
                     phase_name = "CHECK"
-                    if ensure_model() and model is not None:
-                        det_l, det_r = run_yolo_pair(
-                            model, view_l, view_r, mr_l, mr_r, track_l, track_r,
-                            args.conf, ball_classes, yolo_imgsz, now, fps_ema, enable_crop,
-                        )
+                    det_l, det_r = _maybe_yolo()
                     if det_l is not None or det_r is not None:
                         n_pre = _start_record_from_hit(
                             record, preroll, now, view_l, view_r, det_l, det_r,
                         )
                         play_phase = ev.PlayPhase.RECORD
                         phase_name = "REC"
+                        yolo_stride_i = 0
                         print(f"  ball → REC  (preroll={n_pre})")
                     elif now > confirm_until:
                         play_phase = ev.PlayPhase.WATCH
                         track_l.reset()
                         track_r.reset()
+                        last_yolo_dets = (None, None)
+                        motion_cool_until = now + motion_cooldown_s
+                        _flash("No ball — still watching", 1.0)
                         print("  CHECK timeout → WATCH")
 
                 elif play_phase == ev.PlayPhase.RECORD:
@@ -733,11 +1189,7 @@ def main() -> int:
                         ev.MIN_TRACK_FRAMES + 1,
                         int(ev.MAX_BUFFER_S * max(fps_ema, 12.0)),
                     )
-                    if ensure_model() and model is not None:
-                        det_l, det_r = run_yolo_pair(
-                            model, view_l, view_r, mr_l, mr_r, track_l, track_r,
-                            args.conf, ball_classes, yolo_imgsz, now, fps_ema, enable_crop,
-                        )
+                    det_l, det_r = _maybe_yolo()
                     small_l = ev.shrink(view_l, buf_scale)
                     small_r = ev.shrink(view_r, buf_scale)
                     det_l_b = ev.scale_det_to_buffer(
@@ -785,6 +1237,7 @@ def main() -> int:
                                 print(f"  REC end → queued ({n} frames)")
                         else:
                             print(f"  REC discarded (short: {n})")
+                            _flash("Too short — still watching", 1.1)
                         record.clear()
                         preroll.clear()
                         track_l.reset()
@@ -800,8 +1253,15 @@ def main() -> int:
                     ball_call, banner, color = "goal", "GOAL", plane.COL_CALL_GREEN
                 elif last_event.call == ev.EventCall.WIDE:
                     ball_call, banner, color = "wide", "WIDE", plane.COL_CALL_RED
+                elif last_event.call == ev.EventCall.POST:
+                    ball_call, banner, color = "post", "ON POST", plane.COL_CALL_BLUE
+                elif last_event.call == ev.EventCall.SHORT:
+                    ball_call, banner, color = "none", "TOO SHORT", ui.WARN
                 else:
+                    # NO CROSS / NO 3D — use decide banner; drop big flash near auto-return
                     ball_call, banner, color = "none", last_event.banner, ui.WARN
+                    if result_until > 0 and (result_until - now) < 0.35:
+                        banner = ""
 
             elif mode == Mode.REPLAY and last_event is not None:
                 phase_name = "REPLAY"
@@ -809,6 +1269,8 @@ def main() -> int:
                     ball_call, banner, color = "goal", "GOAL", plane.COL_CALL_GREEN
                 elif last_event.call == ev.EventCall.WIDE:
                     ball_call, banner, color = "wide", "WIDE", plane.COL_CALL_RED
+                elif last_event.call == ev.EventCall.POST:
+                    ball_call, banner, color = "post", "ON POST", plane.COL_CALL_BLUE
                 else:
                     ball_call, banner, color = ring_call, last_event.banner, ui.WARN
                 if last_event.dets and replay_idx < len(last_event.dets):
@@ -816,7 +1278,23 @@ def main() -> int:
                     _paint_det(disp_l, fd.det_l)
                     _paint_det(disp_r, fd.det_r)
 
-            if mode not in (Mode.ALIGN, Mode.HELP, Mode.REPLAY):
+            # Replay distance: lookup only (triangulated during decide worker)
+            distance_xyz: tuple[float, float, float] | None = None
+            distance_side = ""
+            if mode == Mode.REPLAY and last_event is not None:
+                fx = last_event.frame_xyz
+                if fx and 0 <= replay_idx < len(fx) and fx[replay_idx] is not None:
+                    distance_xyz = fx[replay_idx]
+                    distance_side = plane.plane_side_label(distance_xyz[2])
+                elif last_event.crossing_xyz is not None:
+                    # Fallback: show crossing if this frame had no stereo
+                    distance_xyz = last_event.crossing_xyz
+                    distance_side = "crossing"
+            elif mode == Mode.RESULT and last_event is not None and last_event.crossing_xyz:
+                distance_xyz = last_event.crossing_xyz
+                distance_side = "crossing"
+
+            if mode not in (Mode.ALIGN, Mode.HELP, Mode.REPLAY, Mode.START):
                 plane.draw_camera_hud(disp_l, "L", rotate_deg, show_north=False)
                 plane.draw_camera_hud(disp_r, "R", rotate_deg, show_north=False)
 
@@ -826,9 +1304,12 @@ def main() -> int:
 
             event_label = ""
             if last_event is not None:
-                event_label = last_event.call.value
+                event_label = last_event.banner or last_event.call.value
 
             play_phase_ui = phase_name if mode == Mode.PLAY else mode.name
+            result_left = ""
+            if mode == Mode.RESULT and result_until > now:
+                result_left = f"{max(0.0, result_until - now):.1f}s"
             primary, key_chips, dock_accent = ui.dock_for_mode(
                 mode.name if mode != Mode.PLAY else "PLAY",
                 aligned=aligned,
@@ -839,6 +1320,7 @@ def main() -> int:
                 replay_idx=replay_idx,
                 replay_n=len(last_event.frames_l) if last_event else 0,
                 event=event_label,
+                result_eta=result_left,
                 snap_l=snap_l is not None,
                 snap_r=snap_r is not None,
                 play_phase=play_phase_ui if mode == Mode.PLAY else "WATCH",
@@ -849,19 +1331,38 @@ def main() -> int:
             checklist = None
             if show_help or mode == Mode.HELP:
                 checklist = [
-                    (f"Cameras L={cam_left} R={cam_right}", True),
-                    ("Sky auto-exposure", ae_enabled and ae_l is not None),
+                    (f"Source L  {src_label_l}", True),
+                    (f"Source R  {src_label_r}", True),
+                    (goal_txt, True),
+                    ("Sky auto-exposure", ae_enabled and (ae_l is not None or want_video)),
                     (f"Model {Path(model_path).name}", True),
                     ("Watch → Check → Rec → Decide", True),
-                    ("Plane overlay snapped (both cams)", aligned),
+                    ("Posts aligned (both cams)", aligned),
                     (f"Saved {plane.PLANE_PATH.name}", plane.PLANE_PATH.exists()),
                 ]
 
             top_mode = phase_name if mode == Mode.PLAY else mode.name
+            frame_note = ""
+            if want_video and video_n > 0 and cap_l is not None:
+                pos = int(cap_l.get(cv2.CAP_PROP_POS_FRAMES) or 0)
+                frame_note = f"frame {max(1, pos)}/{video_n}"
+            hud = ui.HudInfo(
+                mode_name=top_mode,
+                fps=fps_ema,
+                source_l=str(src_label_l),
+                source_r=str(src_label_r),
+                phase=phase_name if mode == Mode.PLAY else "",
+                imgsz=yolo_imgsz,
+                ae_on=ae_enabled,
+                aligned=aligned,
+                video_mode=want_video,
+                frame_note=frame_note,
+                buffer_scale=buf_scale,
+                extra_chips=[goal_txt],
+            )
             packed, pair_y0, pair_h = ui.compose_chrome(
                 combo,
-                top_mode,
-                fps_ema,
+                hud,
                 primary,
                 key_chips,
                 dock_accent if mode != Mode.PLAY else (
@@ -874,15 +1375,21 @@ def main() -> int:
                 call_banner=(ball_call, banner, color) if banner else None,
                 help_checklist=checklist,
                 help_aligned=aligned,
-                subtitle="event" if mode == Mode.PLAY else "",
                 rec_frames=rec_frames_ui,
                 processing=processing_hint and mode == Mode.PLAY,
                 processing_busy=True,
                 now=now,
+                distance_xyz=distance_xyz,
+                distance_pos_l=pos_l if distance_xyz else None,
+                distance_pos_r=pos_r if distance_xyz else None,
+                distance_side=distance_side,
             )
 
             win = window_client_size() or (1400, 900)
-            canvas, x0, y0, nw, nh = plane.letterbox(packed, win[0], win[1])
+            canvas, x0, y0, nw, nh = plane.letterbox(
+                packed, win[0], win[1], canvas=display_canvas,
+            )
+            display_canvas = canvas
             layout.update({
                 "x0": x0, "y0": y0, "nw": nw, "nh": nh,
                 "src_w": packed.shape[1], "src_h": packed.shape[0],
@@ -891,22 +1398,84 @@ def main() -> int:
             })
             cv2.imshow(WINDOW, canvas)
 
-            if mouse["clicked"]:
-                mouse["clicked"] = False
-                if mode == Mode.ALIGN and not show_help and not calib.done:
+            # Align: drag to nudge posts (same idea as plane_calib overlay slide)
+            if (
+                mode == Mode.ALIGN
+                and not show_help
+                and mouse["down"]
+                and mouse["dragging"]
+                and view_l is not None
+                and view_r is not None
+            ):
+                hit = _click_to_panel(mouse["x"], mouse["y"], layout, view_l, view_r)
+                if hit is not None:
+                    side, _xy = hit
+                    dx = mouse["x"] - mouse["last_x"]
+                    dy = mouse["y"] - mouse["last_y"]
+                    scale_x = layout["src_w"] / max(layout["nw"], 1)
+                    scale_y = layout["pair_h"] / max(layout["nh"], 1)
+                    idx = dx * scale_x
+                    idy = dy * scale_y
+                    if abs(idx) >= 0.5 or abs(idy) >= 0.5:
+                        if side == "L":
+                            snap_l = plane.nudge_affine(snap_l, idx, idy)
+                            clicks.far_l = _nudge_click_pts(clicks.far_l, idx, idy)
+                        else:
+                            snap_r = plane.nudge_affine(snap_r, idx, idy)
+                            clicks.far_r = _nudge_click_pts(clicks.far_r, idx, idy)
+                        invalidate_plane_cache()
+                        just_locked = False
+                mouse["last_x"] = mouse["x"]
+                mouse["last_y"] = mouse["y"]
+
+            if mouse["released"]:
+                mouse["released"] = False
+                was_drag = bool(mouse["dragged"])
+                mouse["dragged"] = False
+                if was_drag:
+                    if mode == Mode.ALIGN and (snap_l is not None or snap_r is not None):
+                        plane.save_plane(
+                            baseline, behind, abs(h_left), v_angle, extend_up,
+                            focal_px, img_w, img_h, clicks, rotate_deg,
+                            h_left=h_left, h_right=h_right,
+                            v_left=v_angle, v_right=v_angle,
+                            snap_l=snap_l, snap_r=snap_r,
+                            left_index=cam_left, right_index=cam_right,
+                        )
+                        _flash("Posts nudged — saved", 1.2)
+                elif mode == Mode.ALIGN and not show_help and view_l is not None:
                     hit = _click_to_panel(mouse["x"], mouse["y"], layout, view_l, view_r)
                     if hit is not None:
                         side, xy = hit
-                        if side != calib.side:
-                            want = "LEFT" if calib.side == "L" else "RIGHT"
+                        # Locked? Click a cam to re-mark that side (BOT→TOP), like plane_calib
+                        if calib.done:
+                            if side == "L":
+                                clicks.far_l.clear()
+                                snap_l = None
+                            else:
+                                clicks.far_r.clear()
+                                snap_r = None
+                            just_locked = False
+                            invalidate_plane_cache()
+
+                        calib_now = ui.get_calib_step(
+                            len(clicks.far_l), len(clicks.far_r),
+                            snap_l is not None, snap_r is not None,
+                        )
+                        if calib_now.done:
+                            pass
+                        elif calib_now.side and side != calib_now.side:
+                            want = "LEFT" if calib_now.side == "L" else "RIGHT"
                             _flash(f"Use the {want} camera for this step")
                         else:
                             n = clicks.add(side, xy)
-                            _flash(f"{side} {calib.point} marked", 1.2)
+                            point = calib_now.point or ("BOTTOM" if n == 1 else "TOP")
+                            _flash(f"{side} {point} marked", 1.2)
                             if n >= 2:
                                 snap_l, snap_r, _ = _try_snap(
-                                    side, clicks, P1, P2, baseline, extend_up, snap_l, snap_r,
+                                    side, clicks, Po1, Po2, baseline, extend_up, snap_l, snap_r,
                                 )
+                                invalidate_plane_cache()
                                 if side == "L" and snap_l is not None and snap_r is None:
                                     _flash("Left locked — now the RIGHT camera", 2.0)
                                 if snap_l is not None and snap_r is not None and not just_locked:
@@ -919,7 +1488,7 @@ def main() -> int:
                                         snap_l=snap_l, snap_r=snap_r,
                                         left_index=cam_left, right_index=cam_right,
                                     )
-                                    _flash("Saved — press Enter to Play", 3.0)
+                                    _flash("Saved — drag to fine-tune or Enter to Play", 3.0)
                                     print("  Both cams locked + auto-saved — press Enter for PLAY")
 
             key = cv2.waitKey(1) & 0xFF
@@ -929,15 +1498,19 @@ def main() -> int:
             if key in (ord("h"), ord("H")):
                 if mode == Mode.HELP or show_help:
                     show_help = False
-                    if aligned and return_mode == Mode.PLAY:
-                        enter_watch()
-                    else:
-                        mode = Mode.ALIGN
+                    if mode == Mode.HELP:
+                        if aligned and return_mode == Mode.PLAY:
+                            enter_watch()
+                        else:
+                            mode = Mode.ALIGN
                     print(f"  → {mode.name}")
                 else:
-                    return_mode = Mode.PLAY if mode in (Mode.PLAY, Mode.RESULT, Mode.REPLAY) else mode
+                    return_mode = (
+                        Mode.PLAY if mode in (Mode.PLAY, Mode.RESULT, Mode.REPLAY) else mode
+                    )
                     show_help = True
-                    mode = Mode.HELP
+                    if mode not in (Mode.ALIGN, Mode.PLAY, Mode.RESULT, Mode.REPLAY):
+                        mode = Mode.HELP
                     print("  → HELP")
                 continue
 
@@ -950,8 +1523,9 @@ def main() -> int:
                 step = max(1, int(round(max(fps_ema, 12.0) * 0.2)))
                 n = len(last_event.frames_l) if last_event else 1
                 replay_idx = min(n - 1, replay_idx + step)
-            elif key in (ord("a"), ord("A")) and mode not in (Mode.HELP, Mode.REPLAY):
+            elif key in (ord("a"), ord("A")) and mode not in (Mode.HELP, Mode.REPLAY, Mode.START):
                 show_help = False
+                result_until = 0.0
                 mode = Mode.ALIGN
                 print("  → ALIGN")
             elif key in (13, ord("p"), ord("P")):
@@ -968,18 +1542,22 @@ def main() -> int:
                     show_help = False
                     enter_watch()
                     print("  → WATCH")
-            elif key in (ord("i"), ord("I"), ord(" ")) and mode != Mode.HELP:
+            elif key in (ord("i"), ord("I"), ord(" ")) and mode not in (Mode.HELP, Mode.START):
                 if mode == Mode.REPLAY and key == ord(" "):
                     replay_auto = not replay_auto
                     replay_last_advance = time.time()
                     _flash("Replay " + ("play" if replay_auto else "pause"), 1.0)
-                elif mode == Mode.REPLAY:
-                    mode = Mode.RESULT if last_event else Mode.PLAY
-                    if mode == Mode.PLAY:
+                elif mode == Mode.REPLAY and key in (ord("i"), ord("I")):
+                    # Leave replay → brief RESULT then Watch (or Watch if no event)
+                    if last_event is not None:
+                        enter_result(last_event, after_replay=True)
+                        print("  → RESULT")
+                    else:
                         enter_watch()
-                    print(f"  → {mode.name}")
+                        print("  → WATCH")
                 elif last_event is not None and last_event.frames_l:
                     mode = Mode.REPLAY
+                    result_until = 0.0  # pause auto-dismiss while scrubbing
                     replay_idx = 0
                     replay_auto = True
                     replay_last_advance = time.time()
@@ -989,6 +1567,41 @@ def main() -> int:
             elif key in (ord("e"), ord("E")):
                 ae_enabled = not ae_enabled
                 print(f"  Auto-exposure {'ON' if ae_enabled else 'OFF'}")
+            elif key in (ord("g"), ord("G")):
+                show_plane = not show_plane
+                _flash("Plane " + ("on" if show_plane else "off"), 1.0)
+            elif key in (ord("["),) and mode == Mode.ALIGN:
+                h_left = max(5.0, h_left - 1.0)
+                h_right = -abs(h_left)
+                invalidate_plane_cache()
+                persist_plane_if_ready()
+                _flash(f"H angle {h_left:.0f}°", 1.0)
+            elif key in (ord("]"),) and mode == Mode.ALIGN:
+                h_left = min(175.0, h_left + 1.0)
+                h_right = -abs(h_left)
+                invalidate_plane_cache()
+                persist_plane_if_ready()
+                _flash(f"H angle {h_left:.0f}°", 1.0)
+            elif key in (ord("-"), ord("_")) and mode == Mode.ALIGN:
+                v_angle = max(0.0, v_angle - 1.0)
+                invalidate_plane_cache()
+                persist_plane_if_ready()
+                _flash(f"V angle {v_angle:.0f}°", 1.0)
+            elif key in (ord("="), ord("+")) and mode == Mode.ALIGN:
+                v_angle = min(89.0, v_angle + 1.0)
+                invalidate_plane_cache()
+                persist_plane_if_ready()
+                _flash(f"V angle {v_angle:.0f}°", 1.0)
+            elif key in (ord(","),) and mode == Mode.ALIGN:
+                extend_up = max(0.5, extend_up - 0.25)
+                invalidate_plane_cache()
+                persist_plane_if_ready()
+                _flash(f"Extend {extend_up:.2f}m", 1.0)
+            elif key in (ord("."),) and mode == Mode.ALIGN:
+                extend_up = min(12.0, extend_up + 0.25)
+                invalidate_plane_cache()
+                persist_plane_if_ready()
+                _flash(f"Extend {extend_up:.2f}m", 1.0)
             elif key in (ord("z"), ord("Z"), 8) and mode == Mode.ALIGN:
                 undone = clicks.undo_far()
                 if undone == "L":
@@ -997,21 +1610,25 @@ def main() -> int:
                 elif undone == "R":
                     snap_r = None
                     just_locked = False
+                if undone:
+                    invalidate_plane_cache()
                 _flash(f"Undid {undone} click" if undone else "Nothing to undo", 1.5)
             elif key in (ord("c"), ord("C")) and mode == Mode.ALIGN:
                 clicks.clear()
                 snap_l = snap_r = None
                 just_locked = False
+                invalidate_plane_cache()
                 _flash("Calibration restarted", 1.5)
             elif key in (ord("k"), ord("K")) and mode == Mode.ALIGN:
                 if len(clicks.far_l) >= 2:
                     snap_l, snap_r, _ = _try_snap(
-                        "L", clicks, P1, P2, baseline, extend_up, snap_l, snap_r,
+                        "L", clicks, Po1, Po2, baseline, extend_up, snap_l, snap_r,
                     )
                 if len(clicks.far_r) >= 2:
                     snap_l, snap_r, _ = _try_snap(
-                        "R", clicks, P1, P2, baseline, extend_up, snap_l, snap_r,
+                        "R", clicks, Po1, Po2, baseline, extend_up, snap_l, snap_r,
                     )
+                invalidate_plane_cache()
                 if snap_l is not None and snap_r is not None:
                     just_locked = True
                     _flash("Re-snapped — press Enter to Play", 2.0)
@@ -1026,6 +1643,7 @@ def main() -> int:
                 track_r.reset()
                 show_help = False
                 mode = Mode.ALIGN
+                invalidate_plane_cache()
                 print(f"  {plane.rotate_label(rotate_deg)} → ALIGN")
             elif key in (ord("r"), ord("R")) and mode == Mode.ALIGN:
                 h_left = float(cfg.H_ANGLE_DEG)
@@ -1034,6 +1652,7 @@ def main() -> int:
                 snap_l = snap_r = None
                 clicks.clear()
                 just_locked = False
+                invalidate_plane_cache()
                 _flash("Angles reset", 1.5)
             elif key in (ord("s"), ord("S")):
                 plane.save_plane(
@@ -1053,10 +1672,7 @@ def main() -> int:
                     h_right = float(data.get("h_right_deg", -abs(h_left)))
                     v_angle = float(data.get("v_angle_deg", v_angle))
                     extend_up = float(data.get("extend_up_m", extend_up))
-                    behind = float(data.get("cam_behind_post_m", behind))
-                    xyz_l, xyz_r = cfg.camera_positions(baseline, behind)
-                    pos_l = np.array(xyz_l)
-                    pos_r = np.array(xyz_r)
+                    # Keep toml/--behind — Align loads post snaps only
                     rd = int(data.get("rotate_deg", rotate_deg))
                     if rd in (0, 90, 270):
                         rotate_deg = rd
@@ -1065,7 +1681,8 @@ def main() -> int:
                     sr = data.get("overlay_snap_right")
                     snap_l = None if sl is None else np.array(sl, dtype=np.float64)
                     snap_r = None if sr is None else np.array(sr, dtype=np.float64)
-                    print(f"  Loaded {plane.PLANE_PATH.name}")
+                    invalidate_plane_cache()
+                    print(f"  Loaded {plane.PLANE_PATH.name} (posts/snaps; behind={behind:.3f}m from config)")
 
     except RuntimeError as e:
         print(f"ERROR: {e}", file=sys.stderr)

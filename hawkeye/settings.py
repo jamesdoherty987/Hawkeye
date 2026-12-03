@@ -1,0 +1,261 @@
+"""
+Load hawkeye.toml and apply values across the app.
+
+Priority: CLI args > hawkeye.toml > code defaults.
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_TOML = PROJECT_ROOT / "hawkeye.toml"
+
+# Goal presets
+GAA_BASELINE_M = 6.5          # senior GAA goal width between posts
+GAA_BEHIND_M = 0.05           # lens ~5 cm behind post face on a full GAA goal
+COMPACT_BEHIND_M = 0.02       # small / test goals — lens ~2 cm behind face
+
+
+@dataclass
+class AppSettings:
+    """Flat view of everything tweakable from hawkeye.toml."""
+
+    # rig
+    gaa_goal: bool = False
+    baseline_m: float = 1.0
+    behind_m: float = COMPACT_BEHIND_M
+    h_angle_deg: float = 90.0
+    v_angle_deg: float = 55.0
+    ball_diameter_m: float = 0.22
+    cameras_sideways: bool = True
+    sideways_rotate_deg: int = 90
+
+    # lens
+    datasheet_hfov_deg: float = 70.0
+    datasheet_vfov_deg: float = 47.3
+    datasheet_width: int = 1280
+    datasheet_height: int = 800
+
+    # pipeline
+    process_every: int = 2
+    imgsz: int = 256
+    buffer_scale: float = 0.5
+    pre_roll_s: float = 1.2
+    lost_s: float = 0.8
+    confirm_s: float = 1.4
+    yolo_conf: float = 0.30
+    yolo_stride_check: int = 3
+    yolo_stride_rec: int = 4
+    min_track_frames: int = 6
+    max_buffer_s: float = 12.0
+    show_plane: bool = True
+    crop_yolo: bool = False
+
+    # motion
+    motion_warmup_frames: int = 8
+    motion_min_blob_area: float = 55.0
+    motion_max_blob_area: float = 14000.0
+    motion_diff_threshold: int = 26
+    motion_scale: float = 0.5
+    motion_cooldown_s: float = 0.8
+
+    # decide
+    plane_cross_m: float = 0.05
+    reproj_max_px: float = 40.0
+    call_latch_s: float = 1.2
+    post_margin_m: float = 0.02
+
+    # result holds
+    hold_goal_s: float = 2.2
+    hold_wide_s: float = 2.2
+    hold_post_s: float = 2.2
+    hold_no_cross_s: float = 1.6
+    hold_no_3d_s: float = 1.4
+    hold_short_s: float = 1.2
+
+    # ui
+    window_width: int = 1400
+    window_height: int = 900
+
+    source_path: Path | None = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+def _g(section: dict, key: str, default):
+    if key not in section:
+        return default
+    val = section[key]
+    if isinstance(default, bool):
+        return bool(val)
+    if isinstance(default, int) and not isinstance(default, bool):
+        return int(val)
+    if isinstance(default, float):
+        return float(val)
+    return val
+
+
+def load_settings(path: Path | None = None) -> AppSettings:
+    """Read hawkeye.toml if present; otherwise return defaults."""
+    s = AppSettings()
+    p = Path(path) if path else DEFAULT_TOML
+    if not p.is_file():
+        print(f"  (no {p.name} — using built-in defaults)", file=sys.stderr)
+        return s
+
+    with p.open("rb") as f:
+        data = tomllib.load(f)
+    s.raw = data
+    s.source_path = p
+
+    rig = data.get("rig", {})
+    s.gaa_goal = _g(rig, "gaa_goal", s.gaa_goal)
+    if s.gaa_goal:
+        # Full GAA posts — width/behind presets (CLI can still override)
+        s.baseline_m = GAA_BASELINE_M
+        s.behind_m = GAA_BEHIND_M
+    else:
+        s.baseline_m = _g(rig, "baseline_m", 1.0)
+        s.behind_m = _g(rig, "behind_m", COMPACT_BEHIND_M)
+    s.h_angle_deg = _g(rig, "h_angle_deg", s.h_angle_deg)
+    s.v_angle_deg = _g(rig, "v_angle_deg", s.v_angle_deg)
+    s.ball_diameter_m = _g(rig, "ball_diameter_m", s.ball_diameter_m)
+    s.cameras_sideways = _g(rig, "cameras_sideways", s.cameras_sideways)
+    s.sideways_rotate_deg = _g(rig, "sideways_rotate_deg", s.sideways_rotate_deg)
+
+    lens = data.get("lens", {})
+    s.datasheet_hfov_deg = _g(lens, "datasheet_hfov_deg", s.datasheet_hfov_deg)
+    s.datasheet_vfov_deg = _g(lens, "datasheet_vfov_deg", s.datasheet_vfov_deg)
+    s.datasheet_width = _g(lens, "datasheet_width", s.datasheet_width)
+    s.datasheet_height = _g(lens, "datasheet_height", s.datasheet_height)
+
+    pipe = data.get("pipeline", {})
+    s.process_every = max(1, min(4, _g(pipe, "process_every", s.process_every)))
+    s.imgsz = _g(pipe, "imgsz", s.imgsz)
+    s.buffer_scale = _g(pipe, "buffer_scale", s.buffer_scale)
+    s.pre_roll_s = _g(pipe, "pre_roll_s", s.pre_roll_s)
+    s.lost_s = _g(pipe, "lost_s", s.lost_s)
+    s.confirm_s = _g(pipe, "confirm_s", s.confirm_s)
+    s.yolo_conf = _g(pipe, "yolo_conf", s.yolo_conf)
+    s.yolo_stride_check = max(1, _g(pipe, "yolo_stride_check", s.yolo_stride_check))
+    s.yolo_stride_rec = max(1, _g(pipe, "yolo_stride_rec", s.yolo_stride_rec))
+    s.min_track_frames = _g(pipe, "min_track_frames", s.min_track_frames)
+    s.max_buffer_s = _g(pipe, "max_buffer_s", s.max_buffer_s)
+    s.show_plane = _g(pipe, "show_plane", s.show_plane)
+    s.crop_yolo = _g(pipe, "crop_yolo", s.crop_yolo)
+
+    motion = data.get("motion", {})
+    s.motion_warmup_frames = _g(motion, "warmup_frames", s.motion_warmup_frames)
+    s.motion_min_blob_area = _g(motion, "min_blob_area", s.motion_min_blob_area)
+    s.motion_max_blob_area = _g(motion, "max_blob_area", s.motion_max_blob_area)
+    s.motion_diff_threshold = _g(motion, "diff_threshold", s.motion_diff_threshold)
+    s.motion_scale = _g(motion, "motion_scale", s.motion_scale)
+    s.motion_cooldown_s = _g(motion, "cooldown_s", s.motion_cooldown_s)
+
+    decide = data.get("decide", {})
+    s.plane_cross_m = _g(decide, "plane_cross_m", s.plane_cross_m)
+    s.reproj_max_px = _g(decide, "reproj_max_px", s.reproj_max_px)
+    s.call_latch_s = _g(decide, "call_latch_s", s.call_latch_s)
+    s.post_margin_m = _g(decide, "post_margin_m", s.post_margin_m)
+
+    result = data.get("result", {})
+    s.hold_goal_s = _g(result, "hold_goal_s", s.hold_goal_s)
+    s.hold_wide_s = _g(result, "hold_wide_s", s.hold_wide_s)
+    s.hold_post_s = _g(result, "hold_post_s", s.hold_post_s)
+    s.hold_no_cross_s = _g(result, "hold_no_cross_s", s.hold_no_cross_s)
+    s.hold_no_3d_s = _g(result, "hold_no_3d_s", s.hold_no_3d_s)
+    s.hold_short_s = _g(result, "hold_short_s", s.hold_short_s)
+
+    ui = data.get("ui", {})
+    s.window_width = _g(ui, "window_width", s.window_width)
+    s.window_height = _g(ui, "window_height", s.window_height)
+    return s
+
+
+def resolve_goal_rig(
+    s: AppSettings,
+    *,
+    gaa_goal: bool | None = None,
+    baseline: float | None = None,
+    behind: float | None = None,
+) -> tuple[float, float, bool]:
+    """
+    Resolve (baseline_m, behind_m, gaa_mode).
+
+    GAA mode → 6.5 m posts, 5 cm behind (unless CLI overrides a value).
+    Otherwise → toml/custom baseline, 2 cm behind by default.
+    """
+    gaa = bool(s.gaa_goal if gaa_goal is None else gaa_goal)
+    if gaa:
+        b = GAA_BASELINE_M if baseline is None else float(baseline)
+        d = GAA_BEHIND_M if behind is None else float(behind)
+    else:
+        b = float(s.baseline_m if baseline is None else baseline)
+        d = float(s.behind_m if behind is None else behind)
+    return b, d, gaa
+
+
+def goal_label(gaa: bool, baseline_m: float, behind_m: float) -> str:
+    if gaa:
+        return f"GAA  {baseline_m:.1f}m wide  ·  behind {behind_m * 100:.0f}cm"
+    return f"Custom  {baseline_m:.2f}m wide  ·  behind {behind_m * 100:.0f}cm"
+
+
+def apply_settings(s: AppSettings) -> None:
+    """Push settings into stereo_config / plane / event_pipeline modules."""
+    from hawkeye import event_pipeline as ev
+    from hawkeye import stereo_config as cfg
+    from hawkeye import stereo_plane_calib as plane
+
+    cfg.BASELINE_M = float(s.baseline_m)
+    cfg.CAM_BEHIND_POST_M = float(s.behind_m)
+    cfg.H_ANGLE_DEG = float(s.h_angle_deg)
+    cfg.V_ANGLE_DEG = float(s.v_angle_deg)
+    cfg.BALL_DIAMETER_M = float(s.ball_diameter_m)
+    cfg.BALL_RADIUS_M = float(s.ball_diameter_m) / 2.0
+    cfg.CAMERAS_SIDEWAYS = bool(s.cameras_sideways)
+    cfg.SIDEWAYS_ROTATE_DEG = int(s.sideways_rotate_deg)
+
+    cfg.DATASHEET_HFOV_DEG = float(s.datasheet_hfov_deg)
+    cfg.DATASHEET_VFOV_DEG = float(s.datasheet_vfov_deg)
+    cfg.DATASHEET_WIDTH = int(s.datasheet_width)
+    cfg.DATASHEET_HEIGHT = int(s.datasheet_height)
+    cfg.HFOV_DEG = cfg.DATASHEET_VFOV_DEG if cfg.CAMERAS_SIDEWAYS else cfg.DATASHEET_HFOV_DEG
+    cfg.VFOV_DEG = cfg.DATASHEET_HFOV_DEG if cfg.CAMERAS_SIDEWAYS else cfg.DATASHEET_VFOV_DEG
+    cfg.NATIVE_WIDTH = cfg.DATASHEET_HEIGHT if cfg.CAMERAS_SIDEWAYS else cfg.DATASHEET_WIDTH
+    cfg.NATIVE_HEIGHT = cfg.DATASHEET_WIDTH if cfg.CAMERAS_SIDEWAYS else cfg.DATASHEET_HEIGHT
+    cfg.FOCAL_FX_SPEC = (cfg.NATIVE_WIDTH / 2.0) / math.tan(math.radians(cfg.HFOV_DEG / 2.0))
+    cfg.FOCAL_FY_SPEC = (cfg.NATIVE_HEIGHT / 2.0) / math.tan(math.radians(cfg.VFOV_DEG / 2.0))
+    cfg.FOCAL_PX_SPEC = cfg.FOCAL_FX_SPEC
+    cfg.LOWEST_RAY_DEG = cfg.V_ANGLE_DEG - (cfg.VFOV_DEG / 2.0)
+
+    plane.CONFIDENCE = float(s.yolo_conf)
+    plane.PLANE_CROSS_M = float(s.plane_cross_m)
+    plane.REPROJ_MAX_PX = float(s.reproj_max_px)
+    plane.CALL_LATCH_S = float(s.call_latch_s)
+    plane.POST_MARGIN_M = float(s.post_margin_m)
+    plane.IDLE_YOLO_STRIDE = int(s.yolo_stride_check)
+
+    ev.PRE_ROLL_S = float(s.pre_roll_s)
+    ev.LOST_S = float(s.lost_s)
+    ev.CONFIRM_ARM_S = float(s.confirm_s)
+    ev.MIN_TRACK_FRAMES = int(s.min_track_frames)
+    ev.MAX_BUFFER_S = float(s.max_buffer_s)
+    ev.BUFFER_SCALE = float(s.buffer_scale)
+    ev.DEFAULT_IMGSZ = int(s.imgsz)
+
+
+_SETTINGS: AppSettings | None = None
+
+
+def get_settings(path: Path | None = None, *, reload: bool = False) -> AppSettings:
+    global _SETTINGS
+    if _SETTINGS is None or reload:
+        _SETTINGS = load_settings(path)
+        apply_settings(_SETTINGS)
+    return _SETTINGS

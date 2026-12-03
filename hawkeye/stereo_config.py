@@ -20,9 +20,22 @@ Rig geometry
   far post, tilted upward. Baseline is lens-to-lens along the bar.
 
     Baseline : 100 cm
-    Behind   : ~10 cm  (lens centre behind the field-side face of the post)
+    Behind   : ~5 cm   (lens centre behind the field-side face of the post)
     H-angle  : ~90°    (across the goal toward the far post)
     V-angle  : ~55°    (up from horizontal)
+
+  Dual-post FOV model (what each camera is meant to see)
+  ─────────────────────────────────────────────────────
+  Vertical FOV ≈ 70° (sideways mount). Optical axis at V=55° spans
+  roughly 20° → 90° above horizontal:
+    • FAR post  — across the mouth, near the optical axis (mid / lower frame).
+      Bottom of the far post / crossbar often sit BELOW the FOV (not required).
+    • NEAR post — the post this camera is clamped to. From 5 cm behind, looking
+      up that post sits near the UPPER / edge ray of the cone (~straight up
+      along the wood). So both posts can appear in one frame without a 90° FOV:
+      far across + near up-the-post; bar usually out of shot.
+    • That shared volume is what lets stereo judge balls that skim ABOVE a post
+      (inside / on-post / outside) as they cross Z=0.
 
   With V_ANGLE=55° and image VFOV=70°, half-FOV=35° → lowest ray ≈ 20°
   above horizontal. Lowest visible point on the far post (horiz. dist ≈
@@ -52,7 +65,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BASELINE_M: float = 1.00       # centre-to-centre camera separation (metres)
 # Lens centre behind the field-side face of the post (metres). Cameras clamp
 # at the post–crossbar corner, on the back of the wood. Goal plane stays Z=0.
-CAM_BEHIND_POST_M: float = 0.10
+# Align never moves this plane — behind_m is stereo 3D only.
+# Defaults: 2 cm compact/test goal; 5 cm when --gaa-goal / gaa_goal (6.5 m posts).
+CAM_BEHIND_POST_M: float = 0.02
 H_ANGLE_DEG: float = 90.0      # aim across goal toward far post (0° = into field)
 V_ANGLE_DEG: float = 55.0      # tilt upward from horizontal (degrees)
 BALL_DIAMETER_M: float = 0.22  # football; bbox centre is not the 3D centre

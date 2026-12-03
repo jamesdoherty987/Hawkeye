@@ -1,0 +1,83 @@
+# Hawkeye — master tweak file
+# Edit numbers here, then restart:  python hawkeye.py
+# CLI flags still override these when passed explicitly.
+#
+# Alignment clicks / overlay snaps live in:
+#   exports/stereo/plane.json
+# (saved when you Align — re-do only if the cameras move)
+#
+# Pi → laptop shared folder (Ethernet):
+#   exports/stereo/pi_events
+#   Pi:     python -m hawkeye.edge
+#   Laptop: python hawkeye.py --from-pi
+
+# ── Physical rig ─────────────────────────────────────────────────────────────
+[rig]
+# gaa_goal = true  → baseline 6.5 m, behind 5 cm (senior GAA posts)
+# gaa_goal = false → use baseline_m below, behind 2 cm (small / test goals)
+# CLI: python hawkeye.py --gaa-goal
+gaa_goal = false
+baseline_m = 1.00              # lens-to-lens along the crossbar (ignored width when gaa_goal)
+behind_m = 0.02                # lens behind post face (stereo 3D only; Align does not move Z=0)
+h_angle_deg = 90.0             # aim across goal toward far post
+# V=55° + vertical FOV 70° → rays from ~20° to ~90° up:
+#   • far post across near optical axis (bar itself usually out of frame)
+#   • near post along the upper/edge ray (looking up that post)
+#   • crossbar not in view (FOV isn't 90°)
+v_angle_deg = 55.0
+ball_diameter_m = 0.22         # football; sliotar later ≈ 0.07
+cameras_sideways = true
+sideways_rotate_deg = 90       # 90 CW / 270 CCW / 0 off
+
+# ── Lens (B0332 + LN013 datasheet, sensor upright) ───────────────────────────
+[lens]
+datasheet_hfov_deg = 70.0
+datasheet_vfov_deg = 47.3
+datasheet_width = 1280
+datasheet_height = 800
+
+# ── Live pipeline (Pi / laptop efficiency) ───────────────────────────────────
+[pipeline]
+process_every = 2              # WATCH: run motion every Nth frame (1 = every frame)
+imgsz = 256                    # YOLO input size (256 faster Pi default; 320/416 more accurate)
+buffer_scale = 0.5             # downscale recorded event frames
+pre_roll_s = 1.2               # seconds kept before ball confirm
+lost_s = 0.8                   # both cams miss ball → end REC
+confirm_s = 1.4                # motion without ball → back to WATCH
+yolo_conf = 0.30
+yolo_stride_check = 3          # CHECK: YOLO every N frames
+yolo_stride_rec = 4            # REC: YOLO every N frames (3–4 for Pi)
+min_track_frames = 6           # discard shorter clips
+max_buffer_s = 12.0            # hard cap on REC length
+show_plane = true              # G toggles live; set false to start plane-off
+crop_yolo = false              # motion-crop YOLO (heavier; leave off on Pi)
+
+# ── Motion gate (false triggers = YOLO spam = low FPS) ───────────────────────
+[motion]
+warmup_frames = 8
+min_blob_area = 55.0
+max_blob_area = 14000.0
+diff_threshold = 26            # higher = less sensitive
+motion_scale = 0.5             # run detector at this image scale
+cooldown_s = 0.8               # ignore motion after empty CHECK
+
+# ── Stereo decide / triangulation ────────────────────────────────────────────
+[decide]
+plane_cross_m = 0.05           # |Z| below this ≈ on the goal plane
+reproj_max_px = 40.0           # reject bad 3D fixes
+call_latch_s = 1.2             # hold GOAL/WIDE briefly after crossing
+post_margin_m = 0.02           # extra width beyond posts still "between"
+
+# ── Result screen dwell (seconds) then auto-Watch ────────────────────────────
+[result]
+hold_goal_s = 2.2
+hold_wide_s = 2.2
+hold_post_s = 2.2              # ball crossed while overlapping a post
+hold_no_cross_s = 1.6
+hold_no_3d_s = 1.4
+hold_short_s = 1.2
+
+# ── Window ───────────────────────────────────────────────────────────────────
+[ui]
+window_width = 1400
+window_height = 900

@@ -1,0 +1,223 @@
+"""
+Shared Pi → laptop event clips.
+
+Default shared folder:
+  exports/stereo/pi_events/
+
+  pi_events/event_YYYYMMDD_HHMMSS/
+    left.mp4
+    right.mp4
+    meta.json
+    READY          ← written last; laptop only picks up complete events
+
+Pi:     python -m hawkeye.edge
+Laptop: python hawkeye.py --from-pi
+(point both at the same folder if you share over Ethernet)
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_PI_EVENTS = PROJECT_ROOT / "exports" / "stereo" / "pi_events"
+# Old name kept so existing scripts don't break
+DEFAULT_INBOX = DEFAULT_PI_EVENTS
+
+LEFT_NAME = "left.mp4"
+RIGHT_NAME = "right.mp4"
+META_NAME = "meta.json"
+READY_NAME = "READY"
+DONE_NAME = "DONE"          # laptop finished processing
+FAILED_NAME = "FAILED"      # laptop failed (kept for debug)
+CLAIMED_NAME = "CLAIMED"    # laptop is working on it
+
+
+@dataclass
+class EventPackage:
+    path: Path
+    left: Path
+    right: Path
+    meta: dict[str, Any]
+
+    @property
+    def event_id(self) -> str:
+        return self.path.name
+
+
+def ensure_events_dir(root: Path | str | None = None) -> Path:
+    """Create/return the shared Pi→laptop events folder."""
+    folder = Path(root) if root else DEFAULT_PI_EVENTS
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+# Back-compat alias
+ensure_inbox = ensure_events_dir
+
+
+def new_event_id(now: datetime | None = None) -> str:
+    stamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S_%f")[:-3]
+    return f"event_{stamp}"
+
+
+def begin_package(events_dir: Path, event_id: str | None = None) -> Path:
+    """
+    Create a temp work dir under events_dir/.tmp_<id>/.
+    Caller writes mp4s + meta, then calls publish_package().
+    """
+    ensure_events_dir(events_dir)
+    eid = event_id or new_event_id()
+    tmp = events_dir / f".tmp_{eid}"
+    if tmp.exists():
+        shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True, exist_ok=True)
+    return tmp
+
+
+def write_meta(tmp_dir: Path, **fields: Any) -> Path:
+    payload = {
+        "schema": 1,
+        "created": datetime.now().isoformat(timespec="seconds"),
+        **fields,
+    }
+    path = tmp_dir / META_NAME
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return path
+
+
+def publish_package(tmp_dir: Path, events_dir: Path) -> Path:
+    """
+    Mark READY and atomically rename .tmp_<id> → <id>.
+    Returns the final event directory.
+    """
+    eid = tmp_dir.name
+    if eid.startswith(".tmp_"):
+        eid = eid[len(".tmp_"):]
+    final = events_dir / eid
+    if final.exists():
+        shutil.rmtree(final, ignore_errors=True)
+    (tmp_dir / READY_NAME).write_text(
+        datetime.now().isoformat(timespec="seconds"), encoding="utf-8",
+    )
+    # Same-filesystem rename is atomic on Linux/Windows NTFS shares when local.
+    tmp_dir.rename(final)
+    return final
+
+
+def _load_meta(event_dir: Path) -> dict[str, Any]:
+    meta_path = event_dir / META_NAME
+    if not meta_path.is_file():
+        return {}
+    try:
+        return json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+CLAIMED_STALE_S = 15 * 60  # reclaim packages stuck mid-process
+
+
+def _claimed_is_stale(event_dir: Path, *, max_age_s: float = CLAIMED_STALE_S) -> bool:
+    claimed = event_dir / CLAIMED_NAME
+    if not claimed.is_file():
+        return False
+    try:
+        age = time.time() - claimed.stat().st_mtime
+    except OSError:
+        return True
+    return age >= max_age_s
+
+
+def is_ready(event_dir: Path) -> bool:
+    if not event_dir.is_dir():
+        return False
+    if event_dir.name.startswith("."):
+        return False
+    if not (event_dir / READY_NAME).is_file():
+        return False
+    if (event_dir / DONE_NAME).is_file() or (event_dir / FAILED_NAME).is_file():
+        return False
+    if (event_dir / CLAIMED_NAME).is_file() and not _claimed_is_stale(event_dir):
+        return False
+    left = event_dir / LEFT_NAME
+    right = event_dir / RIGHT_NAME
+    return left.is_file() and right.is_file() and left.stat().st_size > 0 and right.stat().st_size > 0
+
+
+def list_ready(events_dir: Path) -> list[Path]:
+    ensure_events_dir(events_dir)
+    ready = [p for p in events_dir.iterdir() if is_ready(p)]
+    return sorted(ready, key=lambda p: p.name)
+
+
+def claim_package(event_dir: Path) -> EventPackage | None:
+    """Mark CLAIMED so another laptop process won't double-take."""
+    if not is_ready(event_dir):
+        return None
+    try:
+        (event_dir / CLAIMED_NAME).write_text(
+            datetime.now().isoformat(timespec="seconds"), encoding="utf-8",
+        )
+    except OSError:
+        return None
+    return EventPackage(
+        path=event_dir,
+        left=event_dir / LEFT_NAME,
+        right=event_dir / RIGHT_NAME,
+        meta=_load_meta(event_dir),
+    )
+
+
+def mark_done(event_dir: Path, *, call: str = "", message: str = "") -> None:
+    payload = {
+        "done_at": datetime.now().isoformat(timespec="seconds"),
+        "call": call,
+        "message": message,
+    }
+    (event_dir / DONE_NAME).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    claimed = event_dir / CLAIMED_NAME
+    if claimed.exists():
+        try:
+            claimed.unlink()
+        except OSError:
+            pass
+
+
+def mark_failed(event_dir: Path, message: str) -> None:
+    (event_dir / FAILED_NAME).write_text(
+        json.dumps(
+            {
+                "failed_at": datetime.now().isoformat(timespec="seconds"),
+                "message": message,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    claimed = event_dir / CLAIMED_NAME
+    if claimed.exists():
+        try:
+            claimed.unlink()
+        except OSError:
+            pass
+
+
+def poll_next(events_dir: Path, *, settle_s: float = 0.15) -> EventPackage | None:
+    """
+    Return the oldest ready package (claimed), or None.
+    Brief settle wait avoids racing a half-published rename on slow shares.
+    """
+    ready = list_ready(events_dir)
+    if not ready:
+        return None
+    time.sleep(max(0.0, settle_s))
+    if not is_ready(ready[0]):
+        return None
+    return claim_package(ready[0])

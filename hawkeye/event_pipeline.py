@@ -7,7 +7,7 @@ Live phases (main thread):
   RECORD  → buffer clip until ball lost on both cams
 
 Decide runs in a background worker on the finished clip (dets collected
-live — no full YOLO re-pass by default) and returns GOAL / WIDE / NO_CROSS.
+live — no full YOLO re-pass by default) and returns GOAL / WIDE / POST / NO_CROSS.
 """
 
 from __future__ import annotations
@@ -30,14 +30,15 @@ from hawkeye import stereo_plane_calib as plane
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 EVENTS_DIR = PROJECT_ROOT / "exports" / "stereo" / "events"
 
-# Pi-friendly defaults
+# Pi-friendly defaults (overridden by hawkeye.toml via settings.apply_settings)
 PRE_ROLL_S = 1.2
 LOST_S = 0.8
 CONFIRM_ARM_S = 1.4
 MIN_TRACK_FRAMES = 6
 MAX_BUFFER_S = 12.0
 BUFFER_SCALE = 0.5
-DEFAULT_IMGSZ = 320
+DEFAULT_IMGSZ = 256
+MIN_STEREO_FOR_CALL = 2
 
 
 class PlayPhase(Enum):
@@ -49,6 +50,7 @@ class PlayPhase(Enum):
 class EventCall(str, Enum):
     GOAL = "goal"
     WIDE = "wide"
+    POST = "post"          # crossed while overlapping a post (directly above)
     NO_CROSS = "no_cross"
     SHORT = "short"
     BUSY = "busy"
@@ -67,6 +69,8 @@ class EventResult:
     call: EventCall
     banner: str
     path_xyz: list[tuple[float, float, float]] = field(default_factory=list)
+    # Per-frame 3D (aligned with dets/frames); None when stereo failed that frame.
+    frame_xyz: list[tuple[float, float, float] | None] = field(default_factory=list)
     crossing_xyz: tuple[float, float, float] | None = None
     n_frames: int = 0
     n_stereo: int = 0
@@ -133,6 +137,9 @@ class RecordBuffer:
         self.last_det_r = -1e9
         self.started = 0.0
 
+    def both_lost(self, now: float, lost_s: float) -> bool:
+        return (now - self.last_det_l) > lost_s and (now - self.last_det_r) > lost_s
+
     def start_from_preroll(
         self,
         pre_l: list[np.ndarray],
@@ -153,44 +160,12 @@ class RecordBuffer:
         if det_r is not None:
             self.last_det_r = now
 
-    def append(
-        self,
-        frame_l: np.ndarray,
-        frame_r: np.ndarray,
-        scale: float,
-        now: float,
-        det_l,
-        det_r,
-        max_frames: int,
-    ) -> None:
-        if len(self.frames_l) >= max_frames:
-            return
-        self.frames_l.append(shrink(frame_l, scale))
-        self.frames_r.append(shrink(frame_r, scale))
-        self.dets.append(FrameDet(det_l=det_l, det_r=det_r))
-        if det_l is not None:
-            self.last_det_l = now
-        if det_r is not None:
-            self.last_det_r = now
 
-    def both_lost(self, now: float, lost_s: float) -> bool:
-        return (now - self.last_det_l) > lost_s and (now - self.last_det_r) > lost_s
-
-
-def scale_det_to_buffer(
-    det,
-    full_wh: tuple[int, int],
-    buf_wh: tuple[int, int],
-):
-    """Map a full-res det into buffer pixel space for drawing / decide consistency."""
+def scale_det_to_buffer(det, src_wh: tuple[int, int], dst_wh: tuple[int, int]):
     if det is None:
         return None
-    fw, fh = full_wh
-    bw, bh = buf_wh
-    if fw <= 0 or fh <= 0:
-        return det
-    sx = bw / fw
-    sy = bh / fh
+    sx = dst_wh[0] / max(src_wh[0], 1)
+    sy = dst_wh[1] / max(src_wh[1], 1)
     cx, cy, conf, xyxy = det
     xyxy = np.asarray(xyxy, dtype=np.float64).copy()
     xyxy[0] *= sx
@@ -198,6 +173,46 @@ def scale_det_to_buffer(
     xyxy[1] *= sy
     xyxy[3] *= sy
     return float(cx) * sx, float(cy) * sy, float(conf), xyxy
+
+
+def _call_to_event(call: str) -> EventCall | None:
+    if call == "goal":
+        return EventCall.GOAL
+    if call == "wide":
+        return EventCall.WIDE
+    if call == "post":
+        return EventCall.POST
+    return None
+
+
+def _banner_for(call: EventCall, n_stereo: int) -> str:
+    if call == EventCall.GOAL:
+        return "GOAL"
+    if call == EventCall.WIDE:
+        return "WIDE"
+    if call == EventCall.POST:
+        return "ON POST"
+    if n_stereo == 0:
+        return "NO 3D"
+    return "NO CROSS"
+
+
+def _interpolate_crossing(
+    a: tuple[float, float, float],
+    b: tuple[float, float, float],
+    z_plane: float,
+) -> tuple[float, float, float]:
+    """Linear interpolate A→B to the plane depth z_plane."""
+    za, zb = a[2], b[2]
+    if abs(za - zb) < 1e-9:
+        return b
+    t = (za - z_plane) / (za - zb)
+    t = float(np.clip(t, 0.0, 1.0))
+    return (
+        a[0] + t * (b[0] - a[0]),
+        a[1] + t * (b[1] - a[1]),
+        a[2] + t * (b[2] - a[2]),
+    )
 
 
 def decide_from_dets(
@@ -208,48 +223,82 @@ def decide_from_dets(
     pos_r: np.ndarray,
     baseline: float,
 ) -> EventResult:
-    """Stereo path + first plane crossing from live-collected dets."""
-    path: list[tuple[float, float, float]] = []
-    latch = {"prev_z": None, "latch": None, "latch_until": 0.0}
-    final = EventCall.NO_CROSS
-    crossing = None
-    n_stereo = 0
-    t0 = time.time()
+    """
+    Rebuild stereo path and find the first field→plane crossing.
 
-    for i, fd in enumerate(dets):
+    Uses interpolation between consecutive stereo samples so a ball that
+    jumps from Z=+0.3 to Z=−0.2 still gets a fair X at the plane.
+    """
+    path: list[tuple[float, float, float]] = []
+    frame_xyz: list[tuple[float, float, float] | None] = []
+    samples: list[tuple[float, float, float]] = []
+    z_gate = float(plane.PLANE_CROSS_M)
+    radius = float(cfg.BALL_RADIUS_M)
+
+    for fd in dets:
         xyz = plane.estimate_ball_xyz(fd.det_l, fd.det_r, P1, P2, pos_l, pos_r)
         if xyz is None:
+            frame_xyz.append(None)
             continue
-        n_stereo += 1
         x, y, z = map(float, xyz)
-        path.append((x, y, z))
-        raw = plane.live_ball_call(x, z, baseline, cfg.BALL_RADIUS_M)
-        # Synthetic time so latch logic works
-        now = t0 + i * 0.03
-        call = plane.update_call_latch(raw, z, now, latch)
-        if call in ("goal", "wide"):
-            final = EventCall.GOAL if call == "goal" else EventCall.WIDE
-            crossing = (x, y, z)
+        pt = (x, y, z)
+        path.append(pt)
+        frame_xyz.append(pt)
+        samples.append(pt)
 
-    latched = latch.get("latch")
-    if latched in ("goal", "wide"):
-        final = EventCall.GOAL if latched == "goal" else EventCall.WIDE
+    n_stereo = len(samples)
+    final = EventCall.NO_CROSS
+    crossing: tuple[float, float, float] | None = None
+    note = f"stereo pts={n_stereo}/{len(dets)}"
 
-    if final == EventCall.GOAL:
-        banner = "GOAL"
-    elif final == EventCall.WIDE:
-        banner = "WIDE"
-    else:
-        banner = "NO CROSS"
+    # 1) Prefer a clear Z crossing between consecutive stereo samples
+    if n_stereo >= MIN_STEREO_FOR_CALL:
+        for a, b in zip(samples, samples[1:]):
+            if a[2] > z_gate and b[2] <= z_gate:
+                cross = _interpolate_crossing(a, b, z_gate)
+                raw = plane.live_ball_call(cross[0], min(cross[2], z_gate), baseline, radius)
+                ev = _call_to_event(raw)
+                if ev is not None:
+                    final = ev
+                    crossing = cross
+                    note += f"; cross Z {a[2]:+.2f}→{b[2]:+.2f}"
+                    break
+
+    # 2) Fallback: already through on first good samples (clip started late)
+    if final == EventCall.NO_CROSS and n_stereo >= MIN_STEREO_FOR_CALL:
+        through = [p for p in samples if p[2] <= z_gate]
+        field = [p for p in samples if p[2] > z_gate]
+        if through and field:
+            # had both sides but no adjacent pair — use first through point
+            cross = through[0]
+            raw = plane.live_ball_call(cross[0], cross[2], baseline, radius)
+            ev = _call_to_event(raw)
+            if ev is not None:
+                final = ev
+                crossing = cross
+                note += "; cross via through-sample"
+        elif through and not field:
+            # entire stereo path already behind plane
+            cross = through[0]
+            raw = plane.live_ball_call(cross[0], cross[2], baseline, radius)
+            ev = _call_to_event(raw)
+            if ev is not None:
+                final = ev
+                crossing = cross
+                note += "; path already through"
+
+    if n_stereo < MIN_STEREO_FOR_CALL and final == EventCall.NO_CROSS:
+        note += "; need ≥2 stereo pts"
 
     return EventResult(
         call=final,
-        banner=banner,
+        banner=_banner_for(final, n_stereo),
         path_xyz=path,
+        frame_xyz=frame_xyz,
         crossing_xyz=crossing,
         n_frames=len(dets),
         n_stereo=n_stereo,
-        message=f"stereo pts={n_stereo}/{len(dets)}",
+        message=note,
     )
 
 
@@ -267,16 +316,20 @@ def save_event(
     meta = stem.with_suffix(".json")
 
     h = max(result.frames_l[0].shape[0], result.frames_r[0].shape[0])
-    # Fit heights
+
     def fit(img: np.ndarray) -> np.ndarray:
         if img.shape[0] == h:
             return img
         scale = h / img.shape[0]
-        return cv2.resize(img, (max(1, int(img.shape[1] * scale)), h), interpolation=cv2.INTER_AREA)
+        return cv2.resize(
+            img, (max(1, int(img.shape[1] * scale)), h), interpolation=cv2.INTER_AREA,
+        )
 
     sample = np.hstack([fit(result.frames_l[0]), fit(result.frames_r[0])])
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(str(mp4), fourcc, max(fps, 8.0), (sample.shape[1], sample.shape[0]))
+    writer = cv2.VideoWriter(
+        str(mp4), fourcc, max(fps, 8.0), (sample.shape[1], sample.shape[0]),
+    )
     try:
         for fl, fr in zip(result.frames_l, result.frames_r):
             writer.write(np.hstack([fit(fl), fit(fr)]))
@@ -432,3 +485,91 @@ def phase_label(phase: PlayPhase, recording: bool = False) -> str:
     if phase == PlayPhase.RECORD:
         return "REC"
     return phase.name
+
+
+def decide_from_video_files(
+    path_l: Path | str,
+    path_r: Path | str,
+    *,
+    model,
+    ball_classes: list[int] | None,
+    P1: np.ndarray,
+    P2: np.ndarray,
+    pos_l: np.ndarray,
+    pos_r: np.ndarray,
+    baseline: float,
+    imgsz: int = DEFAULT_IMGSZ,
+    conf: float = 0.30,
+    yolo_stride: int = 1,
+    max_frames: int = 600,
+    rotate_deg: int = 0,
+) -> EventResult:
+    """
+    Offline / from-Pi path: run YOLO over a synced L/R pair, then decide.
+
+    Used by laptop --from-pi after the Pi drops a clip into the shared folder.
+    """
+    path_l = Path(path_l)
+    path_r = Path(path_r)
+    cap_l = cv2.VideoCapture(str(path_l))
+    cap_r = cv2.VideoCapture(str(path_r))
+    if not cap_l.isOpened() or not cap_r.isOpened():
+        cap_l.release()
+        cap_r.release()
+        return EventResult(
+            call=EventCall.SHORT,
+            banner="NO VIDEO",
+            message=f"could not open {path_l.name} / {path_r.name}",
+        )
+
+    frames_l: list[np.ndarray] = []
+    frames_r: list[np.ndarray] = []
+    dets: list[FrameDet] = []
+    stride = max(1, int(yolo_stride))
+    # Hold last YOLO result only across stride gaps — clear on a real miss.
+    last_det_l = last_det_r = None
+    fps = float(cap_l.get(cv2.CAP_PROP_FPS) or 0.0) or 25.0
+
+    try:
+        i = 0
+        while i < max_frames:
+            ok_l, fr_l = cap_l.read()
+            ok_r, fr_r = cap_r.read()
+            if not ok_l or fr_l is None or not ok_r or fr_r is None:
+                break
+            view_l = plane.orient_frame(fr_l, rotate_deg)
+            view_r = plane.orient_frame(fr_r, rotate_deg)
+            frames_l.append(view_l)
+            frames_r.append(view_r)
+            if i % stride == 0:
+                last_det_l, last_det_r = plane.detect_both(
+                    model, view_l, view_r, conf, ball_classes, imgsz=imgsz,
+                )
+            dets.append(FrameDet(det_l=last_det_l, det_r=last_det_r))
+            i += 1
+    finally:
+        cap_l.release()
+        cap_r.release()
+
+    if len(frames_l) < MIN_TRACK_FRAMES:
+        return EventResult(
+            call=EventCall.SHORT,
+            banner="TOO SHORT",
+            n_frames=len(frames_l),
+            frames_l=frames_l,
+            frames_r=frames_r,
+            dets=dets,
+            message=f"clip too short ({len(frames_l)} frames)",
+        )
+
+    result = decide_from_dets(dets, P1, P2, pos_l, pos_r, baseline)
+    result.frames_l = frames_l
+    result.frames_r = frames_r
+    result.dets = dets
+    result.n_frames = len(frames_l)
+    result.message = f"{result.message}; offline fps≈{fps:.1f} stride={stride}"
+    try:
+        save_event(result, fps)
+    except Exception as exc:  # noqa: BLE001
+        result.message = f"{result.message}; save failed: {exc}"
+    return result
