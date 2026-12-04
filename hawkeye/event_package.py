@@ -38,6 +38,180 @@ DONE_NAME = "DONE"          # laptop finished processing
 FAILED_NAME = "FAILED"      # laptop failed (kept for debug)
 CLAIMED_NAME = "CLAIMED"    # laptop is working on it
 
+# Near-live dual preview written by Pi edge for the laptop WAIT screen
+PREVIEW_LEFT = "preview_left.jpg"
+PREVIEW_RIGHT = "preview_right.jpg"
+PREVIEW_META = "preview.json"
+
+# Laptop presses D → creates this file; Pi only motion/REC while it exists
+DETECT_ON_NAME = "DETECT_ON"
+
+
+def detect_is_armed(events_dir: Path) -> bool:
+    return (Path(events_dir) / DETECT_ON_NAME).is_file()
+
+
+def set_detect_armed(events_dir: Path, armed: bool) -> None:
+    """Laptop ↔ Pi handshake: armed means Pi may motion-REC clips."""
+    path = Path(events_dir) / DETECT_ON_NAME
+    try:
+        if armed:
+            path.write_text(
+                f"armed_at={time.time():.3f}\n",
+                encoding="utf-8",
+            )
+        elif path.is_file():
+            path.unlink()
+    except OSError:
+        pass
+
+# Common Windows ICS share used with the Pi Ethernet setup
+_SHARE_CANDIDATES = (
+    Path(r"C:\HawkeyeShare\pi_events"),
+    Path.home() / "HawkeyeShare" / "pi_events",
+)
+
+
+def _looks_like_live_share(folder: Path) -> bool:
+    """True if this folder has a fresh preview or recent event packages."""
+    if not folder.is_dir():
+        return False
+    pl = folder / PREVIEW_LEFT
+    pr = folder / PREVIEW_RIGHT
+    if pl.is_file() and pr.is_file():
+        try:
+            age = time.time() - max(pl.stat().st_mtime, pr.stat().st_mtime)
+            if age <= 30.0:
+                return True
+        except OSError:
+            pass
+    try:
+        for child in folder.iterdir():
+            if child.is_dir() and child.name.startswith("event_"):
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def resolve_pi_events_dir(
+    explicit: Path | str | None = None,
+    *,
+    configured: Path | str | None = None,
+) -> Path:
+    """
+    Pick the shared Pi→laptop folder.
+
+    Order: CLI path → hawkeye.toml path → live HawkeyeShare → project default.
+    Bare `--from-pi` used to always watch the empty project folder while the Pi
+    wrote into C:\\HawkeyeShare\\pi_events — that looked like “no live feed”.
+    """
+    if explicit is not None and str(explicit).strip() and str(explicit) != "DEFAULT":
+        return ensure_events_dir(Path(explicit))
+
+    if configured is not None and str(configured).strip():
+        return ensure_events_dir(Path(configured))
+
+    for cand in _SHARE_CANDIDATES:
+        if _looks_like_live_share(cand):
+            return ensure_events_dir(cand)
+
+    return ensure_events_dir(DEFAULT_PI_EVENTS)
+
+
+def write_live_preview(
+    events_dir: Path,
+    frame_l: Any,
+    frame_r: Any,
+    *,
+    max_h: int = 360,
+    quality: int = 55,
+    write_meta: bool = False,
+) -> None:
+    """Atomically refresh preview JPEGs the laptop can show as a live feed."""
+    import cv2  # local: keep event_package import light for non-cv callers
+
+    def _scale(img: Any) -> Any:
+        h, w = img.shape[:2]
+        if h <= max_h:
+            return img
+        scale = max_h / float(h)
+        return cv2.resize(img, (max(1, int(w * scale)), max_h), interpolation=cv2.INTER_AREA)
+
+    def _atomic_jpg(path: Path, img: Any) -> None:
+        tmp = path.with_name(path.stem + ".tmp.jpg")
+        ok = cv2.imwrite(str(tmp), img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        if not ok:
+            return
+        try:
+            tmp.replace(path)
+        except OSError:
+            try:
+                path.write_bytes(tmp.read_bytes())
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    events_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_jpg(events_dir / PREVIEW_LEFT, _scale(frame_l))
+    _atomic_jpg(events_dir / PREVIEW_RIGHT, _scale(frame_r))
+    # Meta is optional — skipping it avoids an extra CIFS write every frame
+    if write_meta:
+        try:
+            (events_dir / PREVIEW_META).write_text(
+                json.dumps({"t": time.time(), "source": "edge_preview"}),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+
+def read_live_preview(
+    events_dir: Path,
+    *,
+    max_age_s: float = 2.5,
+    cache: dict[str, Any] | None = None,
+) -> tuple[Any, Any] | None:
+    """
+    Load Pi preview pair if fresh enough. Returns None if stale/missing.
+
+    Pass a reusable ``cache`` dict to skip re-decoding when mtimes are unchanged
+    (avoids thrashing CIFS / JPEG decode every UI tick).
+    """
+    import cv2
+
+    pl = events_dir / PREVIEW_LEFT
+    pr = events_dir / PREVIEW_RIGHT
+    if not pl.is_file() or not pr.is_file():
+        return None
+    try:
+        mt_l = pl.stat().st_mtime
+        mt_r = pr.stat().st_mtime
+        age = time.time() - max(mt_l, mt_r)
+        if age > max_age_s:
+            return None
+        if (
+            cache is not None
+            and cache.get("mt_l") == mt_l
+            and cache.get("mt_r") == mt_r
+            and cache.get("img_l") is not None
+            and cache.get("img_r") is not None
+        ):
+            return cache["img_l"], cache["img_r"]
+        img_l = cv2.imread(str(pl), cv2.IMREAD_COLOR)
+        img_r = cv2.imread(str(pr), cv2.IMREAD_COLOR)
+    except OSError:
+        return None
+    if img_l is None or img_r is None:
+        return None
+    if cache is not None:
+        cache["mt_l"] = mt_l
+        cache["mt_r"] = mt_r
+        cache["img_l"] = img_l
+        cache["img_r"] = img_r
+        cache["updated_t"] = time.time()
+    return img_l, img_r
+
 
 @dataclass
 class EventPackage:
@@ -151,10 +325,41 @@ def is_ready(event_dir: Path) -> bool:
     return left.is_file() and right.is_file() and left.stat().st_size > 0 and right.stat().st_size > 0
 
 
-def list_ready(events_dir: Path) -> list[Path]:
+def list_ready(
+    events_dir: Path,
+    *,
+    min_mtime: float | None = None,
+) -> list[Path]:
     ensure_events_dir(events_dir)
     ready = [p for p in events_dir.iterdir() if is_ready(p)]
+    if min_mtime is not None:
+        filtered: list[Path] = []
+        for p in ready:
+            try:
+                ready_t = (p / READY_NAME).stat().st_mtime
+            except OSError:
+                continue
+            if ready_t >= min_mtime:
+                filtered.append(p)
+        ready = filtered
     return sorted(ready, key=lambda p: p.name)
+
+
+def skip_ready_before(events_dir: Path, cutoff_t: float) -> int:
+    """
+    Mark older READY clips as DONE so Enter doesn't drain a backlog.
+    Returns how many were skipped.
+    """
+    n = 0
+    for p in list_ready(events_dir):
+        try:
+            ready_t = (p / READY_NAME).stat().st_mtime
+        except OSError:
+            continue
+        if ready_t < cutoff_t:
+            mark_done(p, call="skipped", message="older than this laptop session")
+            n += 1
+    return n
 
 
 def claim_package(event_dir: Path) -> EventPackage | None:
@@ -209,15 +414,24 @@ def mark_failed(event_dir: Path, message: str) -> None:
             pass
 
 
-def poll_next(events_dir: Path, *, settle_s: float = 0.15) -> EventPackage | None:
+def poll_next(
+    events_dir: Path,
+    *,
+    settle_s: float = 0.05,
+    min_mtime: float | None = None,
+) -> EventPackage | None:
     """
     Return the oldest ready package (claimed), or None.
     Brief settle wait avoids racing a half-published rename on slow shares.
+    min_mtime: ignore READY files older than this (unix time).
+
+    Callers should throttle this — list_ready walks every event folder on the share.
     """
-    ready = list_ready(events_dir)
+    ready = list_ready(events_dir, min_mtime=min_mtime)
     if not ready:
         return None
-    time.sleep(max(0.0, settle_s))
-    if not is_ready(ready[0]):
-        return None
+    if settle_s > 0:
+        time.sleep(settle_s)
+        if not is_ready(ready[0]):
+            return None
     return claim_package(ready[0])

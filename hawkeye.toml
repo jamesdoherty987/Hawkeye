@@ -6,10 +6,14 @@
 #   exports/stereo/plane.json
 # (saved when you Align — re-do only if the cameras move)
 #
-# Pi → laptop shared folder (Ethernet):
-#   exports/stereo/pi_events
-#   Pi:     python -m hawkeye.edge
+# Pi → laptop shared folder (Ethernet / CIFS):
+#   Pi:     python -m hawkeye.edge --out /mnt/share/pi_events
 #   Laptop: python hawkeye.py --from-pi
+# Must be the SAME folder the Pi mounts (Windows share → C:\HawkeyeShare\pi_events).
+
+[share]
+# Shared events + live preview JPEGs. Leave empty to auto-pick HawkeyeShare if live.
+pi_events_dir = "C:/HawkeyeShare/pi_events"
 
 # ── Physical rig ─────────────────────────────────────────────────────────────
 [rig]

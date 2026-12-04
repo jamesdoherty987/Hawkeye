@@ -83,6 +83,9 @@ class AppSettings:
     window_width: int = 1400
     window_height: int = 900
 
+    # Pi → laptop shared folder (Ethernet / CIFS). Empty → auto-detect.
+    pi_events_dir: str = ""
+
     source_path: Path | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -174,6 +177,9 @@ def load_settings(path: Path | None = None) -> AppSettings:
     ui = data.get("ui", {})
     s.window_width = _g(ui, "window_width", s.window_width)
     s.window_height = _g(ui, "window_height", s.window_height)
+
+    share = data.get("share", {})
+    s.pi_events_dir = str(share.get("pi_events_dir", s.pi_events_dir) or "").strip()
     return s
 
 

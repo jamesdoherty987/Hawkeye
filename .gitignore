@@ -40,4 +40,14 @@ dataset/**/yolo/test/
 !dataset/**/raw/.gitkeep
 exports/**/*.mp4
 exports/**/*.csv
+exports/**/*.jpg
+exports/**/*.jpeg
+exports/**/*.png
+# Runtime event results / Pi inbox (keep folders via .gitkeep)
+exports/stereo/events/**
+!exports/stereo/events/.gitkeep
+exports/stereo/pi_events/**
+!exports/stereo/pi_events/.gitkeep
+# Local post snap (machine-specific)
+exports/stereo/plane.json
 !exports/**/.gitkeep

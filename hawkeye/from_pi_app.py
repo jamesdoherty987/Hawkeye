@@ -12,6 +12,7 @@ Laptop “from Pi” mode — receive clips the Pi recorded, YOLO + decide + rep
 
 from __future__ import annotations
 
+import threading
 import time
 from enum import Enum, auto
 from pathlib import Path
@@ -29,6 +30,7 @@ from hawkeye.app_common import (
     Mode,
     click_to_panel,
     nudge_click_pts,
+    open_main_window,
     pin_from_clicks,
     print_mode_banner,
     try_snap,
@@ -37,6 +39,8 @@ from hawkeye.app_common import (
 from hawkeye.settings import AppSettings, goal_label
 from hawkeye.stereo_calibrate import make_proj_matrix
 
+CALL_WINDOW = "Hawkeye Call"
+
 
 class FromPiPhase(Enum):
     WAIT = auto()
@@ -44,6 +48,25 @@ class FromPiPhase(Enum):
     PROCESS = auto()
     RESULT = auto()
     REPLAY = auto()
+
+
+def _call_style(result: ev.EventResult | None) -> tuple[str, str, tuple[int, int, int]]:
+    """ball_call, banner, color for a decided event."""
+    if result is None:
+        return "none", "", ui.MUTED
+    if result.call == ev.EventCall.GOAL:
+        return "goal", "GOAL", plane.COL_CALL_GREEN
+    if result.call == ev.EventCall.WIDE:
+        return "wide", "WIDE", plane.COL_CALL_RED
+    if result.call == ev.EventCall.POST:
+        return "post", "ON POST", plane.COL_CALL_BLUE
+    if result.call == ev.EventCall.SHORT:
+        return "none", result.banner or "TOO SHORT", ui.WARN
+    # NO_CROSS / NO 3D
+    banner = result.banner or "NO CROSS"
+    if banner == "NO 3D":
+        return "none", "NO 3D", ui.WARN
+    return "none", banner, ui.WARN
 
 
 def run_from_pi(
@@ -268,18 +291,34 @@ def run_from_pi(
             ev.EventCall.NO_CROSS: settings.hold_no_cross_s,
             ev.EventCall.SHORT: settings.hold_short_s,
         }.get(result.call, settings.hold_no_3d_s)
-        # Auto-replay goals/wide/post briefly via REPLAY first
-        if result.call in (ev.EventCall.GOAL, ev.EventCall.WIDE, ev.EventCall.POST) and result.frames_l:
+        # Always play clip + decision popup when we have frames
+        if result.frames_l:
             mode = Mode.REPLAY
             phase = FromPiPhase.REPLAY
             replay_idx = 0
             replay_auto = True
             replay_last_advance = time.time()
             result_until = 0.0
+            print(
+                f"  ★ DECISION  {result.banner}  — Call window replay  "
+                f"({len(result.frames_l)} frames)  [{result.message}]"
+            )
+            if result.banner == "NO 3D":
+                _flash(
+                    "NO 3D — ball never locked L+R (not a stereo crash) · replaying",
+                    4.5,
+                )
+            else:
+                _flash(f"{result.banner}  — Call window replaying", 4.0)
         else:
             mode = Mode.RESULT
             phase = FromPiPhase.RESULT
             result_until = time.time() + hold
+            print(f"  ★ DECISION  {result.banner}  — {result.message}")
+            if result.banner == "NO 3D":
+                _flash("NO 3D — not broken stereo; ball never locked in BOTH cams", 4.5)
+            else:
+                _flash(f"{result.banner}", 3.0)
 
     def enter_wait() -> None:
         nonlocal mode, phase, processing, current_pkg
@@ -288,20 +327,46 @@ def run_from_pi(
         processing = False
         current_pkg = None
         close_align_caps()
+        print("  → LIVE watch  (waiting for next Pi clip)")
+
+    # Last good preview (keeps UI stable if one JPEG read fails)
+    preview_cache_l: np.ndarray | None = None
+    preview_cache_r: np.ndarray | None = None
+    preview_decode: dict = {}
+    preview_ok = False
+    preview_lost_logged = False
+    preview_hz = 0.0
+    preview_last_mt = 0.0
+    # Detect starts OFF — LIVE only until D arms Pi motion + laptop YOLO
+    detect_armed = False
+    pkg.set_detect_armed(events_dir, False)
+    last_poll_t = 0.0
+    poll_every_s = 0.45
+    # After Enter: show LIVE first; ignore backlog clips from earlier sessions
+    accept_clips_after = 0.0
+    live_grace_until = 0.0
+    # Non-blocking YOLO job (main window stays on LIVE)
+    process_outcome: dict = {"result": None, "error": None, "done": False, "started": False}
+    process_t0 = 0.0
+    call_window_open = False
 
     print_mode_banner("FROM PI (laptop)", str(events_dir))
     print(
         f"  Goal      {goal_txt}\n"
         f"  Plane     {'ready' if aligned else 'Align on first clip from Pi'}\n"
-        f"  Pi runs:  python -m hawkeye.edge --out {events_dir}\n"
+        f"  Live      main window = LIVE dual feed (preview JPEGs from Pi)\n"
+        f"  Detect    OFF until you press D  (clears share DETECT_ON → Pi LIVE-only)\n"
+        f"  Call      separate Hawkeye Call window for analyze / replay / decision\n"
+        f"  Keys      D arm/disarm detect  ·  A re-align  ·  I replay  ·  Q quit\n"
+        f"  Pi runs:  python -m hawkeye.edge --out /mnt/share/pi_events\n"
+        f"  Folder    {events_dir}\n"
         f"  Stuck?    Delete CLAIMED/FAILED inside an event folder to retry\n"
     )
     if Path(model_path).exists():
         print(f"  Preloading {Path(model_path).name}…")
         ensure_model()
 
-    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(WINDOW, int(settings.window_width), int(settings.window_height))
+    open_main_window(int(settings.window_width), int(settings.window_height))
     cv2.setMouseCallback(WINDOW, on_mouse)
 
     try:
@@ -327,9 +392,9 @@ def run_from_pi(
                         goal_txt=goal_txt,
                         mode_label="From Pi",
                         hint=(
-                            "Enter waits for clips from the Pi  ·  Q quit"
+                            "Enter → live dual feed from Pi  ·  Q quit"
                             if aligned
-                            else "Enter waits for Pi  ·  first clip opens Align  ·  Q quit"
+                            else "Enter → live feed  ·  first clip opens Align  ·  Q quit"
                         ),
                     ),
                     now,
@@ -340,71 +405,209 @@ def run_from_pi(
                     break
                 if key in (13, ord(" "), ord("p"), ord("P")):
                     started = True
-                    enter_wait() if aligned else None
-                    if not aligned:
-                        mode = Mode.PLAY
-                        phase = FromPiPhase.WAIT
-                        _flash("Waiting for a clip from the Pi", 2.5)
-                    print("  → waiting for Pi")
+                    mode = Mode.PLAY
+                    phase = FromPiPhase.WAIT
+                    accept_clips_after = time.time()
+                    live_grace_until = accept_clips_after + 2.0
+                    skipped = pkg.skip_ready_before(events_dir, accept_clips_after)
+                    if skipped:
+                        print(
+                            f"  Skipped {skipped} older clip(s) from before this session"
+                        )
+                        _flash(
+                            f"LIVE ready  ·  skipped {skipped} old  ·  press D to detect",
+                            3.5,
+                        )
+                    else:
+                        _flash(
+                            "LIVE dual feed — press D when you want detect",
+                            3.5,
+                        )
+                    print("  → LIVE watch  (detect OFF — press D to arm)")
+                    print("     D = pickup Pi clips + YOLO   ·   LIVE stays on main window")
                 continue
 
-            # Poll shared folder while waiting
-            if phase == FromPiPhase.WAIT and not processing:
-                nxt = pkg.poll_next(events_dir)
+            # Poll shared folder only when detect is armed (throttled — CIFS list is costly)
+            if (
+                detect_armed
+                and phase == FromPiPhase.WAIT
+                and not processing
+                and now >= live_grace_until
+                and now - last_poll_t >= poll_every_s
+            ):
+                last_poll_t = now
+                nxt = pkg.poll_next(
+                    events_dir,
+                    settle_s=0.04,
+                    min_mtime=accept_clips_after or None,
+                )
                 if nxt is not None:
                     current_pkg = nxt
-                    print(f"  Claimed {nxt.event_id}")
-                    if open_align_from_pkg(nxt):
-                        if not aligned:
+                    print(f"  ◆ New clip from Pi  {nxt.event_id}")
+                    if not aligned:
+                        # Only open mp4s on the UI thread when Align needs scrub frames
+                        if open_align_from_pkg(nxt):
                             mode = Mode.ALIGN
                             phase = FromPiPhase.ALIGN_EVENT
                             _flash("Align posts — BOT→TOP on the bright camera", 3.0)
-                            print("  → ALIGN on clip")
+                            print("  → ALIGN  (mark far post on each camera)")
                         else:
-                            close_align_caps()
-                            phase = FromPiPhase.PROCESS
-                            processing = True
+                            pkg.mark_failed(nxt.path, "could not open videos")
+                            _flash(f"Bad video — see {nxt.path.name}/FAILED", 3.0)
+                            print(f"  ✗ Bad video package  {nxt.event_id}")
+                            current_pkg = None
                     else:
-                        pkg.mark_failed(nxt.path, "could not open videos")
-                        _flash(f"Bad video — see {nxt.path.name}/FAILED", 3.0)
-                        current_pkg = None
+                        # Skip VideoCapture open here — YOLO thread opens the files
+                        phase = FromPiPhase.PROCESS
+                        processing = True
+                        print("  → ANALYZING clip on this laptop (YOLO)…")
 
-            # Process claimed package
-            if phase == FromPiPhase.PROCESS and current_pkg is not None and processing:
-                _flash(f"Processing {current_pkg.event_id}…", 2.0)
-                blank = np.zeros((720, 1280, 3), dtype=np.uint8)
-                blank[:] = ui.BG
-                ui._text(blank, "Processing clip from Pi…", (40, 360), 0.9, ui.TEXT, 2)
-                cv2.imshow(WINDOW, blank)
-                cv2.waitKey(1)
-                try:
-                    result = process_package(current_pkg)
-                    pkg.mark_done(
-                        current_pkg.path,
-                        call=result.call.value,
-                        message=result.message,
-                    )
-                    print(
-                        f"  → {result.banner}  ({result.message})  "
-                        f"[{current_pkg.event_id}]"
-                    )
-                    enter_result(result)
-                except Exception as exc:  # noqa: BLE001
-                    pkg.mark_failed(current_pkg.path, str(exc))
-                    print(f"  ERROR {current_pkg.event_id}: {exc}")
-                    _flash(f"Failed — see {current_pkg.event_id}/FAILED", 3.0)
+            # Start YOLO in background — LIVE window keeps updating
+            if (
+                phase == FromPiPhase.PROCESS
+                and current_pkg is not None
+                and processing
+                and not process_outcome["started"]
+            ):
+                pkg_ref = current_pkg
+                process_outcome = {
+                    "result": None, "error": None, "done": False, "started": True,
+                }
+                process_t0 = time.time()
+                _flash("Analyzing in Call window — LIVE feed stays here", 4.0)
+                print(
+                    f"  Analyzing {pkg_ref.event_id} (YOLO) in Hawkeye Call window\n"
+                    f"     Main window stays on LIVE dual feed"
+                )
+
+                def _worker(pkg_local: pkg.EventPackage = pkg_ref) -> None:
+                    try:
+                        process_outcome["result"] = process_package(pkg_local)
+                    except Exception as exc:  # noqa: BLE001
+                        process_outcome["error"] = exc
+                    finally:
+                        process_outcome["done"] = True
+
+                threading.Thread(target=_worker, daemon=True).start()
+
+            if (
+                phase == FromPiPhase.PROCESS
+                and processing
+                and process_outcome["started"]
+                and process_outcome["done"]
+            ):
+                if process_outcome["error"] is not None:
+                    exc = process_outcome["error"]
+                    if current_pkg is not None:
+                        pkg.mark_failed(current_pkg.path, str(exc))
+                        print(f"  ✗ ERROR {current_pkg.event_id}: {exc}")
+                        _flash(f"Failed — see {current_pkg.event_id}/FAILED", 3.0)
                     enter_wait()
+                else:
+                    result = process_outcome["result"]
+                    if current_pkg is not None and result is not None:
+                        pkg.mark_done(
+                            current_pkg.path,
+                            call=result.call.value,
+                            message=result.message,
+                        )
+                        enter_result(result)
                 processing = False
-                continue
+                process_outcome = {
+                    "result": None, "error": None, "done": False, "started": False,
+                }
 
-            # Frames for display
+            # ── Always refresh LIVE dual feed for the main window ─────────────
             distance_xyz = None
             distance_side = ""
             banner = ""
             color = ui.MUTED
             ball_call = "none"
-            disp_l = disp_r = None
+            call_l = call_r = None  # optional second-window content
+            pulse = 0.55 + 0.45 * abs((now * 2.0) % 2.0 - 1.0)
 
+            prev_mt = preview_decode.get("mt_l")
+            preview = pkg.read_live_preview(
+                events_dir, max_age_s=8.0, cache=preview_decode,
+            )
+            if preview is not None:
+                preview_cache_l, preview_cache_r = preview[0], preview[1]
+                mt_now = float(preview_decode.get("mt_l") or 0.0)
+                if mt_now and mt_now != prev_mt:
+                    # Real new JPEG from Pi — track preview Hz (not UI redraw Hz)
+                    if preview_last_mt > 0:
+                        dt_prev = max(1e-3, now - preview_last_mt)
+                        preview_hz = 0.7 * preview_hz + 0.3 * (1.0 / dt_prev)
+                    preview_last_mt = now
+                if not preview_ok:
+                    print("  ✓ Live preview connected  (main window = LIVE 24/7)")
+                    preview_ok = True
+                    preview_lost_logged = False
+                    _flash("LIVE feed — press D to arm detect", 2.5)
+            elif preview_ok and not preview_lost_logged:
+                print("  ! Live preview stale — is Pi edge still running / mounted?")
+                preview_lost_logged = True
+                preview_ok = False
+
+            def _live_pair() -> tuple[np.ndarray, np.ndarray]:
+                if preview_cache_l is not None and preview_cache_r is not None:
+                    a = preview_cache_l.copy()
+                    b = preview_cache_r.copy()
+                    plane.draw_camera_hud(a, "L", event_rotate, show_north=False)
+                    plane.draw_camera_hud(b, "R", event_rotate, show_north=False)
+                    if detect_armed:
+                        badge = (
+                            f"LIVE  ·  DETECT ON  ·  {preview_hz:.1f} Hz"
+                            if preview_ok
+                            else "PREVIEW STALE  ·  DETECT ON"
+                        )
+                        badge_col = ui.PLAY if preview_ok else ui.WARN
+                    else:
+                        badge = (
+                            f"LIVE  ·  DETECT OFF  ·  press D  ·  {preview_hz:.1f} Hz"
+                            if preview_ok
+                            else "PREVIEW STALE  ·  press D after Pi is live"
+                        )
+                        badge_col = ui.ACCENT if preview_ok else ui.WARN
+                    ui.draw_live_badge(a, badge, badge_col, pulse=pulse)
+                    # Posts overlay is expensive — only while detect/align needs it
+                    if detect_armed or mode == Mode.ALIGN:
+                        if snap_l is not None:
+                            ov = plane.build_plane_overlay(
+                                a.shape[:2], Po1, baseline, extend_up,
+                                pos_ol, pos_or, "L", affine=snap_l, posts_only=True,
+                            )
+                            plane.stamp_plane_overlay(a, ov)
+                        if snap_r is not None:
+                            ov = plane.build_plane_overlay(
+                                b.shape[:2], Po2, baseline, extend_up,
+                                pos_ol, pos_or, "R", affine=snap_r, posts_only=True,
+                            )
+                            plane.stamp_plane_overlay(b, ov)
+                    return a, b
+                win = window_client_size() or (1400, 900)
+                idle = np.zeros(
+                    (max(480, win[1] - 160), max(960, win[0]), 3), dtype=np.uint8,
+                )
+                idle[:] = ui.BG
+                msg = "Waiting for LIVE preview from Pi…"
+                sub = f"Watching {events_dir}  ·  need preview_left.jpg updating"
+                tw, _ = ui._text_size(msg, 0.75, 2)
+                ui._text(
+                    idle, msg,
+                    ((idle.shape[1] - tw) // 2, idle.shape[0] // 2 - 20),
+                    0.75, ui.TEXT, 2,
+                )
+                tw, _ = ui._text_size(sub, 0.40, 1)
+                ui._text(
+                    idle, sub,
+                    ((idle.shape[1] - tw) // 2, idle.shape[0] // 2 + 20),
+                    0.40, ui.MUTED, 1,
+                )
+                half = idle.shape[1] // 2
+                return idle[:, :half].copy(), idle[:, half:].copy()
+
+            # Main window: Align (needs clicks) OR always-on LIVE feed
             if phase == FromPiPhase.ALIGN_EVENT and align_cap_l is not None:
                 ok_l, fr_l = plane.read_cam(align_cap_l)
                 ok_r, fr_r = plane.read_cam(align_cap_r)
@@ -447,22 +650,47 @@ def run_from_pi(
                         toast if now < toast_until else "",
                     )
                     aligned = snap_l is not None and snap_r is not None
+                else:
+                    disp_l, disp_r = _live_pair()
+            else:
+                disp_l, disp_r = _live_pair()
+                if now < toast_until and toast:
+                    ui.draw_toast(disp_l, toast)
+
+            # Call popup window: analyze / replay / result (does NOT replace LIVE)
+            if phase == FromPiPhase.PROCESS and processing and current_pkg is not None:
+                elapsed = time.time() - process_t0
+                call_l, call_r = _live_pair()
+                call_combo = plane.side_by_side_full(call_l, call_r)[0]
+                ui.draw_decision_popup(
+                    call_combo,
+                    "ANALYZING",
+                    "Laptop YOLO on the Pi clip",
+                    ui.WARN,
+                    now,
+                    lines=[
+                        current_pkg.event_id,
+                        f"Elapsed {elapsed:.0f}s  ·  often 20–90s",
+                        "Main window stays on LIVE",
+                        "This Call window shows the decision next",
+                    ],
+                    footer="Not frozen — wait for GOAL / WIDE / NO 3D / …",
+                )
+                call_l = call_combo  # single canvas shown in call window
+                call_r = None
 
             elif phase == FromPiPhase.REPLAY and last_event and last_event.frames_l:
                 n = len(last_event.frames_l)
                 replay_idx = int(np.clip(replay_idx, 0, n - 1))
-                disp_l = last_event.frames_l[replay_idx].copy()
-                disp_r = last_event.frames_r[replay_idx].copy()
+                call_l = last_event.frames_l[replay_idx].copy()
+                call_r = last_event.frames_r[replay_idx].copy()
                 if last_event.frame_xyz and replay_idx < len(last_event.frame_xyz):
                     distance_xyz = last_event.frame_xyz[replay_idx]
                     if distance_xyz:
                         distance_side = plane.plane_side_label(distance_xyz[2])
-                if last_event.call == ev.EventCall.GOAL:
-                    ball_call, banner, color = "goal", "GOAL", plane.COL_CALL_GREEN
-                elif last_event.call == ev.EventCall.WIDE:
-                    ball_call, banner, color = "wide", "WIDE", plane.COL_CALL_RED
-                elif last_event.call == ev.EventCall.POST:
-                    ball_call, banner, color = "post", "ON POST", plane.COL_CALL_BLUE
+                ball_call, banner, color = _call_style(last_event)
+                if last_event.banner == "NO 3D":
+                    banner = "NO 3D"
                 if replay_auto and now - replay_last_advance > 1.0 / 25.0:
                     replay_idx += 1
                     replay_last_advance = now
@@ -473,61 +701,76 @@ def run_from_pi(
                             ev.EventCall.GOAL: settings.hold_goal_s,
                             ev.EventCall.WIDE: settings.hold_wide_s,
                             ev.EventCall.POST: settings.hold_post_s,
-                        }.get(last_event.call, 1.6)
+                            ev.EventCall.NO_CROSS: settings.hold_no_cross_s,
+                            ev.EventCall.SHORT: settings.hold_short_s,
+                        }.get(last_event.call, 2.5)
+                        print(f"  → Call hold  {last_event.banner}")
 
             elif phase == FromPiPhase.RESULT and last_event is not None:
                 if last_event.frames_l:
-                    disp_l = last_event.frames_l[-1].copy()
-                    disp_r = last_event.frames_r[-1].copy()
-                if last_event.call == ev.EventCall.GOAL:
-                    ball_call, banner, color = "goal", "GOAL", plane.COL_CALL_GREEN
-                elif last_event.call == ev.EventCall.WIDE:
-                    ball_call, banner, color = "wide", "WIDE", plane.COL_CALL_RED
-                elif last_event.call == ev.EventCall.POST:
-                    ball_call, banner, color = "post", "ON POST", plane.COL_CALL_BLUE
+                    call_l = last_event.frames_l[-1].copy()
+                    call_r = last_event.frames_r[-1].copy()
                 else:
-                    ball_call, banner, color = "none", last_event.banner, ui.WARN
+                    call_l, call_r = _live_pair()
+                ball_call, banner, color = _call_style(last_event)
                 if last_event.crossing_xyz:
                     distance_xyz = last_event.crossing_xyz
                     distance_side = "crossing"
                 if result_until > 0 and now >= result_until:
                     enter_wait()
-                    _flash("Waiting for Pi", 1.0)
+                    _flash("Call window closed — LIVE continues", 1.5)
+                    try:
+                        cv2.destroyWindow(CALL_WINDOW)
+                    except cv2.error:
+                        pass
+                    call_window_open = False
                     continue
-
-            else:
-                # WAIT idle canvas
-                win = window_client_size() or (1400, 900)
-                idle = np.zeros((max(640, win[1] - 140), max(960, win[0]), 3), dtype=np.uint8)
-                idle[:] = ui.BG
-                msg = "Waiting for clips from the Pi…"
-                sub = str(events_dir)
-                hint = "Posts aligned — ready" if aligned else "First clip will open Align"
-                tw, _ = ui._text_size(msg, 0.85, 2)
-                ui._text(idle, msg, ((idle.shape[1] - tw) // 2, idle.shape[0] // 2 - 20), 0.85, ui.TEXT, 2)
-                tw, _ = ui._text_size(sub, 0.42, 1)
-                ui._text(idle, sub, ((idle.shape[1] - tw) // 2, idle.shape[0] // 2 + 20), 0.42, ui.MUTED, 1)
-                tw, _ = ui._text_size(hint, 0.40, 1)
-                ui._text(idle, hint, ((idle.shape[1] - tw) // 2, idle.shape[0] // 2 + 48), 0.40, ui.ACCENT, 1)
-                live_toast = toast if now < toast_until else ""
-                if live_toast:
-                    ui.draw_toast(idle, live_toast)
-                # Fake pair for chrome
-                half = idle.shape[1] // 2
-                disp_l, disp_r = idle[:, :half].copy(), idle[:, half:].copy()
 
             if disp_l is None or disp_r is None:
                 cv2.waitKey(16)
                 continue
 
-            # Toasts on result/replay panels too
-            if mode in (Mode.RESULT, Mode.REPLAY) and now < toast_until and toast:
-                ui.draw_toast(disp_l, toast)
-                ui.draw_toast(disp_r, toast)
-
             combo, panel_split_x = plane.side_by_side_full(disp_l, disp_r)
-            if banner and mode in (Mode.RESULT, Mode.REPLAY):
-                plane.draw_flash_border(combo, color, now, False)
+
+            # Build optional Call window canvas (separate from LIVE)
+            call_canvas = None
+            if phase == FromPiPhase.PROCESS and call_l is not None and call_r is None:
+                call_canvas = call_l
+            elif call_l is not None and call_r is not None and phase in (
+                FromPiPhase.REPLAY, FromPiPhase.RESULT,
+            ):
+                call_canvas = plane.side_by_side_full(call_l, call_r)[0]
+                if banner:
+                    plane.draw_flash_border(call_canvas, color, now, False)
+                    detail = (last_event.message if last_event else "") or ""
+                    if banner == "NO 3D":
+                        detail = (
+                            "Ball not locked in BOTH cameras — not a stereo crash. "
+                            "Check lighting / posts align / ball visible L+R."
+                        )
+                    elif phase == FromPiPhase.REPLAY and last_event and last_event.frames_l:
+                        nrep = len(last_event.frames_l)
+                        detail = (
+                            f"{detail}  ·  replay {replay_idx + 1}/{nrep}"
+                            if detail else f"Replay {replay_idx + 1}/{nrep}"
+                        )
+                    ui.draw_decision_popup(
+                        call_canvas,
+                        banner,
+                        detail,
+                        color,
+                        now,
+                        footer=(
+                            "Space pause replay  ·  Enter closes Call window"
+                            if phase == FromPiPhase.REPLAY
+                            else "Enter closes Call window  ·  LIVE keeps running"
+                        ),
+                    )
+                if distance_xyz is not None:
+                    ui.draw_distance_chip(
+                        call_canvas, distance_xyz, pos_l, pos_r,
+                        side_label=distance_side,
+                    )
 
             primary, keys, accent = ui.dock_for_mode(
                 mode.name if mode != Mode.PLAY else "PLAY",
@@ -546,9 +789,30 @@ def run_from_pi(
                 processing=processing,
             )
             if phase == FromPiPhase.WAIT:
-                primary = f"From Pi  ·  waiting for clips  ·  {events_dir.name}"
-                keys = ["Auto process", "I last replay", "A re-align next", "Q quit"]
-                accent = ui.PLAY
+                if now < live_grace_until:
+                    primary = "LIVE starting…  press D later to arm detect"
+                    accent = ui.ACCENT
+                else:
+                    live_state = (
+                        "LIVE" if preview_ok
+                        else ("STALE" if preview_cache_l is not None else "NO SIGNAL")
+                    )
+                    if detect_armed:
+                        primary = (
+                            f"{live_state}  ·  DETECT ON  ·  "
+                            f"preview {preview_hz:.1f} Hz  ·  Call pops on clip"
+                        )
+                        accent = ui.PLAY if preview_ok else ui.WARN
+                    else:
+                        primary = (
+                            f"{live_state} only  ·  DETECT OFF  ·  "
+                            f"preview {preview_hz:.1f} Hz  ·  press D to arm"
+                        )
+                        accent = ui.ACCENT if preview_ok else ui.WARN
+                keys = [
+                    "D detect on" if not detect_armed else "D detect off",
+                    "I replay", "A re-align", "Q quit",
+                ]
             elif mode == Mode.ALIGN:
                 if aligned:
                     primary = "Posts locked — drag to fine-tune, then Enter"
@@ -558,28 +822,56 @@ def run_from_pi(
                     primary = "Mark far post BOT→TOP on the bright camera"
                     keys = ["Click mark", "Z undo", "C restart", "Q quit"]
                     accent = ui.ACCENT
+            elif phase == FromPiPhase.PROCESS:
+                primary = "LIVE continues here  ·  ANALYZING in Hawkeye Call window"
+                keys = ["Q quit"]
+                accent = ui.WARN
             elif mode == Mode.RESULT:
-                primary = f"{(last_event.banner if last_event else '—')}  ·  back to waiting soon"
-                keys = ["Enter wait", "I replay", "Q quit"]
-                accent = accent or ui.WARN
+                primary = (
+                    f"LIVE continues  ·  Call window: "
+                    f"{(last_event.banner if last_event else '—')}"
+                )
+                keys = ["Enter close Call", "I replay", "Q quit"]
+                accent = color if banner else ui.WARN
             elif mode == Mode.REPLAY:
-                primary = f"Replay  {replay_idx + 1}/{max(len(last_event.frames_l) if last_event else 1, 1)}"
-                keys = ["Space pause", "Enter wait", "Q quit"]
-                accent = ui.REPLAY
+                nrep = max(len(last_event.frames_l) if last_event else 1, 1)
+                primary = (
+                    f"LIVE continues  ·  Call replay "
+                    f"{(last_event.banner if last_event else '')}  "
+                    f"{replay_idx + 1}/{nrep}"
+                )
+                keys = ["Space pause", "Enter close Call", "Q quit"]
+                accent = color if banner else ui.REPLAY
 
+            phase_chip = {
+                FromPiPhase.WAIT: ("DETECT" if detect_armed else "LIVE"),
+                FromPiPhase.ALIGN_EVENT: "ALIGN",
+                FromPiPhase.PROCESS: "LIVE+CALL",
+                FromPiPhase.REPLAY: "LIVE+CALL",
+                FromPiPhase.RESULT: "LIVE+CALL",
+            }.get(phase, phase.name)
             hud = ui.HudInfo(
-                mode_name="FROM PI" if mode == Mode.PLAY else mode.name,
-                fps=fps_ema,
+                mode_name="LIVE",
+                fps=preview_hz if preview_hz > 0.05 else fps_ema,
                 source_l="from Pi",
                 source_r=events_dir.name,
-                phase=phase.name,
+                phase=phase_chip,
                 imgsz=yolo_imgsz,
                 ae_on=False,
                 aligned=aligned,
                 video_mode=True,
-                frame_note=current_pkg.event_id if current_pkg else "",
+                frame_note=(
+                    current_pkg.event_id if current_pkg
+                    else (
+                        f"prev {preview_hz:.1f}Hz"
+                        if preview_ok else "no preview"
+                    )
+                ),
                 buffer_scale=1.0,
-                extra_chips=[goal_txt],
+                extra_chips=[
+                    goal_txt,
+                    "DETECT ON" if detect_armed else "DETECT OFF",
+                ],
             )
             packed, pair_y0, pair_h = ui.compose_chrome(
                 combo, hud, primary, keys, accent,
@@ -587,7 +879,8 @@ def run_from_pi(
                     len(clicks.far_l), len(clicks.far_r),
                     snap_l is not None, snap_r is not None,
                 ) if mode == Mode.ALIGN else None,
-                call_banner=(ball_call, banner, color) if banner else None,
+                # Banner also drawn as big popup; keep chrome chip for RESULT only
+                call_banner=None,
                 now=now,
                 distance_xyz=distance_xyz,
                 distance_pos_l=pos_l if distance_xyz else None,
@@ -604,6 +897,22 @@ def run_from_pi(
                 "pair_h": pair_h, "pair_y0": pair_y0, "bar_h": pair_y0,
             })
             cv2.imshow(WINDOW, canvas)
+
+            # Second window for analyze / replay / call (LIVE stays on main)
+            if call_canvas is not None:
+                if not call_window_open:
+                    cv2.namedWindow(CALL_WINDOW, cv2.WINDOW_NORMAL)
+                    cv2.resizeWindow(CALL_WINDOW, 1100, 620)
+                    cv2.moveWindow(CALL_WINDOW, 120, 120)
+                    call_window_open = True
+                    print("  → opened Hawkeye Call window")
+                cv2.imshow(CALL_WINDOW, call_canvas)
+            elif call_window_open and phase == FromPiPhase.WAIT:
+                try:
+                    cv2.destroyWindow(CALL_WINDOW)
+                except cv2.error:
+                    pass
+                call_window_open = False
 
             # Align mouse (same mapping as local live)
             if mode == Mode.ALIGN and view_l is not None and view_r is not None:
@@ -676,18 +985,49 @@ def run_from_pi(
                                         _flash("Locked — drag to fine-tune, Enter to process", 3.0)
                                         print("  Align locked — Enter to process")
 
-            key = cv2.waitKey(1) & 0xFF
+            # Pace UI ~60Hz when LIVE-only; don't spin waitKey(1) burning CPU
+            key = cv2.waitKey(16 if phase == FromPiPhase.WAIT else 1) & 0xFF
             if key in (ord("q"), ord("Q"), 27):
                 break
+            if key in (ord("d"), ord("D")) and mode not in (Mode.ALIGN,):
+                detect_armed = not detect_armed
+                pkg.set_detect_armed(events_dir, detect_armed)
+                if detect_armed:
+                    accept_clips_after = time.time()
+                    live_grace_until = accept_clips_after + 0.4
+                    skipped = pkg.skip_ready_before(events_dir, accept_clips_after)
+                    msg = "DETECT ON — Pi motion + laptop YOLO"
+                    if skipped:
+                        msg = f"DETECT ON — skipped {skipped} old · Pi motion armed"
+                    _flash(msg, 3.0)
+                    print(f"  → {msg}  ({pkg.DETECT_ON_NAME} on share)")
+                else:
+                    if phase in (FromPiPhase.PROCESS, FromPiPhase.REPLAY, FromPiPhase.RESULT):
+                        pass
+                    elif phase != FromPiPhase.ALIGN_EVENT:
+                        enter_wait()
+                    _flash("DETECT OFF — Pi LIVE-only (no motion/REC)", 2.5)
+                    print(
+                        f"  → DETECT OFF  (removed {pkg.DETECT_ON_NAME} — "
+                        "Pi should stop REC; LIVE preview only)"
+                    )
             if key in (13, ord("p"), ord("P")):
                 if mode == Mode.ALIGN and aligned and current_pkg is not None:
                     close_align_caps()
                     phase = FromPiPhase.PROCESS
                     processing = True
                     mode = Mode.PLAY
+                    detect_armed = True
+                    pkg.set_detect_armed(events_dir, True)
                     _flash("Processing clip…", 2.0)
                 elif mode in (Mode.RESULT, Mode.REPLAY):
                     enter_wait()
+                    try:
+                        cv2.destroyWindow(CALL_WINDOW)
+                    except cv2.error:
+                        pass
+                    call_window_open = False
+                    _flash("Call closed — LIVE continues", 1.5)
             if key in (ord("z"), ord("Z"), 8) and mode == Mode.ALIGN:
                 undone = clicks.undo_far()
                 if undone == "L":

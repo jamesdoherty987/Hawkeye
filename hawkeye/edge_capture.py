@@ -1,23 +1,22 @@
 """
-Pi capture — watch cams, on motion save a short L/R clip for the laptop.
+Pi capture — live JPEG preview to the share; motion clips only while DETECT_ON.
 
 No YOLO here. Laptop runs YOLO with --from-pi on the same shared folder.
 
 Usage
 ─────
-  # Default shared folder: exports/stereo/pi_events
-  Pi:     python -m hawkeye.edge
+  Pi:     python -m hawkeye.edge --out /mnt/share/pi_events --left 0 --right 2
   Laptop: python hawkeye.py --from-pi
 
-  # Custom Ethernet share:
-  Pi:     python -m hawkeye.edge --out /mnt/share/pi_events --preview
-  Laptop: python hawkeye.py --from-pi /mnt/share/pi_events
+  Laptop D arms DETECT_ON on the share → Pi starts motion→REC.
+  Without DETECT_ON the Pi is LIVE-only (fast preview, no clips).
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -71,7 +70,7 @@ def _write_pair_mp4(
 def main(argv: list[str] | None = None) -> int:
     settings = get_settings(reload=True)
     parser = argparse.ArgumentParser(
-        description="Hawkeye Pi capture — motion → save clips for laptop --from-pi",
+        description="Hawkeye Pi capture — LIVE preview; motion clips when laptop arms D",
     )
     parser.add_argument("--left", type=int, default=None)
     parser.add_argument("--right", type=int, default=None)
@@ -91,6 +90,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--process-every", type=int, default=max(1, settings.process_every),
         help="Run motion every Nth frame (save CPU)",
+    )
+    parser.add_argument(
+        "--force-detect",
+        action="store_true",
+        help="Ignore DETECT_ON file (always motion/REC) — debug only",
     )
     parser.add_argument("--preview", action="store_true", help="Show OpenCV preview")
     parser.add_argument("--list", action="store_true")
@@ -112,6 +116,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     events_dir = pkg.ensure_events_dir(Path(args.out))
+    # Start LIVE-only unless laptop already armed (or --force-detect)
+    if not args.force_detect:
+        pkg.set_detect_armed(events_dir, False)
+
     rotate_deg = int(args.rotate) if args.rotate is not None else int(cfg.SIDEWAYS_ROTATE_DEG)
     if rotate_deg not in (0, 90, 270):
         rotate_deg = 90
@@ -144,39 +152,81 @@ def main(argv: list[str] | None = None) -> int:
         diff_threshold=settings.motion_diff_threshold,
     )
 
-    # Pre-roll of raw (unrotated) frames for encoding without double-rotate issues
-    preroll_n = 36
+    preroll_n = 30
     preroll_l: deque[np.ndarray] = deque(maxlen=preroll_n)
     preroll_r: deque[np.ndarray] = deque(maxlen=preroll_n)
-
     recording = False
     rec_l: list[np.ndarray] = []
     rec_r: list[np.ndarray] = []
+    rec_started = 0.0
     last_motion_t = -1e9
     cooldown_until = 0.0
     frame_i = 0
     fps_ema = 25.0
     t_prev = time.time()
     published = 0
+    last_preview_t = 0.0
+    preview_logged = False
+    detect_armed = False
+    last_detect_check_t = 0.0
+    publish_lock = threading.Lock()
+    publish_busy = False
 
     print(
-        f"\n  Hawkeye Pi capture — motion only (no YOLO)\n"
+        f"\n  Hawkeye Pi capture\n"
         f"  Cams     L={cam_l}  R={cam_r}  rotate={rotate_deg}\n"
         f"  Saving to {events_dir}\n"
+        f"  LIVE     fast JPEG preview always (does not pause for clips)\n"
+        f"  Detect   OFF until laptop presses D (writes {pkg.DETECT_ON_NAME})\n"
         f"  Motion every {process_every} frame(s)  "
         f"pre-roll={pre_roll_s:.1f}s  lost={lost_s:.1f}s  max={max_s:.1f}s\n"
-        f"  Laptop:  python hawkeye.py --from-pi"
-        + (f" {events_dir}" if Path(args.out).resolve() != pkg.DEFAULT_PI_EVENTS.resolve() else "")
-        + "\n"
-        f"  (same folder + matching --gaa-goal / hawkeye.toml)\n"
+        f"  Laptop:  python hawkeye.py --from-pi\n"
         f"  Stop: Ctrl+C"
-        + ("  ·  preview: Q quit" if args.preview else "")
+        + ("  ·  local preview: Q quit" if args.preview else "")
         + "\n"
     )
 
     if args.preview:
         cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(WINDOW, 1280, 720)
+
+    def _publish_async(
+        frames_l: list[np.ndarray],
+        frames_r: list[np.ndarray],
+        fps: float,
+        elapsed: float,
+    ) -> None:
+        nonlocal published, publish_busy
+        try:
+            tmp = pkg.begin_package(events_dir)
+            _write_pair_mp4(
+                tmp / pkg.LEFT_NAME,
+                tmp / pkg.RIGHT_NAME,
+                frames_l,
+                frames_r,
+                fps,
+            )
+            pkg.write_meta(
+                tmp,
+                left_index=cam_l,
+                right_index=cam_r,
+                rotate_deg=rotate_deg,
+                fps=round(fps, 2),
+                n_frames=len(frames_l),
+                duration_s=round(elapsed, 2),
+                source="edge_capture",
+            )
+            final = pkg.publish_package(tmp, events_dir)
+            published += 1
+            print(
+                f"  ✓ Clip ready  {final.name}  "
+                f"({len(frames_l)} frames ≈{elapsed:.1f}s)  → laptop will decide"
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"  ERROR publishing event: {exc}", file=sys.stderr)
+        finally:
+            with publish_lock:
+                publish_busy = False
 
     try:
         while True:
@@ -201,9 +251,54 @@ def main(argv: list[str] | None = None) -> int:
             view_l = plane.orient_frame(raw_l, rotate_deg)
             view_r = plane.orient_frame(raw_r, rotate_deg)
 
+            # Refresh detect arm from laptop (~4 Hz) — D toggles DETECT_ON file
+            if args.force_detect:
+                want_detect = True
+            elif now - last_detect_check_t >= 0.25:
+                last_detect_check_t = now
+                want_detect = pkg.detect_is_armed(events_dir)
+            else:
+                want_detect = detect_armed
+
+            if want_detect != detect_armed:
+                detect_armed = want_detect
+                if detect_armed:
+                    print("  → DETECT ON (laptop armed) — motion clips enabled")
+                    motion_l.reset()
+                    motion_r.reset()
+                    cooldown_until = now + 0.5
+                else:
+                    print("  → DETECT OFF — LIVE preview only (no motion/REC)")
+                    if recording:
+                        print("  (dropped in-progress REC — detect disarmed)")
+                    recording = False
+                    rec_l, rec_r = [], []
+                    motion_l.reset()
+                    motion_r.reset()
+
+            # LIVE preview: faster when detect off (no clip I/O competing)
+            preview_every_s = 0.10 if not detect_armed else 0.25
+            preview_h = 288 if not detect_armed else 320
+            preview_q = 50 if not detect_armed else 45
+            if now - last_preview_t >= preview_every_s:
+                try:
+                    pkg.write_live_preview(
+                        events_dir, view_l, view_r,
+                        max_h=preview_h, quality=preview_q, write_meta=False,
+                    )
+                    last_preview_t = now
+                    if not preview_logged:
+                        print(
+                            "  Live preview writing → shared folder "
+                            f"(~{1.0 / preview_every_s:.0f} fps JPEG)"
+                        )
+                        preview_logged = True
+                except Exception as exc:  # noqa: BLE001
+                    if frame_i % 120 == 0:
+                        print(f"  preview write skipped: {exc}", file=sys.stderr)
+
             motion = False
-            if frame_i % process_every == 0:
-                # Half-res motion like live
+            if detect_armed and frame_i % process_every == 0:
                 scale = float(settings.motion_scale)
                 if scale < 0.99:
                     small_l = cv2.resize(view_l, None, fx=scale, fy=scale)
@@ -217,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             frame_i += 1
 
-            if recording:
+            if detect_armed and recording:
                 rec_l.append(raw_l.copy())
                 rec_r.append(raw_r.copy())
                 if motion:
@@ -226,60 +321,64 @@ def main(argv: list[str] | None = None) -> int:
                 quiet = (now - last_motion_t) >= lost_s
                 if quiet or elapsed >= max_s:
                     n = min(len(rec_l), len(rec_r))
-                    rec_l, rec_r = rec_l[:n], rec_r[:n]
-                    if n >= 6:
-                        try:
-                            tmp = pkg.begin_package(events_dir)
-                            _write_pair_mp4(
-                                tmp / pkg.LEFT_NAME,
-                                tmp / pkg.RIGHT_NAME,
-                                rec_l,
-                                rec_r,
-                                fps_ema,
-                            )
-                            pkg.write_meta(
-                                tmp,
-                                left_index=cam_l,
-                                right_index=cam_r,
-                                rotate_deg=rotate_deg,
-                                fps=round(fps_ema, 2),
-                                n_frames=n,
-                                duration_s=round(elapsed, 2),
-                                source="edge_capture",
-                            )
-                            final = pkg.publish_package(tmp, events_dir)
-                            published += 1
-                            print(
-                                f"  Saved {final.name}  "
-                                f"({n} frames ≈{elapsed:.1f}s)  → {events_dir}"
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            print(f"  ERROR publishing event: {exc}", file=sys.stderr)
-                    else:
-                        print(f"  Discarded short motion ({n} frames)")
+                    frames_l, frames_r = rec_l[:n], rec_r[:n]
                     recording = False
                     rec_l, rec_r = [], []
                     cooldown_until = now + cooldown_s
                     motion_l.reset()
                     motion_r.reset()
-            else:
+                    if n >= 6:
+                        with publish_lock:
+                            busy = publish_busy
+                            if not busy:
+                                publish_busy = True
+                        if busy:
+                            print(f"  Discarded clip ({n} frames) — still publishing prior")
+                        else:
+                            # Don't block LIVE preview on CIFS mp4 write
+                            threading.Thread(
+                                target=_publish_async,
+                                args=(frames_l, frames_r, fps_ema, elapsed),
+                                daemon=True,
+                            ).start()
+                            print(
+                                f"  … Publishing clip in background "
+                                f"({n} frames ≈{elapsed:.1f}s) — LIVE continues"
+                            )
+                    else:
+                        print(f"  Discarded short motion ({n} frames)")
+            elif detect_armed and not recording:
                 if motion and now >= cooldown_until:
                     recording = True
                     rec_started = now
                     last_motion_t = now
                     rec_l = list(preroll_l)
                     rec_r = list(preroll_r)
-                    print(f"  Motion → recording (pre-roll {len(rec_l)} frames)…")
+                    print(
+                        f"  ◆ Motion → REC  "
+                        f"(pre-roll {len(rec_l)} frames)"
+                    )
 
             if args.preview:
                 panel = np.hstack([
                     plane.fit_height(view_l, 480),
                     plane.fit_height(view_r, 480),
                 ])
-                status = "REC" if recording else ("COOL" if now < cooldown_until else "WATCH")
-                col = (0, 0, 220) if recording else (180, 180, 180)
+                if not detect_armed:
+                    status = "LIVE-ONLY"
+                    col = (80, 200, 80)
+                elif recording:
+                    status = "REC"
+                    col = (0, 0, 220)
+                elif now < cooldown_until:
+                    status = "COOL"
+                    col = (180, 180, 180)
+                else:
+                    status = "WATCH"
+                    col = (180, 180, 180)
                 cv2.putText(
-                    panel, f"EDGE {status}  pub={published}  fps={fps_ema:.0f}",
+                    panel,
+                    f"EDGE {status}  pub={published}  fps={fps_ema:.0f}",
                     (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2, cv2.LINE_AA,
                 )
                 cv2.imshow(WINDOW, panel)
@@ -287,7 +386,6 @@ def main(argv: list[str] | None = None) -> int:
                 if key in (ord("q"), ord("Q"), 27):
                     break
             else:
-                # Headless: still allow Ctrl+C; tiny sleep keeps CPU sane
                 time.sleep(0.001)
 
     except KeyboardInterrupt:

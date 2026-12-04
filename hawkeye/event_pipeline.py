@@ -193,6 +193,7 @@ def _banner_for(call: EventCall, n_stereo: int) -> str:
     if call == EventCall.POST:
         return "ON POST"
     if n_stereo == 0:
+        # Not a stereo bug by itself — ball never locked in BOTH cams for 3D
         return "NO 3D"
     return "NO CROSS"
 
@@ -288,7 +289,10 @@ def decide_from_dets(
                 note += "; path already through"
 
     if n_stereo < MIN_STEREO_FOR_CALL and final == EventCall.NO_CROSS:
-        note += "; need ≥2 stereo pts"
+        if n_stereo == 0:
+            note += "; ball not locked in both cameras (no stereo 3D)"
+        else:
+            note += "; need ≥2 stereo pts for a plane crossing"
 
     return EventResult(
         call=final,

@@ -25,6 +25,54 @@ class Mode(Enum):
     REPLAY = auto()
 
 
+def open_main_window(
+    width: int = 1400,
+    height: int = 900,
+    *,
+    name: str = WINDOW,
+    x: int = 80,
+    y: int = 60,
+) -> None:
+    """Create the OpenCV window on-screen (Windows often leaves it off-monitor)."""
+    cv2.namedWindow(name, cv2.WINDOW_NORMAL)
+    try:
+        cv2.setWindowProperty(name, cv2.WND_PROP_TOPMOST, 1)
+    except cv2.error:
+        pass
+    cv2.resizeWindow(name, int(width), int(height))
+    cv2.moveWindow(name, int(x), int(y))
+    # Force a first paint so the window actually appears
+    boot = np.zeros((max(240, height // 3), max(480, width // 2), 3), dtype=np.uint8)
+    boot[:] = (32, 32, 32)
+    cv2.putText(
+        boot, "Hawkeye", (24, 80),
+        cv2.FONT_HERSHEY_SIMPLEX, 1.4, (240, 240, 240), 2, cv2.LINE_AA,
+    )
+    cv2.imshow(name, boot)
+    cv2.waitKey(1)
+    _raise_window_win32(name)
+    try:
+        cv2.setWindowProperty(name, cv2.WND_PROP_TOPMOST, 0)
+    except cv2.error:
+        pass
+
+
+def _raise_window_win32(title: str) -> None:
+    """Bring the OpenCV window to the foreground on Windows if possible."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, title)
+        if not hwnd:
+            return
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
 def window_client_size(name: str = WINDOW) -> tuple[int, int] | None:
     try:
         rect = cv2.getWindowImageRect(name)

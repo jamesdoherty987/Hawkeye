@@ -52,6 +52,7 @@ from hawkeye.app_common import (
     Mode,
     click_to_panel as _click_to_panel,
     nudge_click_pts as _nudge_click_pts,
+    open_main_window,
     pin_from_clicks as _pin_from_clicks,
     print_mode_banner,
     try_snap as _try_snap,
@@ -395,9 +396,10 @@ def main() -> int:
         const="DEFAULT",
         default=None,
         metavar="FOLDER",
-        help="Laptop mode: process clips recorded by the Pi "
-             "(default folder: exports/stereo/pi_events). "
-             "On the Pi run: python -m hawkeye.edge",
+        help="Laptop mode: LIVE preview + clips from the Pi shared folder "
+             "(hawkeye.toml [share].pi_events_dir, else auto HawkeyeShare, "
+             "else exports/stereo/pi_events). "
+             "On the Pi: python -m hawkeye.edge --out /mnt/share/pi_events",
     )
     parser.add_argument(
         "--inbox",
@@ -474,12 +476,23 @@ def main() -> int:
             print("  Note: --inbox is now --from-pi", file=sys.stderr)
         if args.left is not None or args.right is not None:
             print("  Note: --from-pi ignores --left/--right (cams are on the Pi).", file=sys.stderr)
-        events_dir = (
-            pkg.DEFAULT_PI_EVENTS
-            if from_pi_arg in (None, "", "DEFAULT")
-            else Path(from_pi_arg)
+        configured = getattr(settings, "pi_events_dir", "") or None
+        events_dir = pkg.resolve_pi_events_dir(
+            None if from_pi_arg in (None, "", "DEFAULT") else from_pi_arg,
+            configured=configured,
         )
+        preview_probe = pkg.read_live_preview(events_dir, max_age_s=10.0)
         print_mode_banner("FROM PI", f"{goal_txt}  ·  {events_dir}")
+        if preview_probe is None:
+            print(
+                f"  ! No live preview yet in {events_dir}\n"
+                f"     Pi must write here (usually C:\\HawkeyeShare\\pi_events).\n"
+                f"     Check: preview_left.jpg / preview_right.jpg updating,\n"
+                f"     or set [share].pi_events_dir in hawkeye.toml / pass --from-pi PATH",
+                file=sys.stderr,
+            )
+        else:
+            print(f"  ✓ Live preview readable from {events_dir}")
         return run_from_pi(
             events_dir=events_dir,
             settings=settings,
@@ -908,8 +921,7 @@ def main() -> int:
             print(f"  Preloading model {Path(model_path).name}…")
             ensure_model()
 
-        cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-        cv2.resizeWindow(WINDOW, int(settings.window_width), int(settings.window_height))
+        open_main_window(int(settings.window_width), int(settings.window_height))
         cv2.setMouseCallback(WINDOW, on_mouse)
 
         def leave_start() -> None:

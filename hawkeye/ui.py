@@ -637,6 +637,87 @@ def draw_call_banner(
     _text(img, label, (x0 + 24, y0 + ph - 14), 1.1, color, 3)
 
 
+def draw_live_badge(
+    img: np.ndarray,
+    text: str,
+    color: tuple[int, int, int] = PLAY,
+    *,
+    pulse: float = 1.0,
+) -> None:
+    """Top-left LIVE / status pill — readable over camera preview."""
+    if not text:
+        return
+    tw, th = _text_size(text, 0.52, 1)
+    x0, y0 = 14, 14
+    _fill_round(img, x0, y0, x0 + tw + 36, y0 + th + 18, BG, 12, 0.82)
+    cv2.rectangle(
+        img, (x0, y0), (x0 + tw + 36, y0 + th + 18), color, 2, cv2.LINE_AA,
+    )
+    r = int(5 + 2 * pulse)
+    cv2.circle(img, (x0 + 14, y0 + (th + 18) // 2), r, color, -1, cv2.LINE_AA)
+    _text(img, text, (x0 + 28, y0 + th + 8), 0.52, TEXT, 1)
+
+
+def draw_decision_popup(
+    img: np.ndarray,
+    banner: str,
+    detail: str,
+    color: tuple[int, int, int],
+    now: float,
+    *,
+    footer: str = "Enter  dismiss   ·   I  replay again",
+    lines: list[str] | None = None,
+) -> None:
+    """
+    Large centered decision card over the pair (GOAL / WIDE / …).
+    Dims the feed so the call is impossible to miss.
+    Optional extra `lines` under the detail for progress/help text.
+    """
+    if not banner:
+        return
+    h, w = img.shape[:2]
+    # Dim whole frame
+    dim = np.zeros_like(img)
+    cv2.addWeighted(dim, 0.45, img, 0.55, 0, img)
+
+    pulse = 0.55 + 0.45 * abs((now * 1.6) % 2.0 - 1.0)
+    title = banner.upper()
+    detail = (detail or "").strip()
+    extra = [ln.strip() for ln in (lines or []) if ln and ln.strip()]
+    tw1, th1 = _text_size(title, 1.35, 3)
+    tw2, th2 = _text_size(detail, 0.55, 1) if detail else (0, 0)
+    extra_sizes = [_text_size(ln, 0.46, 1) for ln in extra]
+    tw3, th3 = _text_size(footer, 0.42, 1)
+    box_w = min(
+        w - 40,
+        max([tw1, tw2, tw3] + [t for t, _ in extra_sizes], default=tw1) + 72,
+    )
+    box_h = (
+        th1
+        + (th2 + 14 if detail else 0)
+        + sum(eh + 10 for _, eh in extra_sizes)
+        + th3
+        + 64
+    )
+    x0 = (w - box_w) // 2
+    y0 = max(40, (h - box_h) // 2 - 20)
+    _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG_ELEV, 18, 0.94)
+    border = tuple(int(c * pulse + 40 * (1 - pulse)) for c in color)
+    cv2.rectangle(
+        img, (x0, y0), (x0 + box_w, y0 + box_h), border, 3, cv2.LINE_AA,
+    )
+    y = y0 + 28 + th1
+    _text(img, title, (x0 + (box_w - tw1) // 2, y), 1.35, color, 3)
+    if detail:
+        y += th2 + 16
+        _text(img, detail, (x0 + (box_w - tw2) // 2, y), 0.55, TEXT, 1)
+    for ln, (tw, th) in zip(extra, extra_sizes):
+        y += th + 10
+        _text(img, ln, (x0 + (box_w - tw) // 2, y), 0.46, MUTED, 1)
+    y = y0 + box_h - 18
+    _text(img, footer, (x0 + (box_w - tw3) // 2, y), 0.42, MUTED, 1)
+
+
 def draw_distance_chip(
     img: np.ndarray,
     xyz: tuple[float, float, float],
