@@ -70,6 +70,7 @@ import json
 import math
 import platform
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -104,11 +105,18 @@ PLANE_CROSS_M = 0.05
 POST_MARGIN_M = 0.02          # extra width beyond ±baseline/2 still called "between"
 REPROJ_MAX_PX = 40.0          # reject 3D if it doesn't land on both detections
 CALL_LATCH_S = 1.2
-NEAR_PLANE_Z_M = 1.25         # |Z| below this → YOLO every frame
-FAST_SPEED_M_S = 4.0          # 3D speed above this → YOLO every frame
-IDLE_YOLO_STRIDE = 3          # deep-field / coasting: run every N frames
-ARM_AFTER_MOTION = 20         # keep detector hot this many frames after motion
-STALE_DET_FRAMES = 12         # drop held boxes if YOLO hasn't run this long
+NEAR_PLANE_Z_M = 1.25         # |Z| below this → YOLO every NEAR_STRIDE frames
+FAST_SPEED_M_S = 4.0          # 3D speed above this → treat like near-plane
+IDLE_YOLO_STRIDE = 6          # deep-field / coasting: run every N frames
+SEARCH_STRIDE = 3             # hunting after motion, before a 3D track exists
+NEAR_STRIDE = 1               # at the posts: keep every frame for score calls
+ARM_AFTER_MOTION = 12         # keep detector hot this many frames after motion
+STALE_DET_FRAMES = 18         # drop held boxes if YOLO hasn't run this long
+YOLO_DEVICE = "cpu"           # Pi has no CUDA; PCs can pass --device 0
+
+# Dual UVC cams (e.g. Arducam OV9281) need MJPEG at modest res or V4L2 times out.
+DEFAULT_CAM_W, DEFAULT_CAM_H = 640, 480
+DEFAULT_CAM_FPS = 30.0
 COL_GRID = (80, 200, 80)
 COL_POST = (0, 255, 255)
 COL_BAR = (0, 180, 255)
@@ -185,6 +193,130 @@ def label_world_point(
 
 # ─── Camera helpers (same pattern as other stereo scripts) ───────────────────
 
+def _fourcc_mjpg() -> int:
+    # Must stay int — float() corrupts FOURCC values above 2^24.
+    return int(cv2.VideoWriter_fourcc(*"MJPG"))
+
+
+def _fourcc_to_str(code: float | int) -> str:
+    n = int(code)
+    if n <= 0:
+        return "?"
+    return "".join(chr((n >> (8 * i)) & 0xFF) for i in range(4))
+
+
+def _is_capture_symlink_name(name: str) -> bool:
+    """UVC capture nodes are usually *-video-index0; index1+ are often metadata."""
+    lower = name.lower()
+    if "index0" in lower:
+        return True
+    if "index" in lower:
+        return False
+    return True
+
+
+def list_linux_camera_links() -> list[dict[str, str]]:
+    """Stable udev links under /dev/v4l/by-id and by-path (Linux/Pi)."""
+    rows: list[dict[str, str]] = []
+    if platform.system() != "Linux":
+        return rows
+    for kind in ("by-id", "by-path"):
+        root = Path("/dev/v4l") / kind
+        if not root.is_dir():
+            continue
+        for link in sorted(root.iterdir()):
+            try:
+                target = str(link.resolve())
+            except OSError:
+                continue
+            rows.append(
+                {
+                    "kind": kind,
+                    "name": link.name,
+                    "link": str(link),
+                    "device": target,
+                    "role": "capture" if _is_capture_symlink_name(link.name) else "metadata?",
+                }
+            )
+    return rows
+
+
+def resolve_camera_source(spec: str | int) -> tuple[str, object, int]:
+    """
+    Resolve a camera spec to (label, OpenCV source, backend).
+
+    Accepts:
+      0, "0"                         → /dev/video0 (Linux) or index
+      /dev/video2                     → that node
+      /dev/v4l/by-id/...              → stable serial/name link
+      /dev/v4l/by-path/...            → stable USB-port link (best for identical cams)
+      substring of a by-id/by-path name (must match exactly one capture link)
+    """
+    raw = str(spec).strip()
+    system = platform.system()
+
+    if system != "Linux":
+        if raw.isdigit():
+            idx = int(raw)
+            if system == "Darwin":
+                return (f"AVFoundation {idx}", idx, cv2.CAP_AVFOUNDATION)
+            return (f"MSMF {idx}", idx, cv2.CAP_MSMF)
+        raise RuntimeError(f"Camera path specs are Linux-only; got {raw!r}")
+
+    # Explicit device node or udev link.
+    if raw.startswith("/dev/"):
+        path = Path(raw)
+        if not path.exists():
+            raise RuntimeError(f"Camera device not found: {raw}")
+        return (f"V4L2 {raw}", str(path), cv2.CAP_V4L2)
+
+    # Numeric index → prefer /dev/videoN path (capture node you asked for).
+    if raw.isdigit():
+        idx = int(raw)
+        dev = f"/dev/video{idx}"
+        if Path(dev).exists():
+            return (f"V4L2 {dev}", dev, cv2.CAP_V4L2)
+        return (f"V4L2 index {idx}", idx, cv2.CAP_V4L2)
+
+    # Substring match against stable links (capture nodes only).
+    links = [
+        r for r in list_linux_camera_links()
+        if r["role"] == "capture" and raw.lower() in r["name"].lower()
+    ]
+    # Prefer by-id when both match.
+    links.sort(key=lambda r: (0 if r["kind"] == "by-id" else 1, r["name"]))
+    if not links:
+        raise RuntimeError(
+            f"No capture camera matching {raw!r}. Run with --list to see by-id / by-path names."
+        )
+    if len(links) > 1:
+        opts = ", ".join(r["link"] for r in links[:6])
+        raise RuntimeError(
+            f"Camera spec {raw!r} matches {len(links)} devices. Use a fuller path. Matches: {opts}"
+        )
+    link = links[0]["link"]
+    return (f"V4L2 {link}", link, cv2.CAP_V4L2)
+
+
+def configure_capture(
+    cap: cv2.VideoCapture,
+    width: int = DEFAULT_CAM_W,
+    height: int = DEFAULT_CAM_H,
+    fps: float = DEFAULT_CAM_FPS,
+) -> None:
+    """Force MJPEG + resolution before streaming (critical for dual USB on Pi)."""
+    mjpg = _fourcc_mjpg()
+    # FourCC before size — some UVC drivers ignore MJPG if set after.
+    try_set(cap, cv2.CAP_PROP_FOURCC, mjpg)
+    try_set(cap, cv2.CAP_PROP_FRAME_WIDTH, float(width))
+    try_set(cap, cv2.CAP_PROP_FRAME_HEIGHT, float(height))
+    try_set(cap, cv2.CAP_PROP_FPS, float(fps))
+    # Keep a few buffered frames; LatestFrameCam drains to the newest.
+    try_set(cap, cv2.CAP_PROP_BUFFERSIZE, 3.0)
+    # Re-assert after geometry — drivers often reset FOURCC on size change.
+    try_set(cap, cv2.CAP_PROP_FOURCC, mjpg)
+
+
 def _backends() -> list[tuple[str, int]]:
     s = platform.system()
     if s == "Darwin":
@@ -194,30 +326,86 @@ def _backends() -> list[tuple[str, int]]:
     return [("MSMF", cv2.CAP_MSMF), ("DirectShow", cv2.CAP_DSHOW), ("default", cv2.CAP_ANY)]
 
 
-def open_camera(index: int, *, quiet: bool = False) -> cv2.VideoCapture:
+def open_camera(
+    spec: int | str,
+    width: int | None = None,
+    height: int | None = None,
+    *,
+    quiet: bool = False,
+) -> cv2.VideoCapture:
+    """
+    Open a camera by integer index (Hawkeye style) or by path/spec (Score style).
+
+    Integer indices use the multi-backend fallback for Mac/Windows/Linux compat.
+    String paths (/dev/videoN, by-path, by-id) use resolve_camera_source (Linux).
+    Both paths apply configure_capture (MJPEG + resolution) after opening.
+    """
+    w = DEFAULT_CAM_W if width is None else int(width)
+    h_cap = DEFAULT_CAM_H if height is None else int(height)
+
+    raw = str(spec).strip()
+
+    # String path specs (not a bare integer) → Score-style single-backend open.
+    if not raw.isdigit():
+        name, source, backend = resolve_camera_source(spec)
+        if not quiet:
+            print(f"  Opening {name} (MJPG {w}×{h_cap})...")
+        cap = cv2.VideoCapture(source, backend)
+        if not cap.isOpened():
+            try:
+                cap.release()
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"Could not open {name}. "
+                "Pass the real capture node (e.g. /dev/video4, /dev/video1) or a "
+                "by-id/by-path *-video-index0 link. Run --list to see devices."
+            )
+        configure_capture(cap, width=w, height=h_cap)
+        ok, frame = False, None
+        for attempt in range(40):
+            ok, frame = cap.read()
+            if ok and frame is not None and getattr(frame, "size", 0) > 0 and frame.any():
+                break
+            if not quiet and attempt in (0, 9, 19, 39):
+                print(f"    … waiting for first frame ({attempt + 1}/40)")
+            time.sleep(0.025)
+        if not (ok and frame is not None and getattr(frame, "size", 0) > 0 and frame.any()):
+            try:
+                cap.release()
+            except Exception:
+                pass
+            raise RuntimeError(f"{name}: opened but no frames at MJPG {w}×{h_cap}.")
+        if not quiet:
+            fh, fw = frame.shape[:2]
+            fourcc_s = _fourcc_to_str(cap.get(cv2.CAP_PROP_FOURCC) or 0.0)
+            print(f"  OK — {fw}×{fh} fourcc={fourcc_s!r}  (single-cam read OK)")
+        return cap
+
+    # Integer index → multi-backend approach (Mac/Windows/Linux compat).
+    index = int(raw)
     last_err = f"Could not open camera {index}."
     for name, backend in _backends():
         if not quiet:
-            print(f"  Trying camera {index} via {name}...")
+            print(f"  Trying camera {index} via {name} (MJPG {w}×{h_cap})...")
         cap = cv2.VideoCapture(index, backend)
         if not cap.isOpened():
             cap.release()
             continue
-        try_set(cap, cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
-        try_set(cap, cv2.CAP_PROP_BUFFERSIZE, 1)
+        configure_capture(cap, width=w, height=h_cap)
         ok, frame = False, None
-        for _ in range(20):
+        for _ in range(40):
             ok, frame = cap.read()
-            if ok and frame is not None and frame.any():
+            if ok and frame is not None and getattr(frame, "size", 0) > 0 and frame.any():
                 break
-            time.sleep(0.05)
-        if ok and frame is not None and frame.any():
-            h, w = frame.shape[:2]
+            time.sleep(0.025)
+        if ok and frame is not None and getattr(frame, "size", 0) > 0 and frame.any():
+            fh, fw = frame.shape[:2]
             if not quiet:
-                print(f"  Camera {index} OK via {name} — {w}×{h}")
+                print(f"  Camera {index} OK via {name} — {fw}×{fh}")
             return cap
         cap.release()
-        last_err = f"Camera {index} via {name}: no valid frames."
+        last_err = f"Camera {index} via {name}: no valid frames at MJPG {w}×{h_cap}."
     raise RuntimeError(last_err)
 
 
@@ -244,6 +432,192 @@ def list_cameras(max_index: int = CAMERA_PROBE_MAX) -> list[tuple[int, str]]:
         if ok:
             found.append((i, detail))
     return found
+
+
+def list_working_cameras(
+    width: int | None = None,
+    height: int | None = None,
+) -> list[tuple[str, str]]:
+    """
+    Return [(spec, hint), ...] for capture nodes.
+
+    Linux: prefer /dev/v4l by-path (no open — avoids V4L2 hangs). If by-id
+    names look like Arducam/OV9281, keep only those.
+    macOS/Windows: probe a few indices with the platform backend.
+    """
+    _ = (width, height)
+    info: dict[str, str] = {}
+
+    def _hint(r: dict[str, str]) -> str:
+        name = r.get("name") or ""
+        if r.get("kind") == "by-path" and "usb-" in name:
+            part = name.split("usb-", 1)[-1]
+            part = part.split("-video", 1)[0]
+            return f"usb-{part}"
+        if r.get("kind") == "by-id":
+            return name[:48]
+        return r.get("kind") or ""
+
+    rows = list_linux_camera_links()
+    for kind in ("by-path", "by-id"):
+        for r in rows:
+            if r["kind"] != kind or r["role"] != "capture":
+                continue
+            device = r.get("device") or ""
+            if not device.startswith("/dev/video") or not Path(device).exists():
+                continue
+            if device not in info or kind == "by-path":
+                info[device] = _hint(r)
+
+    if not info and platform.system() == "Linux":
+        meta = {
+            r["device"]
+            for r in rows
+            if r["role"] != "capture" and r.get("device", "").startswith("/dev/video")
+        }
+        for i in range(16):
+            dev = f"/dev/video{i}"
+            if Path(dev).exists() and dev not in meta:
+                info[dev] = ""
+
+    # macOS / Windows: no /dev/v4l — probe indices (needed for --list).
+    if not info and platform.system() != "Linux":
+        for name, backend in _backends():
+            found_any = False
+            for i in range(6):
+                cap = cv2.VideoCapture(i, backend)
+                if not cap.isOpened():
+                    cap.release()
+                    continue
+                ok, frame = False, None
+                for _ in range(8):
+                    ok, frame = cap.read()
+                    if ok and frame is not None and getattr(frame, "size", 0) > 0:
+                        break
+                    time.sleep(0.02)
+                cap.release()
+                if ok and frame is not None and getattr(frame, "size", 0) > 0:
+                    info[str(i)] = f"{name} index {i}"
+                    found_any = True
+            if found_any:
+                break
+            time.sleep(0.1)
+
+    items = sorted(info.items(), key=lambda kv: kv[0])
+
+    # If we can spot the stereo pair by name, drop other webcams.
+    stereoish = [
+        (d, h) for d, h in items
+        if any(tok in (h + d).lower() for tok in ("arducam", "ov9281", "b0332", "ln013"))
+    ]
+    if len(stereoish) >= 2:
+        return stereoish
+
+    return items
+
+
+def probe_dual_stream(
+    cap_l: cv2.VideoCapture,
+    cap_r: cv2.VideoCapture,
+    pairs: int = 40,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Alternate reads on both cams before YOLO / background threads.
+    Raises RuntimeError if simultaneous streaming fails.
+    """
+    print(f"  Dual-stream probe ({pairs} alternating reads)...")
+    ok_l = ok_r = 0
+    last_l = last_r = None
+    t0 = time.time()
+    for i in range(pairs):
+        l_ok, frame_l = read_cam(cap_l)
+        r_ok, frame_r = read_cam(cap_r)
+        if l_ok and frame_l is not None:
+            ok_l += 1
+            last_l = frame_l
+        if r_ok and frame_r is not None:
+            ok_r += 1
+            last_r = frame_r
+        if i % 10 == 9:
+            print(f"    pair {i + 1}/{pairs}: L={ok_l} R={ok_r} OK")
+        time.sleep(0.005)
+    dt = max(time.time() - t0, 1e-6)
+    print(
+        f"  Dual-stream result: L {ok_l}/{pairs}  R {ok_r}/{pairs}  "
+        f"in {dt:.2f}s (~{pairs / dt:.1f} pair/s)"
+    )
+    if last_l is None or last_r is None or ok_l < pairs // 2 or ok_r < pairs // 2:
+        raise RuntimeError(
+            "Simultaneous OpenCV streaming failed (select timeout / USB stall). "
+            "Both devices work alone with v4l2-ctl, so use MJPG 640x480, open BOTH "
+            "devices before any background reader, and prefer USB2/3 ports on different hubs."
+        )
+    return last_l, last_r
+
+
+class LatestFrameCam:
+    """
+    Gentle background reader — one read() per tick, no grab-storm.
+    Aggressive grab()/retrieve loops cause V4L2 select() timeouts with dual UVC.
+    """
+
+    def __init__(self, cap: cv2.VideoCapture, name: str = "cam") -> None:
+        self.cap = cap
+        self.name = name
+        self._lock = threading.Lock()
+        self._frame: np.ndarray | None = None
+        self._ok_reads = 0
+        self._fail_reads = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._loop, name=f"cam-latest-{name}", daemon=True,
+        )
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            ok, frame = self.cap.read()
+            if ok and frame is not None and getattr(frame, "size", 0) > 0:
+                with self._lock:
+                    self._frame = frame
+                    self._ok_reads += 1
+                # ~25 Hz max — leaves USB bandwidth for the sibling camera.
+                time.sleep(0.04)
+            else:
+                self._fail_reads += 1
+                time.sleep(0.02)
+
+    def read(self, retries: int = 5) -> tuple[bool, np.ndarray | None]:
+        for _ in range(max(1, int(retries))):
+            with self._lock:
+                if self._frame is not None:
+                    return True, self._frame.copy()
+            time.sleep(0.02)
+        return False, None
+
+    def set(self, prop: int, value: float | int) -> bool:
+        """Passthrough for AE exposure/gain while the reader thread runs."""
+        try:
+            return bool(self.cap.set(prop, value))
+        except Exception:
+            return False
+
+    def get(self, prop: int) -> float:
+        try:
+            return float(self.cap.get(prop))
+        except Exception:
+            return -1.0
+
+    def stats(self) -> str:
+        return f"{self.name}: ok={self._ok_reads} fail={self._fail_reads}"
+
+    def release(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=1.5)
+        try:
+            self.cap.release()
+        except Exception:
+            pass
 
 
 def load_saved_cameras() -> tuple[int, int] | None:
@@ -345,37 +719,84 @@ def is_still_path(path: Path) -> bool:
     return path.suffix.lower() in STILL_EXTS
 
 
-def orient_frame(frame: np.ndarray, rotate_deg: int) -> np.ndarray:
+def normalize_orient(rotate_deg: int, flip_ud: bool = False) -> tuple[int, bool]:
+    """Canonical orient: rotate in {0, 90, 270}, flip_ud bool.
+
+    Legacy plane.json with rotate_deg=180 becomes flip_ud=True.
     """
-    Rotate landscape captures to portrait for the sideways mount.
-    Already-portrait frames (height >= width) are unchanged.
-    rotate_deg: 90 clockwise, 270 counter-clockwise, 0 skip.
-    """
-    if not cfg.CAMERAS_SIDEWAYS or rotate_deg == 0:
-        return frame
-    h, w = frame.shape[:2]
-    if h >= w:
-        return frame
-    if rotate_deg == 270:
-        return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
-    return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+    rd = int(rotate_deg)
+    fu = bool(flip_ud)
+    if rd == 180:
+        fu = True
+        rd = int(cfg.SIDEWAYS_ROTATE_DEG) if cfg.CAMERAS_SIDEWAYS else 0
+    elif rd not in (0, 90, 270):
+        rd = int(cfg.SIDEWAYS_ROTATE_DEG) if cfg.CAMERAS_SIDEWAYS else 0
+    return rd, fu
 
 
-def rotate_label(deg: int) -> str:
-    if not cfg.CAMERAS_SIDEWAYS or deg == 0:
-        return "rotate=off"
-    if deg == 270:
-        return "rotate=270 CCW"
-    return "rotate=90 CW"
+def orient_from_dict(
+    data: dict,
+    rotate_deg: int,
+    flip_ud: bool,
+    *,
+    apply_rotate: bool = True,
+    apply_flip: bool = True,
+) -> tuple[int, bool]:
+    """Merge saved plane.json orient into current values (CLI can skip either)."""
+    rd, fu = rotate_deg, flip_ud
+    if apply_rotate and "rotate_deg" in data:
+        rd = int(data["rotate_deg"])
+    if apply_flip and "flip_ud" in data:
+        fu = bool(data["flip_ud"])
+    elif apply_flip and apply_rotate and int(data.get("rotate_deg", rd)) == 180:
+        fu = True
+    return normalize_orient(rd, fu)
+
+
+def orient_frame(frame: np.ndarray, rotate_deg: int, flip_ud: bool = False) -> np.ndarray:
+    """
+    Apply sideways rotate (0/90/270), then optional upside-down 180°.
+
+    Default flip_ud=False keeps existing callers (from_pi_app, edge_capture,
+    event_pipeline) working without change.
+    Sideways rotate only when CAMERAS_SIDEWAYS (matches rotate_label).
+    Already-portrait frames (height >= width) skip the sideways rotate.
+    """
+    rd, fu = normalize_orient(rotate_deg, flip_ud)
+    out = frame
+    if cfg.CAMERAS_SIDEWAYS and rd in (90, 270):
+        already_portrait = out.shape[0] >= out.shape[1]
+        if not already_portrait:
+            if rd == 270:
+                out = cv2.rotate(out, cv2.ROTATE_90_COUNTERCLOCKWISE)
+            else:
+                out = cv2.rotate(out, cv2.ROTATE_90_CLOCKWISE)
+    if fu:
+        out = cv2.rotate(out, cv2.ROTATE_180)
+    return out
+
+
+def rotate_label(deg: int, flip_ud: bool = False) -> str:
+    rd, fu = normalize_orient(deg, flip_ud)
+    if not cfg.CAMERAS_SIDEWAYS or rd == 0:
+        base = "rotate=off"
+    elif rd == 270:
+        base = "rotate=270 CCW"
+    elif rd == 90:
+        base = "rotate=90 CW"
+    else:
+        base = f"rotate={rd}"
+    return f"{base} flip={'ON' if fu else 'off'}"
 
 
 def draw_camera_hud(
     img: np.ndarray,
     which_cam: str,
-    rotate_deg: int,
+    rotate_deg: int = 90,
     show_north: bool = True,
+    flip_ud: bool = False,
 ) -> None:
-    """L/R badge; optional N at TOP (sky) when aligning / checking rotate."""
+    """L/R badge; optional N at TOP (sky) when aligning / checking orient."""
     col = COL_POST if which_cam == "L" else COL_CLICK_NEAR
     put_label(img, "L" if which_cam == "L" else "R", (8, 26), col, 0.75, 2)
     h, w = img.shape[:2]
@@ -384,8 +805,14 @@ def draw_camera_hud(
         cv2.arrowedLine(img, (cx, 36), (cx, 10), (0, 255, 255), 2, cv2.LINE_AA, tipLength=0.35)
         put_label(img, "N", (cx - 10, 58), (0, 255, 255), 0.7, 2)
         put_label(img, "up/sky", (cx - 28, 76), (180, 255, 255), 0.4, 1)
-    if h < w:
-        put_label(img, "O rotate", (8, h - 14), (0, 0, 255), 0.5, 2)
+    put_label(
+        img,
+        f"flip={'ON' if flip_ud else 'off'}",
+        (8, h - 14),
+        (0, 0, 255) if h < w else (0, 200, 255),
+        0.45,
+        2,
+    )
 
 
 def load_still(path: Path) -> np.ndarray:
@@ -922,7 +1349,12 @@ def load_ball_model(model_str: str) -> tuple[YOLO, list[int] | None]:
             path = full
     is_coco = path.name == COCO_MODEL
     print(f"Loading {'COCO sports-ball' if is_coco else 'custom'} model: {path}")
-    return YOLO(str(path)), ([SPORTS_BALL_CLASS] if is_coco else None)
+    model = YOLO(str(path))
+    try:
+        model.fuse()
+    except Exception:
+        pass
+    return model, ([SPORTS_BALL_CLASS] if is_coco else None)
 
 
 def detect_both(
@@ -932,8 +1364,15 @@ def detect_both(
     conf: float,
     classes: list[int] | None,
     imgsz: int = IMAGE_SIZE,
+    device: str = YOLO_DEVICE,
 ):
-    kw: dict = dict(conf=conf, imgsz=int(imgsz), verbose=False)
+    kw: dict = dict(
+        conf=conf,
+        imgsz=int(imgsz),
+        verbose=False,
+        device=device,
+        max_det=1,
+    )
     if classes:
         kw["classes"] = classes
     results = model.predict([frame_l, frame_r], **kw)
@@ -958,12 +1397,22 @@ class BallDetectScheduler:
 
     - Idle (no motion, no track): skip YOLO entirely.
     - First motion frame: run YOLO immediately (no delay).
-    - Near plane or moving fast: every frame.
+    - Near plane or moving fast: every near_stride frames (default 1 = every frame).
+    - Hunting after motion, before 3D: every search_stride frames.
     - Deep in field / coasting: every idle_stride frames; reuse last boxes.
     """
 
-    def __init__(self, idle_stride: int = IDLE_YOLO_STRIDE) -> None:
+    def __init__(
+        self,
+        idle_stride: int = IDLE_YOLO_STRIDE,
+        search_stride: int = SEARCH_STRIDE,
+        near_stride: int = NEAR_STRIDE,
+        stale_frames: int = STALE_DET_FRAMES,
+    ) -> None:
         self.idle_stride = max(1, int(idle_stride))
+        self.search_stride = max(1, int(search_stride))
+        self.near_stride = max(1, int(near_stride))
+        self.stale_frames = max(1, int(stale_frames))
         self.frame_i = 0
         self.since_yolo = 10**9
         self.last_dets: tuple = (None, None)
@@ -974,6 +1423,9 @@ class BallDetectScheduler:
         self.last_mode = "idle"
         self.yolo_runs = 0
         self._last_speed = 0.0
+        # Consecutive note_track(None) calls — since_yolo alone never goes stale
+        # when near_stride=1 (every YOLO run resets it).
+        self._miss_xyz = 0
 
     def reset(self) -> None:
         self.frame_i = 0
@@ -986,6 +1438,7 @@ class BallDetectScheduler:
         self.last_mode = "idle"
         self.yolo_runs = 0
         self._last_speed = 0.0
+        self._miss_xyz = 0
 
     def should_run(self, has_motion: bool, now: float, force: bool = False) -> tuple[bool, str]:
         self.frame_i += 1
@@ -994,29 +1447,32 @@ class BallDetectScheduler:
             self.last_mode = "force"
             return True, self.last_mode
 
+        was_idle = self.frame_i > self.armed_until
         if has_motion:
             self.armed_until = self.frame_i + ARM_AFTER_MOTION
-            self.last_mode = "motion"
-            return True, self.last_mode
 
         near = False
-        fast = getattr(self, "_last_speed", 0.0) >= FAST_SPEED_M_S
+        fast = self._last_speed >= FAST_SPEED_M_S
         if self.last_xyz is not None:
             near = abs(float(self.last_xyz[2])) <= NEAR_PLANE_Z_M
 
+        # Score zone — still frequent so GOAL/WIDE calls stay reliable.
         if near or fast:
             self.armed_until = max(self.armed_until, self.frame_i + ARM_AFTER_MOTION)
             self.last_mode = "near" if near else "fast"
-            return True, self.last_mode
+            return self.since_yolo >= self.near_stride, self.last_mode
 
-        if self.frame_i <= self.armed_until and self.last_xyz is not None:
+        # Have a track but deep / coasting — rare YOLO.
+        if self.last_xyz is not None and self.frame_i <= self.armed_until:
             self.last_mode = "coast"
             return self.since_yolo >= self.idle_stride, self.last_mode
 
-        if self.frame_i <= self.armed_until:
-            # Motion recently but no 3D yet — keep scanning every frame briefly
-            self.last_mode = "search"
-            return True, self.last_mode
+        # Motion wake or brief search with no 3D yet.
+        if has_motion or self.frame_i <= self.armed_until:
+            self.last_mode = "motion" if has_motion else "search"
+            if was_idle and has_motion:
+                return True, self.last_mode
+            return self.since_yolo >= self.search_stride, self.last_mode
 
         self.last_mode = "idle"
         return False, self.last_mode
@@ -1028,12 +1484,18 @@ class BallDetectScheduler:
 
     def note_track(self, xyz: np.ndarray | None, now: float) -> None:
         if xyz is None:
-            if self.since_yolo >= STALE_DET_FRAMES:
+            self._miss_xyz += 1
+            # Clear when YOLO hasn't run recently OR when many consecutive
+            # empty 3D results (near mode runs YOLO every frame, so since_yolo
+            # alone never reaches stale_frames).
+            if self.since_yolo >= self.stale_frames or self._miss_xyz >= self.stale_frames:
                 self.last_xyz = None
                 self.prev_xyz = None
                 self.last_xyz_t = None
                 self._last_speed = 0.0
+                self._miss_xyz = 0
             return
+        self._miss_xyz = 0
         if self.last_xyz is not None and self.last_xyz_t is not None:
             dt = max(now - self.last_xyz_t, 1e-3)
             self._last_speed = float(np.linalg.norm(xyz - self.last_xyz) / dt)
@@ -1045,7 +1507,7 @@ class BallDetectScheduler:
         self.armed_until = max(self.armed_until, self.frame_i + ARM_AFTER_MOTION)
 
     def held_dets(self) -> tuple:
-        if self.since_yolo > STALE_DET_FRAMES:
+        if self.since_yolo > self.stale_frames:
             return (None, None)
         return self.last_dets
 
@@ -1470,6 +1932,7 @@ def save_plane(
     snap_r: np.ndarray | None = None,
     left_index: int | None = None,
     right_index: int | None = None,
+    flip_ud: bool = False,
 ) -> None:
     PLANE_PATH.parent.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -1491,6 +1954,7 @@ def save_plane(
         "image_height": img_h,
         "cameras_sideways": cfg.CAMERAS_SIDEWAYS,
         "rotate_deg": rotate_deg,
+        "flip_ud": bool(flip_ud),
         "left_index": left_index,
         "right_index": right_index,
         "plane": {

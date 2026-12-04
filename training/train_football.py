@@ -31,6 +31,12 @@ def main() -> int:
     if not DATA_YAML.exists():
         raise SystemExit(f"Missing dataset config: {DATA_YAML}")
 
+    train_img = DATA_YAML.parent / "train" / "images"
+    n_train = len(list(train_img.glob("*.*"))) if train_img.is_dir() else 0
+    if n_train == 0:
+        raise SystemExit(f"No training images in {train_img}")
+    print(f"Training images: {n_train}")
+
     # Ultralytics resolves train/val relative to `path` — use an absolute folder.
     yaml_text = DATA_YAML.read_text()
     lines = []
@@ -44,7 +50,7 @@ def main() -> int:
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
 
-    print(f"Data: {DATA_YAML}")
+    print(f"Data: {DATA_YAML}  ({n_train} train images)")
     print(f"Base model: {BASE_MODEL}")
     print(f"Epochs: {EPOCHS}, imgsz: {IMAGE_SIZE}, batch: {BATCH}")
 

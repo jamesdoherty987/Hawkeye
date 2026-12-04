@@ -39,8 +39,9 @@ SOFTWARE_COMP_MAX = 1.0
 OUTDOOR_RAW_THRESHOLD = 200.0
 
 
-def try_set(cap: cv2.VideoCapture, prop: int, value: float) -> bool:
+def try_set(cap: cv2.VideoCapture, prop: int, value: float | int) -> bool:
     try:
+        # Keep ints as ints (FOURCC codes are corrupted if cast to float).
         return bool(cap.set(prop, value))
     except Exception:
         return False
@@ -153,6 +154,8 @@ class SoftwareAutoExposure:
         self.locked = False
         self.hardware_controls = True
         self.software_compensation = SOFTWARE_COMP_MAX
+        # When False, only drive camera exposure/gain (no tone-map). Prefer for YOLO.
+        self.software_enabled = True
         self._last_hw_adjust_brightness: float | None = None
         self._hw_stuck_count = 0
 
@@ -274,7 +277,7 @@ class SoftwareAutoExposure:
 
     def apply(self, frame):
         """Return frame with software tone mapping applied."""
-        if self.software_compensation >= 0.999:
+        if not self.software_enabled or self.software_compensation >= 0.999:
             return frame
 
         # Linear scale works even when the sensor has clipped to pure white.
@@ -366,12 +369,15 @@ class SoftwareAutoExposure:
         self._last_hw_adjust_brightness = brightness
 
         if self._hw_stuck_count >= 5:
-            self.hardware_controls = False
             self._hw_stuck_count = 0
-            print(
-                "Hardware exposure stopped responding; software tone mapping "
-                "will carry the full correction."
-            )
+            if self.software_enabled:
+                # Only abandon hardware when software can take over.
+                self.hardware_controls = False
+                print(
+                    "Hardware exposure stopped responding; software tone mapping "
+                    "will carry the full correction."
+                )
+            # Else: stay at the limit and keep trying — scene may darken later.
 
     def update(self, frame, force: bool = False) -> None:
         if self.locked and not force:
@@ -380,17 +386,21 @@ class SoftwareAutoExposure:
         raw_brightness = frame_brightness(frame)
         self.last_raw_brightness = raw_brightness
 
-        if raw_brightness > TARGET_BRIGHTNESS + BRIGHTNESS_TOLERANCE:
-            if self.software_compensation >= 0.95:
-                instant = TARGET_BRIGHTNESS / raw_brightness
-                self.software_compensation = float(
-                    np.clip(instant, SOFTWARE_COMP_MIN, SOFTWARE_COMP_MAX)
-                )
+        if self.software_enabled:
+            if raw_brightness > TARGET_BRIGHTNESS + BRIGHTNESS_TOLERANCE:
+                if self.software_compensation >= 0.95:
+                    instant = TARGET_BRIGHTNESS / raw_brightness
+                    self.software_compensation = float(
+                        np.clip(instant, SOFTWARE_COMP_MIN, SOFTWARE_COMP_MAX)
+                    )
 
-        output_brightness = raw_brightness * self.software_compensation
-        self.last_brightness = output_brightness
-        self._adjust_software(raw_brightness, output_brightness)
-        self.last_brightness = raw_brightness * self.software_compensation
+            output_brightness = raw_brightness * self.software_compensation
+            self.last_brightness = output_brightness
+            self._adjust_software(raw_brightness, output_brightness)
+            self.last_brightness = raw_brightness * self.software_compensation
+        else:
+            self.software_compensation = SOFTWARE_COMP_MAX
+            self.last_brightness = raw_brightness
 
         raw_error = raw_brightness - TARGET_BRIGHTNESS
         if not self.hardware_controls or abs(raw_error) <= BRIGHTNESS_TOLERANCE:
@@ -402,15 +412,25 @@ class SoftwareAutoExposure:
 
         self._adjust_hardware(raw_error, wait=force)
         if self._hardware_exhausted(raw_error):
-            self.hardware_controls = False
+            # Don't kill hardware AE when software is off — otherwise bright
+            # outdoor settle leaves the camera permanently overexposed.
+            if self.software_enabled:
+                self.hardware_controls = False
         else:
             self._track_hardware_effect(raw_brightness, raw_error)
 
-    def settle(self, lock: bool = LOCK_AFTER_SETTLE) -> None:
+    def settle(
+        self,
+        lock: bool = LOCK_AFTER_SETTLE,
+        loops: int | None = None,
+        label: str = "",
+    ) -> None:
         """Run a loop so sky brightness is corrected before tracking."""
-        print("Auto-adjusting exposure for sky view (ball-path band)...")
+        tag = f"{label} " if label else ""
+        print(f"Auto-adjusting {tag}exposure for sky view (ball-path band)...")
         stable_count = 0
-        for _ in range(AE_SETTLE_LOOPS):
+        n = AE_SETTLE_LOOPS if loops is None else max(1, int(loops))
+        for _ in range(n):
             ok, frame = read_frame(self.cap)
             if not ok or frame is None:
                 continue
@@ -428,4 +448,4 @@ class SoftwareAutoExposure:
             ok, frame = read_frame(self.cap)
             if ok and frame is not None:
                 self.last_brightness = frame_brightness(self.apply(frame))
-        print(f"Exposure ready: {self.status_text()}")
+        print(f"  {tag}Exposure ready: {self.status_text()}")

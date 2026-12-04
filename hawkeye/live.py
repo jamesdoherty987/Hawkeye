@@ -353,6 +353,14 @@ def main() -> int:
     parser.add_argument("--extend", type=float, default=4.0)
     parser.add_argument("--focal", type=float, default=None)
     parser.add_argument("--rotate", type=int, default=None, choices=(0, 90, 270))
+    parser.add_argument(
+        "--flip", dest="flip_ud", action="store_true", default=None,
+        help="Flip image upside-down after sideways rotate (overrides stereo_config.FLIP_UD)",
+    )
+    parser.add_argument(
+        "--no-flip", dest="flip_ud", action="store_false",
+        help="Disable upside-down flip (overrides stereo_config.FLIP_UD)",
+    )
     parser.add_argument("--model", type=str, default=None)
     parser.add_argument("--conf", type=float, default=settings.yolo_conf)
     parser.add_argument(
@@ -447,6 +455,8 @@ def main() -> int:
     rotate_deg = int(args.rotate) if args.rotate is not None else int(cfg.SIDEWAYS_ROTATE_DEG)
     if rotate_deg not in (0, 90, 270):
         rotate_deg = 90
+    # flip_ud: CLI overrides cfg.FLIP_UD; default None means use cfg value
+    flip_ud: bool = bool(cfg.FLIP_UD) if args.flip_ud is None else bool(args.flip_ud)
     yolo_imgsz = max(160, int(args.imgsz))
     enable_crop = bool(args.crop)
     ae_enabled = not bool(args.no_ae)
@@ -697,9 +707,35 @@ def main() -> int:
                 ae_l = SoftwareAutoExposure(cap_l)
                 print("Starting sky auto-exposure (right)...")
                 ae_r = SoftwareAutoExposure(cap_r)
+                # Hardware-only AE — software tone-map crushes ball contrast for YOLO.
+                ae_l.software_enabled = False
+                ae_r.software_enabled = False
+                ae_l.software_compensation = 1.0
+                ae_r.software_compensation = 1.0
+                ae_l.settle(loops=24, label="L (hw)")
+                ae_r.settle(loops=24, label="R (hw)")
 
-        ok_l, probe_l = plane.read_cam(cap_l)
-        ok_r, probe_r = plane.read_cam(cap_r)
+            # Dual-stream probe then background readers (avoids USB/V4L2 stalls).
+            try:
+                probe_l, probe_r = plane.probe_dual_stream(cap_l, cap_r, pairs=40)
+            except RuntimeError as e:
+                print(f"ERROR: {e}", file=sys.stderr)
+                return 1
+            cap_l = plane.LatestFrameCam(cap_l, name="L")
+            cap_r = plane.LatestFrameCam(cap_r, name="R")
+            # Point AE at the wrappers so exposure set() goes through LatestFrameCam.
+            if ae_l is not None:
+                ae_l.cap = cap_l
+            if ae_r is not None:
+                ae_r.cap = cap_r
+            time.sleep(0.2)
+
+        if want_video:
+            ok_l, probe_l = plane.read_cam(cap_l)
+            ok_r, probe_r = plane.read_cam(cap_r)
+        else:
+            ok_l, probe_l = cap_l.read(retries=20)
+            ok_r, probe_r = cap_r.read(retries=20)
         if not ok_l or probe_l is None or not ok_r or probe_r is None:
             print("ERROR: could not read initial frames.", file=sys.stderr)
             return 1
@@ -711,8 +747,8 @@ def main() -> int:
         raw_wh_l = (probe_l.shape[1], probe_l.shape[0])
         raw_wh_r = (probe_r.shape[1], probe_r.shape[0])
 
-        view_l = plane.orient_frame(probe_l, rotate_deg)
-        view_r = plane.orient_frame(probe_r, rotate_deg)
+        view_l = plane.orient_frame(probe_l, rotate_deg, flip_ud)
+        view_r = plane.orient_frame(probe_r, rotate_deg, flip_ud)
         frame_l, frame_r = probe_l, probe_r
         img_w, img_h = view_l.shape[1], view_l.shape[0]
         img_w_r, img_h_r = view_r.shape[1], view_r.shape[0]
@@ -934,7 +970,7 @@ def main() -> int:
                 if key in (ord("h"), ord("H")):
                     show_help = not show_help
                     continue
-                if key in (13, ord(" "), ord("p"), ord("P"), ord("s"), ord("S")):
+                if key in (10, 13, ord(" "), ord("p"), ord("P"), ord("s"), ord("S")):
                     if show_help:
                         show_help = False
                     leave_start()
@@ -1024,15 +1060,15 @@ def main() -> int:
                 frame_l, frame_r = next_l, next_r
                 raw_wh_l = (frame_l.shape[1], frame_l.shape[0])
                 raw_wh_r = (frame_r.shape[1], frame_r.shape[0])
-                view_l = plane.orient_frame(frame_l, rotate_deg)
-                view_r = plane.orient_frame(frame_r, rotate_deg)
+                view_l = plane.orient_frame(frame_l, rotate_deg, flip_ud)
+                view_r = plane.orient_frame(frame_r, rotate_deg, flip_ud)
             elif view_l is None or view_r is None:
                 # RESULT with no frozen frame yet — grab one
                 ok_l, next_l = plane.read_cam(cap_l)
                 ok_r, next_r = plane.read_cam(cap_r)
                 if ok_l and next_l is not None and ok_r and next_r is not None:
-                    view_l = plane.orient_frame(next_l, rotate_deg)
-                    view_r = plane.orient_frame(next_r, rotate_deg)
+                    view_l = plane.orient_frame(next_l, rotate_deg, flip_ud)
+                    view_r = plane.orient_frame(next_r, rotate_deg, flip_ud)
 
             if view_l is None or view_r is None:
                 time.sleep(0.02)
@@ -1528,7 +1564,7 @@ def main() -> int:
                 result_until = 0.0
                 mode = Mode.ALIGN
                 print("  → ALIGN")
-            elif key in (13, ord("p"), ord("P")):
+            elif key in (10, 13, ord("p"), ord("P")):
                 if mode == Mode.HELP:
                     show_help = False
                     if aligned:
@@ -1564,6 +1600,15 @@ def main() -> int:
                     print(f"  → EVENT REPLAY  ({len(last_event.frames_l)} frames)")
                 else:
                     _flash("No event to replay yet")
+            elif key in (ord("f"), ord("F")):
+                flip_ud = not flip_ud
+                motion_l.reset()
+                motion_r.reset()
+                track_l.reset()
+                track_r.reset()
+                invalidate_plane_cache()
+                _flash(f"Flip {'ON' if flip_ud else 'off'}", 1.0)
+                print(f"  flip_ud={'ON' if flip_ud else 'off'}")
             elif key in (ord("e"), ord("E")):
                 ae_enabled = not ae_enabled
                 print(f"  Auto-exposure {'ON' if ae_enabled else 'OFF'}")
