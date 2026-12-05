@@ -492,73 +492,64 @@ class HudInfo:
 
 
 def draw_top_bar(img: np.ndarray, hud: HudInfo) -> int:
-    """Brand + mode + FPS + telemetry strip. Returns content start y."""
+    """Brand + mode + FPS strip. Returns content start y."""
     h, w = img.shape[:2]
-    bar_h = 52
-    _fill_round(img, 10, 10, w - 10, 10 + bar_h, BG, radius=14, alpha=0.90)
-    cv2.rectangle(img, (10, 10), (w - 10, 10 + bar_h), LINE, 1, cv2.LINE_AA)
+    bar_h = 32
+    _fill_round(img, 4, 4, w - 4, 4 + bar_h, BG, radius=8, alpha=0.88)
+    cv2.rectangle(img, (4, 4), (w - 4, 4 + bar_h), LINE, 1, cv2.LINE_AA)
 
-    _text(img, "HAWKEYE", (24, 44), 0.68, TEXT, 2)
-    brand_w, _ = _text_size("HAWKEYE", 0.68, 2)
+    _text(img, "HAWKEYE", (14, 26), 0.42, TEXT, 1)
+    brand_w, _ = _text_size("HAWKEYE", 0.42, 1)
 
     col = mode_color(hud.mode_name)
     chip = hud.mode_name
-    cx0 = 24 + brand_w + 16
-    _chip(img, cx0, 20, chip, fg=col, border=col, fill=BG_ELEV, scale=0.46)
+    cx0 = 14 + brand_w + 10
+    _chip(img, cx0, 8, chip, fg=col, border=col, fill=BG_ELEV, scale=0.34)
 
-    # Mid telemetry chips
-    x = cx0 + _text_size(chip, 0.46, 1)[0] + 40
+    # Mid telemetry chips (keep few — cameras need the space)
+    x = cx0 + _text_size(chip, 0.34, 1)[0] + 28
     mid_chips: list[tuple[str, tuple[int, int, int]]] = []
     if hud.phase and hud.phase != hud.mode_name:
         mid_chips.append((hud.phase, mode_color(hud.phase)))
     mid_chips.append(
-        ("POSTS OK" if hud.aligned else "LINE UP POSTS", OK if hud.aligned else WARN)
+        ("POSTS OK" if hud.aligned else "LINE UP", OK if hud.aligned else WARN)
     )
-    if hud.video_mode:
-        mid_chips.append(("VIDEO", ACCENT))
     for label, fg in mid_chips:
-        if x > w - 220:
+        if x > w - 160:
             break
-        x = _chip(img, x, 20, label, fg=fg, border=LINE, fill=BG_ELEV) + 8
+        x = _chip(img, x, 8, label, fg=fg, border=LINE, fill=BG_ELEV, scale=0.32) + 6
 
-    # Right: FPS + imgsz
-    fps_s = f"{hud.fps:.0f} FPS"
-    fw, _ = _text_size(fps_s, 0.50, 1)
-    _text(img, fps_s, (w - 24 - fw, 44), 0.50, PLAY if hud.fps >= 20 else WARN, 1)
-    meta = f"imgsz {hud.imgsz}"
-    mw, _ = _text_size(meta, 0.36, 1)
-    _text(img, meta, (w - 24 - fw - mw - 16, 44), 0.36, FAINT, 1)
-    return bar_h + 18
+    # Right: FPS
+    fps_s = f"{hud.fps:.0f} fps"
+    fw, _ = _text_size(fps_s, 0.36, 1)
+    _text(img, fps_s, (w - 14 - fw, 26), 0.36, PLAY if hud.fps >= 20 else WARN, 1)
+    return bar_h + 8
 
 
 def draw_info_rail(img: np.ndarray, hud: HudInfo) -> None:
-    """Compact left info stack under the top bar — sources + system."""
+    """Tiny left source stack — skipped during ALIGN to keep cameras large."""
+    if hud.mode_name == "ALIGN":
+        return
     h, w = img.shape[:2]
-    x0, y0 = 16, 72
+    x0, y0 = 8, 44
     lines = [
-        f"L  {hud.source_l or '—'}",
-        f"R  {hud.source_r or '—'}",
-        f"AE {'ON' if hud.ae_on else 'OFF'}   buf×{hud.buffer_scale:.2f}",
+        f"L {hud.source_l or '-'}",
+        f"R {hud.source_r or '-'}",
     ]
-    if hud.frame_note:
-        lines.append(hud.frame_note)
-    lines.extend(hud.extra_chips)
+    if hud.extra_chips:
+        lines.append(str(hud.extra_chips[0])[:28])
 
     max_tw = 0
     for line in lines:
-        tw, _ = _text_size(line, 0.38, 1)
+        tw, _ = _text_size(line, 0.30, 1)
         max_tw = max(max_tw, tw)
-    box_w = min(max(180, max_tw + 28), w // 3)
-    box_h = 16 + len(lines) * 20
-    _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG, 10, 0.78)
-    cv2.rectangle(img, (x0, y0), (x0 + box_w, y0 + box_h), LINE_SOFT, 1, cv2.LINE_AA)
-    y = y0 + 20
-    for i, line in enumerate(lines):
-        col = MUTED if i < 2 else FAINT
-        if i == 2:
-            col = MUTED
-        _text(img, line, (x0 + 12, y), 0.38, col, 1)
-        y += 20
+    box_w = min(max(100, max_tw + 16), w // 4)
+    box_h = 10 + len(lines) * 14
+    _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG, 6, 0.72)
+    y = y0 + 12
+    for line in lines:
+        _text(img, line, (x0 + 8, y), 0.30, FAINT, 1)
+        y += 14
 
 
 def draw_bottom_dock(
@@ -610,41 +601,41 @@ def get_calib_step(
     if far_l < 1:
         return CalibStep(
             0, "L", "BOTTOM",
-            "Click the BOTTOM of the far post",
-            "LEFT camera - far post is across the goal, not the near upright",
+            "L: click BOTTOM of far post",
+            "Far post = across the goal mouth",
             False,
         )
     if far_l < 2:
         return CalibStep(
             1, "L", "TOP",
-            "Click the TOP of that same post",
-            "Still LEFT - highest point you can see on the same upright",
+            "L: click TOP of same post",
+            "Highest point on that upright",
             False,
         )
     if far_r < 1:
         return CalibStep(
             2, "R", "BOTTOM",
-            "Click the BOTTOM of the far post",
-            "RIGHT camera - same physical post you marked on the left",
+            "R: click BOTTOM of far post",
+            "Same physical post as on the left",
             False,
         )
     if far_r < 2:
         return CalibStep(
             3, "R", "TOP",
-            "Click the TOP of that same post",
-            "Last mark - yellow posts lock on both cameras",
+            "R: click TOP of same post",
+            "Last mark - then yellow posts lock",
             False,
         )
     if snap_l and snap_r:
         return CalibStep(
             4, "", "",
-            "Posts locked on both cameras",
-            "Drag to nudge if yellow is off - Enter when it looks right",
+            "Posts locked - drag to nudge, Enter when OK",
+            "Yellow should sit on your marks",
             True,
         )
     return CalibStep(
         3, "R", "TOP",
-        "Finish the last mark",
+        "R: click TOP to finish",
         "Need TOP on the RIGHT camera",
         False,
     )
@@ -660,91 +651,52 @@ def draw_align_progress(
     ctx: AlignContext | None = None,
     toast: str = "",
 ) -> None:
-    """Full-width Align HUD (spans both cameras — avoids half-pane text cutoff)."""
+    """Compact full-width Align strip — keeps most of the pair visible."""
     h, w = img.shape[:2]
     step = get_calib_step(far_l, far_r, snap_l, snap_r)
-    labels = ["L bot", "L top", "R bot", "R top"]
     done_flags = [
         far_l >= 1,
         far_l >= 2 or snap_l,
         far_r >= 1,
         far_r >= 2 or snap_r,
     ]
-    n = 4
-    total_w = min(760, w - 32)
-    x0 = (w - total_w) // 2
-    y = 18
-    gap = total_w // n
-    box_h = 118 if not step.done else 96
-    if ctx is not None:
-        box_h += 18
-    if toast:
-        box_h += 18
-
-    _fill_round(img, x0 - 14, y - 10, x0 + total_w + 14, y + box_h, BG, 14, 0.82)
+    # Thin top strip: step dots + one instruction line (+ optional toast)
+    box_h = 44 if not toast else 58
+    margin = 8
+    x0, y0 = margin, margin
+    x1, y1 = w - margin, margin + box_h
+    _fill_round(img, x0, y0, x1, y1, BG, 8, 0.78)
     cv2.rectangle(
-        img, (x0 - 14, y - 10), (x0 + total_w + 14, y + box_h),
-        OK if step.done else ACCENT, 1, cv2.LINE_AA,
+        img, (x0, y0), (x1, y1), OK if step.done else ACCENT, 1, cv2.LINE_AA,
     )
-    hdr = "ALIGN COMPLETE" if step.done else "ALIGN POSTS"
-    hw, _ = _text_size(hdr, 0.42, 1)
-    _text(img, hdr, (x0, y + 2), 0.42, OK if step.done else ACCENT, 1)
-    if not step.done:
-        sub = f"Step {step.index + 1} of 4"
-        _text(img, sub, (x0 + hw + 14, y + 2), 0.38, MUTED, 1)
 
-    for i, label in enumerate(labels):
-        cx = x0 + i * gap + gap // 2
+    # Four small step dots on the left
+    n = 4
+    dx = 18
+    cy = y0 + 16
+    for i in range(n):
+        cx = x0 + 16 + i * dx
         done = done_flags[i]
         current = (i == step.index) and not step.done
-        if done:
-            col = OK
-        elif current:
-            col = ACCENT
-        else:
-            col = MUTED
-        radius = 11 if current else 8
-        fill = col if done else (BG_SOFT if current else LINE)
-        cy = y + 28
-        cv2.circle(img, (cx, cy), radius, fill, -1, cv2.LINE_AA)
-        cv2.circle(img, (cx, cy), radius, col, 2, cv2.LINE_AA)
-        if current:
-            cv2.circle(img, (cx, cy), radius + 4, col, 1, cv2.LINE_AA)
-        if done:
-            cv2.line(img, (cx - 4, cy), (cx - 1, cy + 3), TEXT, 2, cv2.LINE_AA)
-            cv2.line(img, (cx - 1, cy + 3), (cx + 5, cy - 4), TEXT, 2, cv2.LINE_AA)
-        else:
-            _text(img, str(i + 1), (cx - 4, cy + 5), 0.38, TEXT if current else MUTED, 1)
-        if i < n - 1:
-            x1 = cx + radius + 3
-            x2 = x0 + (i + 1) * gap + gap // 2 - 11
-            cv2.line(img, (x1, cy), (x2, cy), OK if done else LINE, 2, cv2.LINE_AA)
-        tw, _ = _text_size(label, 0.34, 1)
-        _text(img, label, (cx - tw // 2, cy + 22), 0.34, col, 1)
+        col = OK if done else (ACCENT if current else MUTED)
+        r = 6 if current else 4
+        cv2.circle(img, (cx, cy), r, col if done else (BG_SOFT if current else LINE), -1, cv2.LINE_AA)
+        cv2.circle(img, (cx, cy), r, col, 1, cv2.LINE_AA)
 
-    # Full-width instruction — readable across both panes
-    title = step.title if not step.done else "Posts locked - drag to fine-tune, then Enter"
-    detail = step.detail if not step.done else (
-        "Yellow posts should sit on your BOT-TOP marks"
-    )
-    ty = y + 62
-    tw, th = _text_size(title, 0.58, 2)
-    _text(img, title, ((w - tw) // 2, ty + th), 0.58, TEXT, 2)
-    tw2, th2 = _text_size(detail, 0.40, 1)
-    _text(img, detail, ((w - tw2) // 2, ty + th + th2 + 10), 0.40, MUTED, 1)
-    y_extra = ty + th + th2 + 14
-    if ctx is not None:
-        rig = (
-            f"{ctx.goal_txt or ('GAA' if ctx.gaa_mode else 'Goal')}  "
-            f"base {ctx.baseline_m:.2f}m  behind {ctx.behind_m * 100:.0f}cm  "
-            f"H {ctx.h_left_deg:+.0f}/{ctx.h_right_deg:+.0f}  V {ctx.v_angle_deg:.0f}"
-        )
-        tw3, th3 = _text_size(rig, 0.34, 1)
-        _text(img, rig, ((w - tw3) // 2, y_extra + th3 + 4), 0.34, FAINT, 1)
-        y_extra += th3 + 8
-    if toast:
-        tw4, th4 = _text_size(toast, 0.40, 1)
-        _text(img, toast, ((w - tw4) // 2, y_extra + th4 + 4), 0.40, WARN, 1)
+    title = step.title if not step.done else "Posts locked - drag, then Enter"
+    detail = toast or step.detail
+    tx = x0 + 16 + n * dx + 10
+    _text(img, title, (tx, y0 + 18), 0.40, TEXT, 1)
+    if detail:
+        # Clip long detail so it never overflows the strip
+        max_w = max(40, x1 - tx - 12)
+        shown = detail
+        while shown and _text_size(shown, 0.32, 1)[0] > max_w:
+            shown = shown[:-1]
+        if shown != detail and len(shown) > 3:
+            shown = shown[:-3] + "..."
+        _text(img, shown, (tx, y0 + 36), 0.32, WARN if toast else MUTED, 1)
+    _ = ctx  # rig numbers live in the bottom dock to keep cameras large
 
 
 def _draw_post_guide(
@@ -752,26 +704,23 @@ def _draw_post_guide(
     point: str,
     pulse: float,
 ) -> None:
-    """Simple upright silhouette so the operator knows where to click."""
+    """Small upright silhouette so the operator knows where to click."""
     h, w = img.shape[:2]
-    x = int(w * 0.82)
-    y_top = int(h * 0.22)
-    y_bot = int(h * 0.78)
+    x = int(w * 0.88)
+    y_top = int(h * 0.28)
+    y_bot = int(h * 0.72)
     col = ACCENT
-    cv2.line(img, (x, y_top), (x, y_bot), col, 3, cv2.LINE_AA)
+    cv2.line(img, (x, y_top), (x, y_bot), col, 2, cv2.LINE_AA)
     for yy, name, active in (
         (y_bot, "BOT", point == "BOTTOM"),
         (y_top, "TOP", point == "TOP"),
     ):
-        r = int((14 if active else 9) + (4 * pulse if active else 0))
+        r = int((8 if active else 5) + (2 * pulse if active else 0))
         fill = col if active else BG_SOFT
         cv2.circle(img, (x, yy), r, fill, -1, cv2.LINE_AA)
-        cv2.circle(img, (x, yy), r, col, 2, cv2.LINE_AA)
-        tw, _ = _text_size(name, 0.40, 1)
-        _text(img, name, (x - tw // 2, yy - r - 8), 0.40, col if active else MUTED, 1)
-    tip = "far post"
-    tw, _ = _text_size(tip, 0.36, 1)
-    _text(img, tip, (x - tw // 2, y_bot + 28), 0.36, MUTED, 1)
+        cv2.circle(img, (x, yy), r, col, 1, cv2.LINE_AA)
+        tw, _ = _text_size(name, 0.28, 1)
+        _text(img, name, (x - tw // 2, yy - r - 4), 0.28, col if active else MUTED, 1)
 
 
 def draw_toast(img: np.ndarray, toast: str, now: float = 0.0) -> None:
@@ -779,12 +728,17 @@ def draw_toast(img: np.ndarray, toast: str, now: float = 0.0) -> None:
     if not toast:
         return
     h, w = img.shape[:2]
-    tw, th = _text_size(toast, 0.50, 1)
-    x0 = (w - tw) // 2 - 14
-    y0 = h - 56
-    _fill_round(img, x0, y0, x0 + tw + 28, y0 + th + 18, BG, 10, 0.9)
-    cv2.rectangle(img, (x0, y0), (x0 + tw + 28, y0 + th + 18), WARN, 1, cv2.LINE_AA)
-    _text(img, toast, (x0 + 14, y0 + th + 8), 0.50, WARN, 1)
+    shown = toast
+    while shown and _text_size(shown, 0.36, 1)[0] > w - 40:
+        shown = shown[:-1]
+    if shown != toast and len(shown) > 3:
+        shown = shown[:-3] + "..."
+    tw, th = _text_size(shown, 0.36, 1)
+    x0 = (w - tw) // 2 - 10
+    y0 = h - 36
+    _fill_round(img, x0, y0, x0 + tw + 20, y0 + th + 12, BG, 6, 0.88)
+    cv2.rectangle(img, (x0, y0), (x0 + tw + 20, y0 + th + 12), WARN, 1, cv2.LINE_AA)
+    _text(img, shown, (x0 + 10, y0 + th + 6), 0.36, WARN, 1)
 
 
 def draw_calib_coach(
@@ -808,16 +762,15 @@ def draw_calib_coach(
 
     def _active_border(img: np.ndarray, color: tuple[int, int, int]) -> None:
         hh, ww = img.shape[:2]
-        cv2.rectangle(img, (2, 2), (ww - 3, hh - 3), color, 6, cv2.LINE_AA)
-        cv2.rectangle(img, (9, 9), (ww - 10, hh - 10), color, 1, cv2.LINE_AA)
+        cv2.rectangle(img, (1, 1), (ww - 2, hh - 2), color, 3, cv2.LINE_AA)
 
     def _idle_badge(img: np.ndarray, label: str) -> None:
         hh, ww = img.shape[:2]
-        tw, th = _text_size(label, 0.48, 1)
-        x0 = (ww - tw) // 2 - 12
-        y0 = max(24, hh // 2 - 12)
-        _fill_round(img, x0, y0, x0 + tw + 24, y0 + th + 14, BG, 10, 0.78)
-        _text(img, label, (x0 + 12, y0 + th + 6), 0.48, FAINT, 1)
+        tw, th = _text_size(label, 0.34, 1)
+        x0 = (ww - tw) // 2 - 8
+        y0 = max(16, hh // 2 - 8)
+        _fill_round(img, x0, y0, x0 + tw + 16, y0 + th + 10, BG, 6, 0.72)
+        _text(img, label, (x0 + 8, y0 + th + 4), 0.34, FAINT, 1)
 
     def _click_target(img: np.ndarray) -> None:
         hh, ww = img.shape[:2]
@@ -829,25 +782,25 @@ def draw_calib_coach(
         else:
             return
         tx = ww // 2
-        r = int(28 + 8 * pulse)
+        r = int(18 + 5 * pulse)
         cv2.circle(img, (tx, ty), r, ACCENT, 2, cv2.LINE_AA)
-        cv2.drawMarker(img, (tx, ty), ACCENT, cv2.MARKER_CROSS, 20, 2, cv2.LINE_AA)
-        tip = f"Click {step.point.lower()}"
-        tw, _ = _text_size(tip, 0.42, 1)
+        cv2.drawMarker(img, (tx, ty), ACCENT, cv2.MARKER_CROSS, 14, 1, cv2.LINE_AA)
+        tip = step.point.lower()
+        tw, _ = _text_size(tip, 0.32, 1)
         _fill_round(
-            img, tx - tw // 2 - 10, ty + r + 6, tx + tw // 2 + 10, ty + r + 28, BG, 8, 0.80,
+            img, tx - tw // 2 - 6, ty + r + 4, tx + tw // 2 + 6, ty + r + 18, BG, 5, 0.75,
         )
-        _text(img, tip, (tx - tw // 2, ty + r + 22), 0.42, ACCENT, 1)
+        _text(img, tip, (tx - tw // 2, ty + r + 14), 0.32, ACCENT, 1)
 
     def _side_chip(img: np.ndarray, label: str, color: tuple[int, int, int]) -> None:
         hh, ww = img.shape[:2]
-        tw, th = _text_size(label, 0.46, 1)
-        x0, y0 = 12, max(12, hh - th - 28)
-        _fill_round(img, x0, y0, x0 + tw + 20, y0 + th + 14, BG, 8, 0.82)
+        tw, th = _text_size(label, 0.32, 1)
+        x0, y0 = 8, max(8, hh - th - 16)
+        _fill_round(img, x0, y0, x0 + tw + 12, y0 + th + 8, BG, 5, 0.78)
         cv2.rectangle(
-            img, (x0, y0), (x0 + tw + 20, y0 + th + 14), color, 1, cv2.LINE_AA,
+            img, (x0, y0), (x0 + tw + 12, y0 + th + 8), color, 1, cv2.LINE_AA,
         )
-        _text(img, label, (x0 + 10, y0 + th + 6), 0.46, color, 1)
+        _text(img, label, (x0 + 6, y0 + th + 4), 0.32, color, 1)
 
     if step.done:
         _active_border(img_l, OK)
@@ -886,20 +839,19 @@ def draw_call_banner(
     copy = explain_call(banner, call_value=call)
     label = copy.short or banner.upper()
     sub = (subtitle or copy.meaning).strip()
-    # Keep subtitle short for the thin banner
-    if len(sub) > 64:
-        sub = sub[:61] + "..."
-    tw, th = _text_size(label, 1.0, 3)
-    tw2, th2 = _text_size(sub, 0.40, 1) if sub else (0, 0)
-    pw = max(tw, tw2) + 48
-    ph = th + (th2 + 12 if sub else 0) + 28
+    if len(sub) > 52:
+        sub = sub[:49] + "..."
+    tw, th = _text_size(label, 0.70, 2)
+    tw2, th2 = _text_size(sub, 0.32, 1) if sub else (0, 0)
+    pw = min(w - 24, max(tw, tw2) + 28)
+    ph = th + (th2 + 8 if sub else 0) + 16
     x0 = (w - pw) // 2
-    y0 = 56
-    _fill_round(img, x0, y0, x0 + pw, y0 + ph, BG, 14, 0.82)
-    cv2.rectangle(img, (x0, y0), (x0 + pw, y0 + ph), color, 3, cv2.LINE_AA)
-    _text(img, label, (x0 + (pw - tw) // 2, y0 + th + 14), 1.0, color, 3)
+    y0 = 48
+    _fill_round(img, x0, y0, x0 + pw, y0 + ph, BG, 8, 0.80)
+    cv2.rectangle(img, (x0, y0), (x0 + pw, y0 + ph), color, 2, cv2.LINE_AA)
+    _text(img, label, (x0 + (pw - tw) // 2, y0 + th + 8), 0.70, color, 2)
     if sub:
-        _text(img, sub, (x0 + (pw - tw2) // 2, y0 + ph - 12), 0.40, MUTED, 1)
+        _text(img, sub, (x0 + (pw - tw2) // 2, y0 + ph - 8), 0.32, MUTED, 1)
 
 
 def draw_live_badge(
@@ -912,15 +864,21 @@ def draw_live_badge(
     """Top-left LIVE / status pill — readable over camera preview."""
     if not text:
         return
-    tw, th = _text_size(text, 0.52, 1)
-    x0, y0 = 14, 14
-    _fill_round(img, x0, y0, x0 + tw + 36, y0 + th + 18, BG, 12, 0.82)
+    # Keep badge short so it doesn't cover the feed
+    shown = text
+    while shown and _text_size(shown, 0.36, 1)[0] > img.shape[1] - 40:
+        shown = shown[:-1]
+    if shown != text and len(shown) > 3:
+        shown = shown[:-3] + "..."
+    tw, th = _text_size(shown, 0.36, 1)
+    x0, y0 = 8, 8
+    _fill_round(img, x0, y0, x0 + tw + 24, y0 + th + 12, BG, 8, 0.78)
     cv2.rectangle(
-        img, (x0, y0), (x0 + tw + 36, y0 + th + 18), color, 2, cv2.LINE_AA,
+        img, (x0, y0), (x0 + tw + 24, y0 + th + 12), color, 1, cv2.LINE_AA,
     )
-    r = int(5 + 2 * pulse)
-    cv2.circle(img, (x0 + 14, y0 + (th + 18) // 2), r, color, -1, cv2.LINE_AA)
-    _text(img, text, (x0 + 28, y0 + th + 8), 0.52, TEXT, 1)
+    r = int(3 + 1.5 * pulse)
+    cv2.circle(img, (x0 + 10, y0 + (th + 12) // 2), r, color, -1, cv2.LINE_AA)
+    _text(img, shown, (x0 + 18, y0 + th + 6), 0.36, TEXT, 1)
 
 
 def draw_decision_popup(
@@ -930,57 +888,59 @@ def draw_decision_popup(
     color: tuple[int, int, int],
     now: float,
     *,
-    footer: str = "Enter  dismiss   ·   I  replay again",
+    footer: str = "Enter dismiss  |  I replay",
     lines: list[str] | None = None,
 ) -> None:
     """
-    Large centered decision card over the pair (GOAL / WIDE / …).
-    Dims the feed so the call is impossible to miss.
-    Optional extra `lines` under the detail for progress/help text.
+    Compact centered decision card over the pair (GOAL / WIDE / …).
+    Dims the feed; keeps text small so it fits on Pi/laptop windows.
     """
     if not banner:
         return
     h, w = img.shape[:2]
-    # Dim whole frame
     dim = np.zeros_like(img)
-    cv2.addWeighted(dim, 0.45, img, 0.55, 0, img)
+    cv2.addWeighted(dim, 0.40, img, 0.60, 0, img)
 
     pulse = 0.55 + 0.45 * abs((now * 1.6) % 2.0 - 1.0)
     title = banner.upper()
     detail = (detail or "").strip()
-    extra = [ln.strip() for ln in (lines or []) if ln and ln.strip()]
-    tw1, th1 = _text_size(title, 1.35, 3)
-    tw2, th2 = _text_size(detail, 0.55, 1) if detail else (0, 0)
-    extra_sizes = [_text_size(ln, 0.46, 1) for ln in extra]
-    tw3, th3 = _text_size(footer, 0.42, 1)
+    # Cap detail / extra lines so the card stays modest
+    if len(detail) > 72:
+        detail = detail[:69] + "..."
+    extra = [ln.strip() for ln in (lines or []) if ln and ln.strip()][:3]
+    extra = [(ln[:70] + "...") if len(ln) > 70 else ln for ln in extra]
+    tw1, th1 = _text_size(title, 0.85, 2)
+    tw2, th2 = _text_size(detail, 0.38, 1) if detail else (0, 0)
+    extra_sizes = [_text_size(ln, 0.34, 1) for ln in extra]
+    tw3, th3 = _text_size(footer, 0.30, 1)
     box_w = min(
-        w - 40,
-        max([tw1, tw2, tw3] + [t for t, _ in extra_sizes], default=tw1) + 72,
+        w - 32,
+        max([tw1, tw2, tw3] + [t for t, _ in extra_sizes], default=tw1) + 40,
     )
     box_h = (
         th1
-        + (th2 + 14 if detail else 0)
-        + sum(eh + 10 for _, eh in extra_sizes)
+        + (th2 + 10 if detail else 0)
+        + sum(eh + 6 for _, eh in extra_sizes)
         + th3
-        + 64
+        + 36
     )
     x0 = (w - box_w) // 2
-    y0 = max(40, (h - box_h) // 2 - 20)
-    _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG_ELEV, 18, 0.94)
+    y0 = max(24, (h - box_h) // 2 - 12)
+    _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG_ELEV, 12, 0.92)
     border = tuple(int(c * pulse + 40 * (1 - pulse)) for c in color)
     cv2.rectangle(
-        img, (x0, y0), (x0 + box_w, y0 + box_h), border, 3, cv2.LINE_AA,
+        img, (x0, y0), (x0 + box_w, y0 + box_h), border, 2, cv2.LINE_AA,
     )
-    y = y0 + 28 + th1
-    _text(img, title, (x0 + (box_w - tw1) // 2, y), 1.35, color, 3)
+    y = y0 + 18 + th1
+    _text(img, title, (x0 + (box_w - tw1) // 2, y), 0.85, color, 2)
     if detail:
-        y += th2 + 16
-        _text(img, detail, (x0 + (box_w - tw2) // 2, y), 0.55, TEXT, 1)
+        y += th2 + 10
+        _text(img, detail, (x0 + (box_w - tw2) // 2, y), 0.38, TEXT, 1)
     for ln, (tw, th) in zip(extra, extra_sizes):
-        y += th + 10
-        _text(img, ln, (x0 + (box_w - tw) // 2, y), 0.46, MUTED, 1)
-    y = y0 + box_h - 18
-    _text(img, footer, (x0 + (box_w - tw3) // 2, y), 0.42, MUTED, 1)
+        y += th + 6
+        _text(img, ln, (x0 + (box_w - tw) // 2, y), 0.34, MUTED, 1)
+    y = y0 + box_h - 12
+    _text(img, footer, (x0 + (box_w - tw3) // 2, y), 0.30, MUTED, 1)
 
 
 def draw_distance_chip(
@@ -1150,8 +1110,9 @@ def compose_chrome(
     Returns (frame, pair_y0, pair_h) for click mapping into the pair only.
     """
     ph, pw = pair.shape[:2]
-    top_h = 64
-    bot_h = 76
+    # Slim chrome → cameras fill most of the window
+    top_h = 40
+    bot_h = 52
     out = np.zeros((top_h + ph + bot_h, pw, 3), dtype=pair.dtype)
     out[:top_h] = BG
     out[top_h:top_h + ph] = pair
@@ -1160,8 +1121,8 @@ def compose_chrome(
     draw_top_bar(out, hud)
 
     region = out[top_h:top_h + ph]
-    # Info rail only when aligning / result — skip in WATCH to save FPS
-    if hud.mode_name in ("ALIGN", "RESULT", "REPLAY", "CHECK", "REC"):
+    # Tiny source rail only for result/replay (never during Align — keep cams big)
+    if hud.mode_name in ("RESULT", "REPLAY", "CHECK", "REC"):
         draw_info_rail(region, hud)
 
     if align_progress is not None and hud.mode_name == "ALIGN":
@@ -1188,20 +1149,26 @@ def compose_chrome(
     if processing:
         draw_processing_strip(region, now, busy=processing_busy)
 
-    y1 = top_h + ph + 6
-    _fill_round(out, 8, y1, pw - 8, top_h + ph + bot_h - 6, BG_SOFT, 12, 0.98)
+    y1 = top_h + ph + 4
+    _fill_round(out, 4, y1, pw - 4, top_h + ph + bot_h - 4, BG_SOFT, 8, 0.96)
     border = accent or LINE
-    cv2.rectangle(out, (8, y1), (pw - 8, top_h + ph + bot_h - 6), border, 1, cv2.LINE_AA)
-    _text(out, primary, (22, y1 + 28), 0.55, TEXT if accent is None else accent, 1)
-    x = 22
-    y = y1 + 54
+    cv2.rectangle(out, (4, y1), (pw - 4, top_h + ph + bot_h - 4), border, 1, cv2.LINE_AA)
+    # Clip primary so it never overflows the dock
+    primary_s = primary
+    while primary_s and _text_size(primary_s, 0.38, 1)[0] > pw - 40:
+        primary_s = primary_s[:-1]
+    if primary_s != primary and len(primary_s) > 3:
+        primary_s = primary_s[:-3] + "..."
+    _text(out, primary_s, (14, y1 + 18), 0.38, TEXT if accent is None else accent, 1)
+    x = 14
+    y = y1 + 38
     for chip in keys:
-        tw, th = _text_size(chip, 0.38, 1)
-        _fill_round(out, x, y - th - 4, x + tw + 14, y + 4, BG, 6, 0.95)
-        cv2.rectangle(out, (x, y - th - 4), (x + tw + 14, y + 4), LINE, 1, cv2.LINE_AA)
-        _text(out, chip, (x + 7, y), 0.38, MUTED, 1)
-        x += tw + 22
-        if x > pw - 80:
+        tw, th = _text_size(chip, 0.30, 1)
+        _fill_round(out, x, y - th - 2, x + tw + 10, y + 2, BG, 4, 0.95)
+        cv2.rectangle(out, (x, y - th - 2), (x + tw + 10, y + 2), LINE, 1, cv2.LINE_AA)
+        _text(out, chip, (x + 5, y), 0.30, MUTED, 1)
+        x += tw + 14
+        if x > pw - 60:
             break
 
     if help_checklist is not None:

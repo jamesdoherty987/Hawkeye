@@ -26,20 +26,15 @@ from hawkeye import stereo_config as cfg
 from hawkeye import stereo_plane_calib as plane
 from hawkeye import ui
 from hawkeye.app_common import (
-    WINDOW,
     Mode,
-    click_to_panel,
     nudge_click_pts,
-    open_main_window,
     pin_from_clicks,
     print_mode_banner,
     try_snap,
-    window_client_size,
 )
+from hawkeye.dpg_shell import HawkeyeShell
 from hawkeye.settings import AppSettings, goal_label
 from hawkeye.stereo_calibrate import make_proj_matrix
-
-CALL_WINDOW = "Hawkeye Call"
 
 
 class FromPiPhase(Enum):
@@ -182,32 +177,8 @@ def run_from_pi(
     align_cap_l = align_cap_r = None
     align_n = 0
     view_l = view_r = None
-
-    mouse = {
-        "x": 0, "y": 0, "down": False, "released": False,
-        "dragging": False, "dragged": False,
-        "last_x": 0, "last_y": 0, "down_x": 0, "down_y": 0,
-    }
-    layout = {
-        "x0": 0, "y0": 0, "nw": 1, "nh": 1,
-        "src_w": 1, "src_h": 1, "split_x": 0, "bar_h": 0, "pair_h": 1,
-    }
-
-    def on_mouse(event, x, y, flags, _param):
-        if event == cv2.EVENT_LBUTTONDOWN:
-            mouse["x"] = mouse["last_x"] = mouse["down_x"] = x
-            mouse["y"] = mouse["last_y"] = mouse["down_y"] = y
-            mouse["down"] = True
-            mouse["dragging"] = mouse["dragged"] = False
-        elif event == cv2.EVENT_MOUSEMOVE and mouse["down"]:
-            mouse["x"], mouse["y"] = x, y
-            if abs(x - mouse["down_x"]) + abs(y - mouse["down_y"]) >= 4:
-                mouse["dragging"] = mouse["dragged"] = True
-        elif event == cv2.EVENT_LBUTTONUP:
-            mouse["x"], mouse["y"] = x, y
-            mouse["down"] = False
-            mouse["released"] = True
-            mouse["dragging"] = False
+    shell: HawkeyeShell | None = None
+    drag_last: dict[str, tuple[int, int]] = {}
 
     def _flash(msg: str, hold: float = 1.5) -> None:
         nonlocal toast, toast_until
@@ -226,13 +197,9 @@ def run_from_pi(
     def close_call_window() -> None:
         nonlocal call_window_open, popup_until
         popup_until = 0.0
-        if not call_window_open:
-            return
-        try:
-            cv2.destroyWindow(CALL_WINDOW)
-        except cv2.error:
-            pass
         call_window_open = False
+        if shell is not None:
+            shell.hide_call()
 
     def _apply_align_size(vl: np.ndarray, vr: np.ndarray) -> None:
         nonlocal img_w, img_h, P1, P2, Po1, Po2, focal_px, focal_r
@@ -405,53 +372,55 @@ def run_from_pi(
         print(f"  Preloading {Path(model_path).name}…")
         ensure_model()
 
-    open_main_window(int(settings.window_width), int(settings.window_height))
-    cv2.setMouseCallback(WINDOW, on_mouse)
+    shell = HawkeyeShell(
+        int(settings.window_width),
+        int(settings.window_height),
+        title="Hawkeye",
+        cam_w=720,
+        cam_h=540,
+        call_w=1100,
+        call_h=400,
+    )
+    shell.build(
+        start_info={
+            "plane_ready": aligned,
+            "mode_label": "From Pi",
+            "goal_txt": goal_txt,
+            "baseline_m": baseline,
+            "behind_m": behind,
+            "h_angle_deg": h_left,
+            "v_angle_deg": v_ang,
+            "model_name": Path(model_path).name,
+            "hint": (
+                "Enter / Start = live cameras   |   D = watch for shots   |   Q quit"
+                if aligned
+                else "Enter / Start = line up posts on live view   |   D later = detect"
+            ),
+        }
+    )
+    if started:
+        shell.show_main()
+    else:
+        shell.show_start()
 
     try:
-        while True:
+        while shell.running:
             now = time.time()
             dt = max(1e-3, now - t_prev)
             t_prev = now
             fps_ema = 0.9 * fps_ema + 0.1 * (1.0 / dt)
 
-            # Start splash
+            # Start page (Dear PyGui)
             if mode == Mode.START and not started:
-                win = window_client_size() or (1400, 900)
-                splash = ui.draw_start_screen(
-                    win[0], win[1],
-                    ui.StartInfo(
-                        source_l="from Pi",
-                        source_r=str(events_dir.name),
-                        model_name=Path(model_path).name,
-                        plane_ready=aligned,
-                        video_mode=True,
-                        ae_on=False,
-                        imgsz=yolo_imgsz,
-                        goal_txt=goal_txt,
-                        mode_label="From Pi",
-                        hint=(
-                            "Enter = live cameras  |  D = watch for shots  |  Q quit"
-                            if aligned
-                            else "Enter = line up posts on live view  |  D later = detect  |  Q quit"
-                        ),
-                        baseline_m=baseline,
-                        behind_m=behind,
-                        h_angle_deg=h_left,
-                        v_angle_deg=v_ang,
-                        rotate_deg=event_rotate,
-                        gaa_mode=gaa_mode,
-                    ),
-                    now,
-                )
-                cv2.imshow(WINDOW, splash)
-                key = cv2.waitKey(16) & 0xFF
+                shell.render()
+                key = shell.poll_key()
                 if key in (ord("q"), ord("Q"), 27):
                     break
                 if key in (13, ord(" "), ord("p"), ord("P")):
                     started = True
                     mode = Mode.PLAY
                     phase = FromPiPhase.WAIT
+                    shell.show_main()
                     accept_clips_after = time.time()
                     live_grace_until = accept_clips_after + 1.0
                     skipped = pkg.skip_ready_before(events_dir, accept_clips_after)
@@ -657,27 +626,26 @@ def run_from_pi(
                             )
                             plane.stamp_plane_overlay(b, ov)
                     return a, b
-                win = window_client_size() or (1400, 900)
-                idle = np.zeros(
-                    (max(480, win[1] - 160), max(960, win[0]), 3), dtype=np.uint8,
-                )
-                idle[:] = ui.BG
-                msg = "Waiting for live cameras from the Pi..."
-                sub = f"Folder {events_dir.name}  -  need preview_left.jpg updating"
-                tw, _ = ui._text_size(msg, 0.75, 2)
-                ui._text(
-                    idle, msg,
-                    ((idle.shape[1] - tw) // 2, idle.shape[0] // 2 - 20),
-                    0.75, ui.TEXT, 2,
-                )
-                tw, _ = ui._text_size(sub, 0.40, 1)
-                ui._text(
-                    idle, sub,
-                    ((idle.shape[1] - tw) // 2, idle.shape[0] // 2 + 20),
-                    0.40, ui.MUTED, 1,
-                )
-                half = idle.shape[1] // 2
-                return idle[:, :half].copy(), idle[:, half:].copy()
+                idle_l = np.zeros((540, 720, 3), dtype=np.uint8)
+                idle_r = idle_l.copy()
+                idle_l[:] = ui.BG
+                idle_r[:] = ui.BG
+                msg = "Waiting for live cameras..."
+                sub = f"{events_dir.name}"
+                for panel in (idle_l, idle_r):
+                    tw, _ = ui._text_size(msg, 0.55, 1)
+                    ui._text(
+                        panel, msg,
+                        ((panel.shape[1] - tw) // 2, panel.shape[0] // 2 - 10),
+                        0.55, ui.TEXT, 1,
+                    )
+                    tw, _ = ui._text_size(sub, 0.36, 1)
+                    ui._text(
+                        panel, sub,
+                        ((panel.shape[1] - tw) // 2, panel.shape[0] // 2 + 18),
+                        0.36, ui.MUTED, 1,
+                    )
+                return idle_l, idle_r
 
             # Main window: Align (LIVE or clip) OR always-on LIVE feed
             aligning = phase == FromPiPhase.ALIGN_EVENT and (
@@ -809,23 +777,26 @@ def run_from_pi(
                     continue
 
             if disp_l is None or disp_r is None:
-                cv2.waitKey(16)
+                shell.render()
                 continue
 
-            combo, panel_split_x = plane.side_by_side_full(disp_l, disp_r)
-
-            # Build optional Call window canvas (separate from LIVE)
+            # Build optional Call canvas (shown in DPG Call panel)
             call_canvas = None
+            call_title = ""
+            call_detail = ""
             if phase == FromPiPhase.PROCESS and call_l is not None and call_r is None:
                 call_canvas = call_l
+                call_title = "CHECKING SHOT"
+                call_detail = "Looking for the ball in both cameras"
             elif call_l is not None and call_r is not None and phase in (
                 FromPiPhase.REPLAY, FromPiPhase.RESULT,
             ):
                 call_canvas = plane.side_by_side_full(call_l, call_r)[0]
+                copy = _explain(last_event)
+                call_title = copy.short
+                call_detail = copy.meaning
                 if banner:
                     plane.draw_flash_border(call_canvas, color, now, False)
-                    copy = _explain(last_event)
-                    # Big dimming popup only during RESULT hold; replay stays watchable
                     show_popup = (
                         phase == FromPiPhase.RESULT
                         and popup_until > 0
@@ -847,21 +818,13 @@ def run_from_pi(
                             call_canvas, ball_call, copy.short, copy.color,
                             subtitle=copy.meaning,
                         )
-                        if phase == FromPiPhase.REPLAY:
-                            tip = "Space pause  -  Enter closes Call"
-                            tw, _ = ui._text_size(tip, 0.40, 1)
-                            ui._text(
-                                call_canvas, tip,
-                                ((call_canvas.shape[1] - tw) // 2, call_canvas.shape[0] - 18),
-                                0.40, ui.MUTED, 1,
-                            )
                 if distance_xyz is not None:
                     ui.draw_distance_chip(
                         call_canvas, distance_xyz, pos_l, pos_r,
                         side_label=distance_side,
                     )
 
-            primary, keys, accent = ui.dock_for_mode(
+            primary, keys, _accent = ui.dock_for_mode(
                 mode.name if mode != Mode.PLAY else "PLAY",
                 aligned=aligned,
                 far_l=len(clicks.far_l),
@@ -880,7 +843,6 @@ def run_from_pi(
             if phase == FromPiPhase.WAIT:
                 if now < live_grace_until:
                     primary = "Starting live view - press D later to watch for shots"
-                    accent = ui.ACCENT
                 else:
                     if not preview_ok:
                         live_state = (
@@ -893,13 +855,11 @@ def run_from_pi(
                             f"{live_state}  -  watching for shots  -  "
                             f"{preview_hz:.1f} Hz  -  Call window on a clip"
                         )
-                        accent = ui.PLAY if preview_ok else ui.WARN
                     else:
                         primary = (
                             f"{live_state}  -  view only  -  "
                             f"{preview_hz:.1f} Hz  -  press D to watch for shots"
                         )
-                        accent = ui.ACCENT if preview_ok else ui.WARN
                 keys = [
                     "D watch shots" if not detect_armed else "D stop watching",
                     "I last replay", "A re-line posts", "Q quit",
@@ -916,15 +876,12 @@ def run_from_pi(
                         if current_pkg is not None and not align_from_live
                         else ["Drag nudge", "Z undo", "Enter live", "Q quit"]
                     )
-                    accent = ui.PLAY
                 else:
                     primary = "Click BOTTOM then TOP of the far post on the bright camera"
                     keys = ["Click mark", "Z undo", "C restart", "Q quit"]
-                    accent = ui.ACCENT
             elif phase == FromPiPhase.PROCESS:
                 primary = "Live cameras stay here - Call window is checking the shot"
                 keys = ["Q quit"]
-                accent = ui.WARN
             elif mode == Mode.RESULT:
                 eta = max(0.0, result_until - now) if result_until > now else 0.0
                 copy = _explain(last_event)
@@ -932,7 +889,6 @@ def run_from_pi(
                     f"{copy.short}  -  {copy.meaning}  -  closes in {eta:.1f}s"
                 )
                 keys = ["Enter close now", "I replay", "Q quit"]
-                accent = copy.color
             elif mode == Mode.REPLAY:
                 nrep = max(len(last_event.frames_l) if last_event else 1, 1)
                 copy = _explain(last_event)
@@ -940,7 +896,6 @@ def run_from_pi(
                     f"Replay {replay_idx + 1}/{nrep}  -  {copy.short}  -  {copy.meaning}"
                 )
                 keys = ["Space pause", "Enter close Call", "Q quit"]
-                accent = copy.color
 
             phase_chip = {
                 FromPiPhase.WAIT: ("WATCHING" if detect_armed else "VIEW ONLY"),
@@ -949,156 +904,75 @@ def run_from_pi(
                 FromPiPhase.REPLAY: "REPLAY",
                 FromPiPhase.RESULT: "CALL",
             }.get(phase, phase.name)
-            hud = ui.HudInfo(
-                mode_name="LIVE",
-                fps=preview_hz if preview_hz > 0.05 else fps_ema,
-                source_l="from Pi",
-                source_r=events_dir.name,
-                phase=phase_chip,
-                imgsz=yolo_imgsz,
-                ae_on=False,
-                aligned=aligned,
-                video_mode=True,
-                frame_note=(
-                    current_pkg.event_id if current_pkg
-                    else (
-                        f"prev {preview_hz:.1f}Hz"
-                        if preview_ok else "no preview"
-                    )
-                ),
-                buffer_scale=1.0,
-                extra_chips=[
-                    goal_txt,
-                    "WATCHING SHOTS" if detect_armed else "VIEW ONLY",
-                ],
-            )
-            align_ctx = None
-            align_toast = ""
+            # Dear PyGui: cameras + HUD (no OpenCV chrome)
+            align_title = ""
+            align_detail = ""
             if mode == Mode.ALIGN:
-                align_ctx = ui.AlignContext(
-                    baseline_m=baseline,
-                    behind_m=behind,
-                    h_left_deg=h_left,
-                    h_right_deg=h_right,
-                    v_angle_deg=v_ang,
-                    rotate_deg=event_rotate,
-                    goal_txt=goal_txt,
-                    gaa_mode=gaa_mode,
-                )
-                if now < toast_until and toast:
-                    align_toast = toast
-            # hud.mode_name must be ALIGN for the full-width progress strip
-            if mode == Mode.ALIGN:
-                hud = ui.HudInfo(
-                    mode_name="ALIGN",
-                    fps=preview_hz if preview_hz > 0.05 else fps_ema,
-                    source_l="from Pi",
-                    source_r=events_dir.name,
-                    phase="ALIGN",
-                    imgsz=yolo_imgsz,
-                    ae_on=False,
-                    aligned=aligned,
-                    video_mode=True,
-                    frame_note=(
-                        "LIVE align" if align_from_live
-                        else (current_pkg.event_id if current_pkg else "align")
-                    ),
-                    buffer_scale=1.0,
-                    extra_chips=[goal_txt, "LIVE ALIGN" if align_from_live else "CLIP ALIGN"],
-                )
-            packed, pair_y0, pair_h = ui.compose_chrome(
-                combo, hud, primary, keys, accent,
-                align_progress=(
+                calib_hud = ui.get_calib_step(
                     len(clicks.far_l), len(clicks.far_r),
                     snap_l is not None, snap_r is not None,
-                ) if mode == Mode.ALIGN else None,
-                align_ctx=align_ctx,
-                align_toast=align_toast,
-                call_banner=None,
-                now=now,
-                distance_xyz=distance_xyz,
-                distance_pos_l=pos_l if distance_xyz else None,
-                distance_pos_r=pos_r if distance_xyz else None,
-                distance_side=distance_side,
-                processing=processing,
+                )
+                align_title = calib_hud.title
+                align_detail = (
+                    toast if now < toast_until and toast else calib_hud.detail
+                )
+            shell.set_cameras(disp_l, disp_r)
+            shell.set_state(
+                primary=primary,
+                keys=keys,
+                mode=("ALIGN" if mode == Mode.ALIGN else "LIVE"),
+                phase=phase_chip,
+                aligned=aligned,
+                fps=preview_hz if preview_hz > 0.05 else fps_ema,
+                toast=toast if now < toast_until else "",
+                align_title=align_title,
+                align_detail=align_detail,
+                detect_on=detect_armed,
+                goal_txt=goal_txt,
+                extra=(
+                    current_pkg.event_id if current_pkg
+                    else (f"preview {preview_hz:.1f}Hz" if preview_ok else "no preview")
+                ),
             )
-            win = window_client_size() or (1400, 900)
-            canvas, x0, y0, nw, nh = plane.letterbox(packed, win[0], win[1])
-            layout.update({
-                "x0": x0, "y0": y0, "nw": nw, "nh": nh,
-                "src_w": packed.shape[1], "src_h": packed.shape[0],
-                "split_x": panel_split_x,
-                "pair_h": pair_h, "pair_y0": pair_y0, "bar_h": pair_y0,
-            })
-            cv2.imshow(WINDOW, canvas)
-
-            # Second window for analyze / replay / call (LIVE stays on main)
             if call_canvas is not None:
+                shell.set_call_frame(call_canvas)
+                shell.show_call(call_title or "CALL", call_detail)
                 if not call_window_open:
-                    cv2.namedWindow(CALL_WINDOW, cv2.WINDOW_NORMAL)
-                    cv2.resizeWindow(CALL_WINDOW, 1100, 620)
-                    # Place above / overlapping main so it isn't buried behind
-                    main_pos = None
-                    try:
-                        main_pos = cv2.getWindowImageRect(WINDOW)
-                    except cv2.error:
-                        main_pos = None
-                    if main_pos and len(main_pos) >= 2:
-                        cv2.moveWindow(CALL_WINDOW, int(main_pos[0]) + 40, int(main_pos[1]) + 40)
-                    else:
-                        cv2.moveWindow(CALL_WINDOW, 80, 60)
-                    try:
-                        cv2.setWindowProperty(
-                            CALL_WINDOW, cv2.WND_PROP_TOPMOST, 1,
-                        )
-                    except cv2.error:
-                        pass
                     call_window_open = True
-                    print("  -> opened Hawkeye Call window (on top)")
-                cv2.imshow(CALL_WINDOW, call_canvas)
-                # Re-assert topmost so Windows doesn't bury it under LIVE
-                try:
-                    cv2.setWindowProperty(CALL_WINDOW, cv2.WND_PROP_TOPMOST, 1)
-                except cv2.error:
-                    pass
+                    print("  -> Call panel open")
             elif call_window_open and phase == FromPiPhase.WAIT:
                 close_call_window()
 
-            # Align mouse (same mapping as local live)
+            # Align mouse via DPG (frame-space coords)
+            mouse_events = shell.poll_mouse()
             if mode == Mode.ALIGN and view_l is not None and view_r is not None:
-                if mouse["down"] and mouse["dragging"] and (snap_l is not None or snap_r is not None):
-                    hit = click_to_panel(mouse["x"], mouse["y"], layout, view_l, view_r)
-                    if hit is not None:
-                        side, _ = hit
-                        dx = mouse["x"] - mouse["last_x"]
-                        dy = mouse["y"] - mouse["last_y"]
-                        sx = layout["src_w"] / max(layout["nw"], 1)
-                        sy = layout["pair_h"] / max(layout["nh"], 1)
-                        idx, idy = dx * sx, dy * sy
-                        if side == "L":
-                            snap_l = plane.nudge_affine(snap_l, idx, idy)
-                            clicks.far_l = nudge_click_pts(clicks.far_l, idx, idy)
+                for mev in mouse_events:
+                    side, xy = mev.side, (mev.x, mev.y)
+                    if mev.kind == "drag" and (snap_l is not None or snap_r is not None):
+                        prev = drag_last.get(side)
+                        if prev is not None:
+                            idx = float(xy[0] - prev[0])
+                            idy = float(xy[1] - prev[1])
+                            if side == "L":
+                                snap_l = plane.nudge_affine(snap_l, idx, idy)
+                                clicks.far_l = nudge_click_pts(clicks.far_l, idx, idy)
+                            else:
+                                snap_r = plane.nudge_affine(snap_r, idx, idy)
+                                clicks.far_r = nudge_click_pts(clicks.far_r, idx, idy)
+                        drag_last[side] = xy
+                    elif mev.kind == "down":
+                        drag_last[side] = xy
+                    elif mev.kind == "up":
+                        if mev.dragging:
+                            if aligned:
+                                plane.save_plane(
+                                    baseline, behind, abs(h_left), v_ang, extend_up,
+                                    focal_px, img_w, img_h, clicks, event_rotate,
+                                    h_left=h_left, h_right=h_right,
+                                    v_left=v_ang, v_right=v_ang,
+                                    snap_l=snap_l, snap_r=snap_r,
+                                )
                         else:
-                            snap_r = plane.nudge_affine(snap_r, idx, idy)
-                            clicks.far_r = nudge_click_pts(clicks.far_r, idx, idy)
-                    mouse["last_x"], mouse["last_y"] = mouse["x"], mouse["y"]
-                if mouse["released"]:
-                    mouse["released"] = False
-                    was_drag = mouse["dragged"]
-                    mouse["dragged"] = False
-                    if was_drag:
-                        if aligned and current_pkg is not None:
-                            plane.save_plane(
-                                baseline, behind, abs(h_left), v_ang, extend_up,
-                                focal_px, img_w, img_h, clicks, event_rotate,
-                                h_left=h_left, h_right=h_right,
-                                v_left=v_ang, v_right=v_ang,
-                                snap_l=snap_l, snap_r=snap_r,
-                            )
-                    else:
-                        hit = click_to_panel(mouse["x"], mouse["y"], layout, view_l, view_r)
-                        if hit is not None:
-                            side, xy = hit
                             if aligned:
                                 if side == "L":
                                     clicks.far_l.clear()
@@ -1139,9 +1013,10 @@ def run_from_pi(
                                         )
                                         _flash(finish, 3.0)
                                         print(f"  Align locked - {finish}")
+                        drag_last.pop(side, None)
 
-            # Pace UI ~60Hz when LIVE-only; don't spin waitKey(1) burning CPU
-            key = cv2.waitKey(16 if phase == FromPiPhase.WAIT else 1) & 0xFF
+            shell.render()
+            key = shell.poll_key()
             if key in (ord("q"), ord("Q"), 27):
                 break
             if key in (ord("d"), ord("D")) and mode not in (Mode.ALIGN,):
@@ -1231,6 +1106,7 @@ def run_from_pi(
                 pkg.mark_failed(current_pkg.path, "laptop quit before finish")
                 print(f"  Released {current_pkg.event_id} (FAILED - retry later)")
         close_align_caps()
-        cv2.destroyAllWindows()
+        if shell is not None:
+            shell.shutdown()
 
     return 0

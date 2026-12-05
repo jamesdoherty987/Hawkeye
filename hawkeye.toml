@@ -85,5 +85,5 @@ hold_short_s = 1.2
 
 # ── Window ───────────────────────────────────────────────────────────────────
 [ui]
-window_width = 1400
-window_height = 900
+window_width = 1520
+window_height = 920

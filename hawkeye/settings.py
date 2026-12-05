@@ -82,8 +82,8 @@ class AppSettings:
     hold_short_s: float = 1.2
 
     # ui
-    window_width: int = 1400
-    window_height: int = 900
+    window_width: int = 1520
+    window_height: int = 920
 
     # Pi → laptop shared folder (Ethernet / CIFS). Empty → auto-detect.
     pi_events_dir: str = ""
