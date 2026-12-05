@@ -37,21 +37,62 @@ Motion → YOLO → decide all happen on this PC.
 python hawkeye.py --video-left exports/stereo/pairs/pair_…_left.mp4 --video-right exports/stereo/pairs/pair_…_right.mp4
 ```
 
-### 3) Pi → laptop (Ethernet)
+### 3) Pi → laptop (Ethernet) — **usual day-to-day run**
 
-Pi watches cams and saves a short clip when something moves. Laptop runs YOLO and shows GOAL/WIDE.
+Pi captures motion clips into a shared folder. Laptop runs YOLO and shows GOAL/WIDE.
+
+**Share:** Windows `C:\HawkeyeShare` → Pi `/mnt/share`  
+**Cams on this Pi:** capture nodes are usually **`--left 0 --right 2`** (not `1` — that is metadata).
+
+#### Every session — Pi (SSH)
 
 ```bash
-# Both use the same shared folder (default: exports/stereo/pi_events)
+cd ~/Hawkeye
+source .venv/bin/activate
 
-# On the Pi:
-python -m hawkeye.edge
-python -m hawkeye.edge --out /mnt/share/pi_events --preview
+# Mount Windows share (needed after every Pi reboot)
+sudo mkdir -p /mnt/share
+sudo mount -t cifs //192.168.137.1/HawkeyeShare /mnt/share \
+  -o credentials=/etc/hawkeye-smb.cred,uid=$(id -u),gid=$(id -g),file_mode=0666,dir_mode=0777,vers=3.0,sec=ntlmssp
 
-# On the laptop:
-python hawkeye.py --from-pi
-python hawkeye.py --from-pi /mnt/share/pi_events --gaa-goal
+ls /mnt/share   # expect: hawkeye_sync  pi_events
+
+# Optional: pull latest code from the laptop share
+bash /mnt/share/hawkeye_sync/apply_on_pi.sh
+
+# Run edge (leave this running)
+python -m hawkeye.edge --out /mnt/share/pi_events --left 0 --right 2 --preview-fps 15
 ```
+
+If the cred file is missing (one-time):
+
+```bash
+printf '%s\n' 'username=hawkeye' 'password=SharePass123!' 'domain=JAMES_LAPTOP' \
+  | sudo tee /etc/hawkeye-smb.cred
+sudo chmod 600 /etc/hawkeye-smb.cred
+```
+
+If a cam won’t open: `sudo fuser -k /dev/video0 /dev/video2` then retry.  
+Confirm devices: `v4l2-ctl --list-devices` (each Arducam has two nodes; use the even ones, e.g. 0 and 2).
+
+#### Every session — Windows (PowerShell)
+
+```powershell
+cd C:\Users\jkdoh\VSCodeProjects\Hawkeye
+.\.venv\Scripts\Activate.ps1
+python hawkeye.py --from-pi
+```
+
+Laptop reads `C:\HawkeyeShare\pi_events` (same folder the Pi writes).
+
+#### In the app
+
+1. **Start** → live dual preview from the Pi  
+2. **Align** once if needed (saves `exports/stereo/plane.json`)  
+3. Press **D** on the laptop to arm detect on the Pi  
+4. Motion → clip → GOAL / WIDE / NO CROSS → replay  
+
+Stop Pi with **Ctrl+C**.
 
 ### Config (`hawkeye.toml`)
 
@@ -67,36 +108,22 @@ Camera pick order (local live): CLI → last saved pair → first two devices th
    - **CHECK** — YOLO only after motion
    - **REC** — record clip until ball leaves both cams
    - **Decide** — background thread → **GOAL / WIDE / NO CROSS** (plane crossing)
-   - **RESULT / REPLAY** — GOAL/WIDE auto-replays; **Space** pauses; **Enter** = watch again
+   - **RESULT / REPLAY** — GOAL/WIDE auto-replays; **Space** / Close ends replay
 
-### Pi-friendly flags
-
-Defaults are already Pi-oriented:
+### Local-live Pi-friendly flags (optional)
 
 ```bash
-python hawkeye.py --left 2 --right 1 --imgsz 256 --buffer-scale 0.5
-python hawkeye.py --left 2 --right 1 --crop          # optional heavier motion-crop YOLO
-python hawkeye.py --left 2 --right 1 --no-ae
+python hawkeye.py --left 0 --right 2 --imgsz 256 --buffer-scale 0.5
 ```
 
-| Flag | Default | Role |
-|------|---------|------|
-| `--imgsz` | `256` | YOLO input size |
-| `--buffer-scale` | `0.5` | Downscale recorded frames |
-| `--pre-roll` | `1.2` | Seconds kept before ball confirm |
-| `--lost-s` | `0.8` | Both cams miss ball → end REC |
-| `--confirm-s` | `1.4` | Motion without ball → back to WATCH |
-| `--crop` | off | Motion-crop YOLO (more CPU) |
+| Flag | Role |
+|------|------|
+| `--imgsz` | YOLO input size |
+| `--buffer-scale` | Downscale recorded frames |
+| `--pre-roll` | Seconds kept before ball confirm |
+| `--lost-s` | Both cams miss ball → end REC |
 
-Call results also save under `exports/stereo/events/`. Pi clips land in `exports/stereo/pi_events/`.
-
-### Pi → laptop checklist
-
-1. Share one folder both can see (Ethernet SMB/NFS), or use the repo’s `exports/stereo/pi_events`.
-2. Pi: `python -m hawkeye.edge` (or `--out` that shared folder).
-3. Laptop: `python hawkeye.py --from-pi` (same folder; add `--gaa-goal` for a full GAA goal).
-4. Align once if needed (first clip can open Align).
-5. If a clip gets stuck: delete `CLAIMED` or `FAILED` inside that event folder to retry.
+Call results also save under `exports/stereo/events/`. Shared Pi clips: `C:\HawkeyeShare\pi_events`.
 
 ## Layout
 

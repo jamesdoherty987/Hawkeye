@@ -184,12 +184,16 @@ def write_live_preview(
     quality: int = 70,
     write_meta: bool = False,
     status: dict[str, Any] | None = None,
+    fast: bool = False,
 ) -> None:
     """
     Atomically refresh preview JPEGs the laptop can show as a live feed.
 
     Encodes in-memory then writes bytes — cv2.imwrite() to CIFS often fails with
     "permission denied" even when the share is writable.
+
+    ``fast=True``: one direct overwrite per JPEG (no tmp+rename). Slightly more
+    tear risk on the laptop; much less CIFS chatter — needed for higher LIVE Hz.
     """
     import os
     import cv2  # local: keep event_package import light for non-cv callers
@@ -208,6 +212,10 @@ def write_live_preview(
         if not ok:
             return
         data = buf.tobytes()
+        if fast:
+            # One CIFS write — preview can tear for a frame; rate matters more
+            path.write_bytes(data)
+            return
         tmp = path.with_name(f".{path.stem}.{os.getpid()}.tmp")
         try:
             tmp.write_bytes(data)
@@ -264,6 +272,32 @@ def write_live_preview(
         )
 
 
+def _decode_jpeg_file(path: Path) -> Any | None:
+    """
+    Read a JPEG without cv2.imread (ultralytics patches that and crashes on
+    empty/partial CIFS files mid-write). Returns None if unreadable.
+    """
+    import cv2
+    import numpy as np
+
+    try:
+        if path.stat().st_size < 64:
+            return None
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if not data or len(data) < 64:
+        return None
+    try:
+        arr = np.frombuffer(data, dtype=np.uint8)
+        if arr.size == 0:
+            return None
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    except Exception:  # noqa: BLE001 — torn JPEG / OpenCV assert
+        return None
+    return img
+
+
 def read_live_preview(
     events_dir: Path,
     *,
@@ -275,9 +309,10 @@ def read_live_preview(
 
     Pass a reusable ``cache`` dict to skip re-decoding when mtimes are unchanged
     (avoids thrashing CIFS / JPEG decode every UI tick).
-    """
-    import cv2
 
+    Mid-write empty/torn JPEGs (async Pi preview) return the last good cache
+    pair when available — never raise.
+    """
     pl = events_dir / PREVIEW_LEFT
     pr = events_dir / PREVIEW_RIGHT
     if not pl.is_file() or not pr.is_file():
@@ -296,11 +331,18 @@ def read_live_preview(
             and cache.get("img_r") is not None
         ):
             return cache["img_l"], cache["img_r"]
-        img_l = cv2.imread(str(pl), cv2.IMREAD_COLOR)
-        img_r = cv2.imread(str(pr), cv2.IMREAD_COLOR)
+        img_l = _decode_jpeg_file(pl)
+        img_r = _decode_jpeg_file(pr)
     except OSError:
         return None
     if img_l is None or img_r is None:
+        # Tear during Pi write — keep last good frames if we have them
+        if (
+            cache is not None
+            and cache.get("img_l") is not None
+            and cache.get("img_r") is not None
+        ):
+            return cache["img_l"], cache["img_r"]
         return None
     if cache is not None:
         cache["mt_l"] = mt_l
@@ -441,6 +483,15 @@ def list_ready(
                 filtered.append(p)
         ready = filtered
     return sorted(ready, key=lambda p: p.name)
+
+
+def count_ready(
+    events_dir: Path,
+    *,
+    min_mtime: float | None = None,
+) -> int:
+    """How many complete clips are waiting for the laptop (not yet claimed)."""
+    return len(list_ready(events_dir, min_mtime=min_mtime))
 
 
 def skip_ready_before(events_dir: Path, cutoff_t: float) -> int:

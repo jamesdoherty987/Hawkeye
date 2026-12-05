@@ -330,6 +330,16 @@ class CallWindow(QWidget):
         for b in (self.btn_play, self.btn_slow, self.btn_restart):
             b.setVisible(bool(visible))
 
+    def set_queue_next(self, waiting: int) -> None:
+        """Close becomes Next when more clips are queued."""
+        n = max(0, int(waiting))
+        if n > 0:
+            self.btn_close.setText(f"Next  (Enter)  ·  {n} waiting")
+            self.setWindowTitle(f"Hawkeye Call  ·  {n} more waiting")
+        else:
+            self.btn_close.setText("Close  (Enter)")
+            self.setWindowTitle("Hawkeye Call")
+
     def closeEvent(self, event) -> None:  # noqa: N802
         # Window X must close the replay in-app, not just hide the Qt window
         # (otherwise the next frame's show_call() pops Call open again).
@@ -361,14 +371,21 @@ class CallWindow(QWidget):
             super().keyPressEvent(event)
 
     def show_call(self, title: str, detail: str, color: str | None = None) -> None:
-        self.title.setText(title)
-        self.detail.setText(detail or "")
+        # Skip redundant Qt text/style updates during replay (was every frame)
+        if self.title.text() != title:
+            self.title.setText(title)
+        if self.detail.text() != (detail or ""):
+            self.detail.setText(detail or "")
         if color:
-            self.title.setStyleSheet(f"color: {color}; font-size: 26px; font-weight: 700;")
-        else:
-            self.title.setStyleSheet("font-size: 26px; font-weight: 700; color: #f0aa50;")
+            css = f"color: {color}; font-size: 26px; font-weight: 700;"
+            if self.title.styleSheet() != css:
+                self.title.setStyleSheet(css)
         first_show = not self.isVisible()
         if first_show:
+            if not color:
+                self.title.setStyleSheet(
+                    "font-size: 26px; font-weight: 700; color: #f0aa50;"
+                )
             self.show()
             self.raise_()
             self.activateWindow()
@@ -383,11 +400,12 @@ class CallWindow(QWidget):
         target = self.image.size()
         if target.width() < 40 or target.height() < 40:
             target = pm.size()
+        # Fast scale — SmoothTransformation every replay frame dropped us to ~3 fps
         self.image.setPixmap(
             pm.scaled(
                 target,
                 Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
+                Qt.TransformationMode.FastTransformation,
             )
         )
 
@@ -838,6 +856,7 @@ class HawkeyeShell:
         *,
         color: tuple[int, int, int] | None = None,
         replay: bool = False,
+        queue_waiting: int = 0,
     ) -> None:
         self.state.call_visible = True
         self.state.call_title = title
@@ -856,8 +875,16 @@ class HawkeyeShell:
                 css = "#f05a5a"
             elif any(k in t for k in ("NO DEPTH", "NO CROSS", "SHORT", "POST", "CHECK")):
                 css = "#f0aa50"
-        self.win.call.show_call(title, detail, css)
+        qn = max(0, int(queue_waiting))
+        shown_detail = detail or ""
+        if qn > 0:
+            qbit = (
+                f"{qn} more clip{'s' if qn != 1 else ''} waiting — Enter for next"
+            )
+            shown_detail = f"{shown_detail}  ·  {qbit}" if shown_detail else qbit
+        self.win.call.show_call(title, shown_detail, css)
         self.win.call.set_replay_transport_visible(bool(replay))
+        self.win.call.set_queue_next(qn)
         self._sync()
 
     def hide_call(self) -> None:

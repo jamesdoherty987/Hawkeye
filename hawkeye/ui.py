@@ -970,6 +970,39 @@ def draw_live_badge(
     _text(img, shown, (x0 + 18, y0 + th + 6), 0.36, TEXT, 1)
 
 
+def draw_queue_badge(
+    img: np.ndarray,
+    waiting: int,
+    *,
+    pulse: float = 1.0,
+) -> None:
+    """Top-right queue chip when clips are waiting behind the current one."""
+    n = int(waiting)
+    if n <= 0 or img is None or img.size == 0:
+        return
+    if n == 1:
+        text = "1 MORE IN QUEUE"
+    else:
+        text = f"QUEUE · {n} WAITING"
+    tw, th = _text_size(text, 0.42, 1)
+    h, w = img.shape[:2]
+    pad_x, pad_y = 16, 12
+    box_w, box_h = tw + pad_x * 2, th + pad_y * 2
+    x0 = max(8, w - box_w - 10)
+    y0 = 10
+    _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG_ELEV, 8, 0.92)
+    border = tuple(int(c * pulse + 60 * (1 - pulse)) for c in WARN)
+    cv2.rectangle(
+        img, (x0, y0), (x0 + box_w, y0 + box_h), border, 2, cv2.LINE_AA,
+    )
+    # Soft fill pulse so the queue never looks like a static mute chip
+    glow = tuple(int(c * (0.35 + 0.25 * pulse)) for c in WARN)
+    cv2.rectangle(
+        img, (x0 + 2, y0 + 2), (x0 + box_w - 2, y0 + box_h - 2), glow, 1, cv2.LINE_AA,
+    )
+    _text(img, text, (x0 + pad_x, y0 + pad_y + th - 2), 0.42, WARN, 1)
+
+
 def draw_decision_popup(
     img: np.ndarray,
     banner: str,
@@ -979,6 +1012,7 @@ def draw_decision_popup(
     *,
     footer: str = "Enter dismiss  |  I replay",
     lines: list[str] | None = None,
+    queue_waiting: int = 0,
 ) -> None:
     """
     Compact centered decision card over the pair (GOAL / WIDE / …).
@@ -1031,6 +1065,10 @@ def draw_decision_popup(
         _text(img, ln, (x0 + (box_w - tw) // 2, y), 0.34, MUTED, 1)
     y = y0 + box_h - 12
     _text(img, footer, (x0 + (box_w - tw3) // 2, y), 0.30, MUTED, 1)
+    # Queue chip — keep visible even when the card is the focus
+    qn = max(0, int(queue_waiting))
+    if qn > 0:
+        draw_queue_badge(img, qn, pulse=pulse)
 
 
 def draw_replay_chrome(
@@ -1044,6 +1082,7 @@ def draw_replay_chrome(
     playing: bool,
     slow: bool,
     now: float = 0.0,
+    queue_waiting: int = 0,
 ) -> None:
     """
     Instant-replay HUD that keeps the goal plane visible.
@@ -1058,6 +1097,7 @@ def draw_replay_chrome(
     detail = (detail or "").strip()
     if len(detail) > 64:
         detail = detail[:61] + "..."
+    qn = max(0, int(queue_waiting))
 
     # —— Top call strip ——
     top_h = 44 if not detail else 58
@@ -1067,6 +1107,16 @@ def draw_replay_chrome(
     _text(img, title, (20, 8 + 12 + th), 0.70, color, 2)
     if detail:
         _text(img, detail, (20, 8 + top_h - 10), 0.34, TEXT, 1)
+    if qn > 0:
+        qtxt = f"+{qn} in queue" if qn > 1 else "+1 waiting"
+        qtw, qth = _text_size(qtxt, 0.36, 1)
+        qx0 = w - 20 - qtw - 16
+        qy0 = 14
+        _fill_round(img, qx0, qy0, qx0 + qtw + 16, qy0 + qth + 10, BG, 6, 0.9)
+        cv2.rectangle(
+            img, (qx0, qy0), (qx0 + qtw + 16, qy0 + qth + 10), WARN, 1, cv2.LINE_AA,
+        )
+        _text(img, qtxt, (qx0 + 8, qy0 + qth + 4), 0.36, WARN, 1)
 
     # —— Progress bar ——
     n = max(1, int(frame_n))
@@ -1082,9 +1132,12 @@ def draw_replay_chrome(
     # —— Bottom transport ——
     state = "PLAY" if playing else "PAUSE"
     spd = "SLOW" if slow else "1x"
+    next_bit = (
+        f"   Enter → next ({qn} waiting)" if qn > 0 else "   Enter close"
+    )
     transport = (
         f"{state} · {spd} · {i + 1}/{n}   "
-        "Space pause   S slow-mo   R restart   ←/→ step   Enter close"
+        f"Space pause   S slow   R restart{next_bit}"
     )
     tw, th = _text_size(transport, 0.36, 1)
     while transport and tw > w - 40:

@@ -28,7 +28,7 @@ from hawkeye import event_package as pkg
 from hawkeye import stereo_config as cfg
 from hawkeye import stereo_plane_calib as plane
 from hawkeye.settings import apply_settings, get_settings
-from hawkeye.auto_exposure import nudge_if_too_dark, prefer_camera_auto_exposure
+from hawkeye.auto_exposure import prefer_camera_auto_exposure
 from hawkeye.sky_motion import SkyMotionDetector, is_significant_motion
 
 WINDOW = "Hawkeye Edge (Pi)"
@@ -107,8 +107,9 @@ def main(argv: list[str] | None = None) -> int:
         "--preview-fps",
         type=float,
         default=15.0,
-        help="LIVE JPEG rate to the laptop over the share (default 15; "
-             "30 is heavy on Pi CPU + CIFS, try 15 first)",
+        help="Target LIVE JPEG rate over the share (default 15). "
+             "Actual rate is usually lower — limited by CIFS write time "
+             "(~10 fps is common)",
     )
     parser.add_argument("--preview", action="store_true", help="Show OpenCV preview")
     parser.add_argument("--list", action="store_true")
@@ -128,11 +129,17 @@ def main(argv: list[str] | None = None) -> int:
             for spec, hint in links:
                 extra = f"  ({hint})" if hint else ""
                 print(f"    {spec}{extra}")
-            if len(links) >= 2:
+            # Prefer real USB capture nodes (usb-…:1.0), not metadata by-path
+            usb_pair = [
+                (spec, hint) for spec, hint in links
+                if "usb-" in (hint or "").lower()
+            ]
+            pick = usb_pair if len(usb_pair) >= 2 else links
+            if len(pick) >= 2:
                 print(
                     "\n  Example:\n"
                     f"    python -m hawkeye.edge --out /mnt/share/pi_events "
-                    f"--left {links[0][0]} --right {links[1][0]}"
+                    f"--left {pick[0][0]} --right {pick[1][0]}"
                 )
         # Also probe numeric indexes that actually read frames
         print("\n  OpenCV indexes that open:")
@@ -184,32 +191,19 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        # Open both before draining frames — sequential open hangs OV9281s on Pi USB
         cap_l, cap_r = plane.open_camera_pair(cam_l, cam_r)
     except RuntimeError as e:
         print(f"ERROR: {e}", file=sys.stderr)
-        print(
-            "  Tip: prefer device paths + lower preview rate:\n"
-            "    python -m hawkeye.edge --out /mnt/share/pi_events "
-            "--left /dev/video0 --right /dev/video1 --preview-fps 15\n"
-            "  If select() timeout after Ctrl+C:\n"
-            "    sudo fuser -k /dev/video0 /dev/video1\n"
-            "    # or unplug both cams 5s and replug",
-            file=sys.stderr,
-        )
+        print("  Tip: sudo fuser -k /dev/video0 /dev/video2  then  --left 0 --right 2", file=sys.stderr)
         return 1
     if isinstance(cam_l, int) and isinstance(cam_r, int):
         plane.save_cameras(cam_l, cam_r)
 
-    # Light fix: camera AE on + gentle gain if NOIR frames are crushed dark
-    # (never block startup if AE ioctls misbehave)
     try:
-        print(f"  Exposure L: {prefer_camera_auto_exposure(cap_l)}")
-        print(f"  Exposure R: {prefer_camera_auto_exposure(cap_r)}")
-        print(f"  {nudge_if_too_dark(cap_l, label='L')}")
-        print(f"  {nudge_if_too_dark(cap_r, label='R')}")
-    except Exception as exc:  # noqa: BLE001
-        print(f"  ! Exposure tweak skipped: {exc}")
+        prefer_camera_auto_exposure(cap_l)
+        prefer_camera_auto_exposure(cap_r)
+    except Exception:
+        pass
 
     motion_l = SkyMotionDetector(
         warmup_frames=settings.motion_warmup_frames,
@@ -226,8 +220,8 @@ def main(argv: list[str] | None = None) -> int:
         max_mask_frac=settings.motion_max_mask_frac,
     )
     hit_need = max(1, int(settings.motion_hit_frames))
-    # One-cam: still a tiny streak so IR flicker alone does not arm REC
-    hit_need_one = max(hit_need + 1, 2)
+    # One-cam: same as both-cam when hit_frames=1 — preroll covers the lead-in
+    hit_need_one = max(1, hit_need)
     motion_hits = 0
     both_hits = 0
     one_hits = 0
@@ -252,8 +246,13 @@ def main(argv: list[str] | None = None) -> int:
     last_detect_check_t = 0.0
     last_status_reason = ""
     last_reason_log_t = 0.0
+    last_status_write_t = 0.0
+    preview_write_n = 0
+    preview_hz_t0 = time.time()
     publish_lock = threading.Lock()
     publish_busy = False
+    preview_lock = threading.Lock()
+    preview_busy = False
     preview_fps = float(np.clip(args.preview_fps, 1.0, 30.0))
     preview_every_s = 1.0 / preview_fps
 
@@ -261,8 +260,8 @@ def main(argv: list[str] | None = None) -> int:
         f"\n  Hawkeye Pi capture\n"
         f"  Cams     L={cam_l}  R={cam_r}  rotate={rotate_deg}\n"
         f"  Saving to {events_dir}\n"
-        f"  LIVE     JPEG preview ~{preview_fps:.0f} fps over share "
-        f"(--preview-fps; 30 is max, often too heavy)\n"
+        f"  LIVE     JPEG preview target {preview_fps:.0f} fps over share "
+        f"(actual ≈ min(target, CIFS write speed); 10 is normal on Wi‑Fi/CIFS)\n"
         f"  Detect   OFF until laptop presses D (writes {pkg.DETECT_ON_NAME})\n"
         f"  Motion every {process_every} frame(s)  "
         f"need both-cams×{hit_need} or one-cam×{hit_need_one}  "
@@ -317,13 +316,119 @@ def main(argv: list[str] | None = None) -> int:
             with publish_lock:
                 publish_busy = False
 
+    # Threaded readers — one stalled V4L2 cam must not block the other
+    reader_l = plane.LatestFrameCam(cap_l, "L", stale_s=1.5)
+    reader_r = plane.LatestFrameCam(cap_r, "R", stale_s=1.5)
+    last_reopen_l_t = 0.0
+    last_reopen_r_t = 0.0
+    reopen_every_s = 3.0
+    stale_logged_l = False
+    stale_logged_r = False
+
+    def _try_reopen(side: str) -> bool:
+        nonlocal last_reopen_l_t, last_reopen_r_t, stale_logged_l, stale_logged_r
+        now_r = time.time()
+        if side == "L":
+            if now_r - last_reopen_l_t < reopen_every_s:
+                return False
+            last_reopen_l_t = now_r
+            spec = cam_l
+            reader = reader_l
+        else:
+            if now_r - last_reopen_r_t < reopen_every_s:
+                return False
+            last_reopen_r_t = now_r
+            spec = cam_r
+            reader = reader_r
+        print(f"  ! {side} camera stalled — reopening {spec!r}…", flush=True)
+        try:
+            # Release first — V4L2 won't open the same node twice, and this
+            # unblocks a hung cap.read() on the reader thread.
+            reader.drop_capture()
+            time.sleep(0.35)
+            new_cap = plane.open_one_camera(spec)
+            try:
+                prefer_camera_auto_exposure(new_cap)
+            except Exception:
+                pass
+            reader.replace_capture(new_cap)
+            if side == "L":
+                stale_logged_l = False
+            else:
+                stale_logged_r = False
+            print(f"  ✓ {side} camera reopened", flush=True)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            print(f"  ✗ {side} reopen failed: {exc}", file=sys.stderr, flush=True)
+            return False
+
+    print("  Waiting for first frames from both cameras…", flush=True)
+    warm_deadline = time.time() + 4.0
+    while time.time() < warm_deadline:
+        ok_l0, _ = reader_l.read(retries=1)
+        ok_r0, _ = reader_r.read(retries=1)
+        if ok_l0 and ok_r0:
+            print("  ✓ Both cameras delivering frames", flush=True)
+            break
+        time.sleep(0.05)
+    else:
+        print(
+            "  ! One camera slow to start — continuing "
+            f"(L={'ok' if reader_l.read(1)[0] else 'wait'} "
+            f"R={'ok' if reader_r.read(1)[0] else 'wait'})",
+            flush=True,
+        )
+
     try:
         while True:
-            ok_l, raw_l = plane.read_cam(cap_l)
-            ok_r, raw_r = plane.read_cam(cap_r)
-            if not ok_l or raw_l is None or not ok_r or raw_r is None:
-                time.sleep(0.02)
+            ok_l, raw_l = reader_l.read(retries=1)
+            ok_r, raw_r = reader_r.read(retries=1)
+            if raw_l is None and raw_r is None:
+                time.sleep(0.05)
                 continue
+            # Dead / stalled side → black stand-in (do NOT keep painting the last live frame)
+            # Warmup: missing first frames is normal — only reopen after is_stale().
+            if (not ok_l or raw_l is None) and reader_l.is_stale():
+                if ok_r and raw_r is not None:
+                    raw_l = np.zeros_like(raw_r)
+                elif raw_l is None:
+                    raw_l = np.zeros((480, 640, 3), dtype=np.uint8)
+                if not stale_logged_l:
+                    print(
+                        f"  ! LEFT feed stale ({reader_l.stats()}) — "
+                        "showing black until reopen",
+                        flush=True,
+                    )
+                    stale_logged_l = True
+                _try_reopen("L")
+            elif not ok_l or raw_l is None:
+                # Still warming up — hold last/black without reopen spam
+                if raw_l is None:
+                    raw_l = (
+                        np.zeros_like(raw_r) if raw_r is not None
+                        else np.zeros((480, 640, 3), dtype=np.uint8)
+                    )
+            if (not ok_r or raw_r is None) and reader_r.is_stale():
+                if ok_l and raw_l is not None and raw_l.mean() > 1:
+                    raw_r = np.zeros_like(raw_l)
+                elif raw_r is None:
+                    raw_r = np.zeros_like(raw_l) if raw_l is not None else np.zeros(
+                        (480, 640, 3), dtype=np.uint8,
+                    )
+                if not stale_logged_r:
+                    print(
+                        f"  ! RIGHT feed stale ({reader_r.stats()}) — "
+                        "showing black until reopen",
+                        flush=True,
+                    )
+                    stale_logged_r = True
+                _try_reopen("R")
+            elif not ok_r or raw_r is None:
+                if raw_r is None:
+                    raw_r = (
+                        np.zeros_like(raw_l) if raw_l is not None
+                        else np.zeros((480, 640, 3), dtype=np.uint8)
+                    )
 
             now = time.time()
             dt = max(1e-3, now - t_prev)
@@ -334,11 +439,18 @@ def main(argv: list[str] | None = None) -> int:
                 preroll_l = deque(preroll_l, maxlen=preroll_n)
                 preroll_r = deque(preroll_r, maxlen=preroll_n)
 
-            preroll_l.append(raw_l.copy())
-            preroll_r.append(raw_r.copy())
+            # raw_* from LatestFrameCam.read() are already copies — don't copy again
+            if not recording:
+                preroll_l.append(raw_l)
+                preroll_r.append(raw_r)
 
-            view_l = plane.orient_frame(raw_l, rotate_deg)
-            view_r = plane.orient_frame(raw_r, rotate_deg)
+            # REC hot path: skip 90° rotate on the capture thread (biggest hitch).
+            # Orient only when we actually write a LIVE JPEG (async).
+            if recording:
+                view_l = view_r = None
+            else:
+                view_l = plane.orient_frame(raw_l, rotate_deg)
+                view_r = plane.orient_frame(raw_r, rotate_deg)
 
             # Refresh detect arm from laptop (~4 Hz) — D toggles DETECT_ON file
             if args.force_detect:
@@ -383,13 +495,19 @@ def main(argv: list[str] | None = None) -> int:
             elif recording:
                 status_reason = "recording"
                 status_note = "Recording motion clip…"
-            if detect_armed and frame_i % process_every == 0:
-                scale = float(settings.motion_scale)
-                if scale < 0.99:
-                    small_l = cv2.resize(view_l, None, fx=scale, fy=scale)
-                    small_r = cv2.resize(view_r, None, fx=scale, fy=scale)
+            # REC: motion on tiny RAW every 3rd frame (no rotate). Idle: normal path.
+            motion_stride = 3 if recording else process_every
+            if detect_armed and frame_i % motion_stride == 0:
+                if recording:
+                    small_l = cv2.resize(raw_l, (160, 120), interpolation=cv2.INTER_AREA)
+                    small_r = cv2.resize(raw_r, (160, 120), interpolation=cv2.INTER_AREA)
                 else:
-                    small_l, small_r = view_l, view_r
+                    scale = float(settings.motion_scale)
+                    if scale < 0.99:
+                        small_l = cv2.resize(view_l, None, fx=scale, fy=scale)
+                        small_r = cv2.resize(view_r, None, fx=scale, fy=scale)
+                    else:
+                        small_l, small_r = view_l, view_r
                 res_l = motion_l.process(small_l)
                 res_r = motion_r.process(small_r)
                 # Ignore whole-frame shake (camera nudge) and tiny speckles
@@ -460,14 +578,23 @@ def main(argv: list[str] | None = None) -> int:
             elif status_reason != last_status_reason:
                 last_status_reason = status_reason
 
-            # LIVE JPEG stream (rate from --preview-fps). Same on/off detect.
-            # Keep preview tall enough that the laptop UI stays sharp (avoid 240→upscale mush).
+            # LIVE JPEG stream. --preview-fps is a target; CIFS write time caps actual Hz.
+            # Higher targets use smaller/cheaper JPEGs so more frames fit per second.
             if recording:
+                preview_h, preview_q = 320, 40
+            elif preview_fps >= 18:
                 preview_h, preview_q = 360, 45
-            elif preview_fps >= 20:
-                preview_h, preview_q = 420, 60
             else:
                 preview_h, preview_q = 480, 70
+            if not ok_l and ok_r:
+                status_reason = "cam_l_stale"
+                status_note = "LEFT camera stalled — reopening (right still live)"
+            elif not ok_r and ok_l:
+                status_reason = "cam_r_stale"
+                status_note = "RIGHT camera stalled — reopening (left still live)"
+            elif not ok_l and not ok_r:
+                status_reason = "cams_stale"
+                status_note = "Both cameras stalled — reopening"
             live_status = {
                 "detect": detect_armed,
                 "motion": live_motion,
@@ -478,53 +605,128 @@ def main(argv: list[str] | None = None) -> int:
                 "hit_r": bool(hit_r),
                 "reason": status_reason,
                 "note": status_note,
+                "ok_l": bool(ok_l),
+                "ok_r": bool(ok_r),
             }
-            if now - last_preview_t >= preview_every_s:
+            # Capture first: LIVE JPEG is async + throttled during motion/REC.
+            # Stopping JPEG entirely during REC made the laptop look frozen.
+            preview_gap = preview_every_s
+            if recording:
+                preview_gap = max(preview_every_s, 0.35)  # ~3 Hz LIVE while REC
+            elif live_motion:
+                preview_gap = max(preview_every_s, 0.2)
+            status_gap = 1.0 if (recording or live_motion) else 0.25
+            want_status = (now - last_status_write_t) >= status_gap
+
+            def _status_async(payload: dict) -> None:
+                nonlocal last_status_write_t
                 try:
-                    pkg.write_live_preview(
-                        events_dir, view_l, view_r,
-                        max_h=preview_h, quality=preview_q, write_meta=False,
-                        status=live_status,
+                    pkg.write_live_status(
+                        events_dir,
+                        detect=bool(payload.get("detect")),
+                        motion=bool(payload.get("motion")),
+                        recording=bool(payload.get("recording")),
+                        hits=int(payload.get("hits") or 0),
+                        need=int(payload.get("need") or 0),
+                        hit_l=bool(payload.get("hit_l")),
+                        hit_r=bool(payload.get("hit_r")),
+                        reason=str(payload.get("reason") or ""),
+                        note=str(payload.get("note") or ""),
                     )
-                    last_preview_t = now
-                    if not preview_logged:
-                        pl = events_dir / pkg.PREVIEW_LEFT
-                        pr = events_dir / pkg.PREVIEW_RIGHT
-                        print(
-                            "  ✓ Live preview writing → shared folder "
-                            f"(~{1.0 / preview_every_s:.0f} fps)  "
-                            f"{pl.name}={pl.stat().st_size}B  {pr.name}={pr.stat().st_size}B"
-                        )
-                        preview_logged = True
-                except Exception as exc:  # noqa: BLE001
-                    # Always show the first failures — silent CIFS denials look like “no LIVE”
-                    if (not preview_logged) or frame_i % 60 == 0:
-                        print(f"  ✗ preview write failed: {exc}", file=sys.stderr)
-                        print(
-                            f"     Tried {events_dir} — on Pi run: "
-                            f"echo test > {events_dir}/write_test.txt",
-                            file=sys.stderr,
-                        )
-            elif live_motion or recording or status_reason in (
-                "one_cam", "shake", "cooldown", "hang",
-            ):
-                # Keep MOTION/REC / reason fresh even between JPEG ticks
-                pkg.write_live_status(
-                    events_dir,
-                    detect=detect_armed,
-                    motion=live_motion,
-                    recording=bool(recording),
-                    hits=int(motion_hits),
-                    need=int(status_need),
-                    hit_l=bool(hit_l),
-                    hit_r=bool(hit_r),
-                    reason=status_reason,
-                    note=status_note,
-                )
+                    last_status_write_t = time.time()
+                except Exception:
+                    pass
+
+            if now - last_preview_t >= preview_gap:
+                last_preview_t = now
+                with preview_lock:
+                    busy = preview_busy
+                    if not busy:
+                        preview_busy = True
+                if not busy:
+                    # Orient off the capture thread during REC
+                    if view_l is not None and view_r is not None:
+                        fl, fr = view_l, view_r
+                        need_orient = False
+                    else:
+                        fl, fr = raw_l, raw_r
+                        need_orient = True
+                    st = dict(live_status) if want_status else None
+                    ph, pq = preview_h, preview_q
+                    rot = rotate_deg
+
+                    def _preview_async(
+                        a: np.ndarray = fl,
+                        b: np.ndarray = fr,
+                        status: dict | None = st,
+                        max_h: int = ph,
+                        quality: int = pq,
+                        do_orient: bool = need_orient,
+                        rot_deg: int = rot,
+                    ) -> None:
+                        nonlocal preview_busy, preview_logged
+                        nonlocal preview_write_n, preview_hz_t0, last_status_write_t
+                        try:
+                            if do_orient:
+                                a = plane.orient_frame(a, rot_deg)
+                                b = plane.orient_frame(b, rot_deg)
+                            t_w0 = time.time()
+                            pkg.write_live_preview(
+                                events_dir, a, b,
+                                max_h=max_h, quality=quality, write_meta=False,
+                                status=status,
+                                fast=True,
+                            )
+                            write_ms = (time.time() - t_w0) * 1000.0
+                            if status is not None:
+                                last_status_write_t = time.time()
+                            preview_write_n += 1
+                            if not preview_logged:
+                                pl = events_dir / pkg.PREVIEW_LEFT
+                                pr = events_dir / pkg.PREVIEW_RIGHT
+                                print(
+                                    "  ✓ Live preview writing → shared folder "
+                                    f"(target {preview_fps:.0f} fps, "
+                                    f"first write {write_ms:.0f}ms, async)  "
+                                    f"{pl.name}={pl.stat().st_size}B  "
+                                    f"{pr.name}={pr.stat().st_size}B"
+                                )
+                                preview_logged = True
+                                preview_hz_t0 = time.time()
+                                preview_write_n = 0
+                            elif time.time() - preview_hz_t0 >= 5.0:
+                                dt = max(1e-3, time.time() - preview_hz_t0)
+                                print(
+                                    f"  · LIVE preview actual "
+                                    f"{preview_write_n / dt:.1f} fps  "
+                                    f"(target {preview_fps:.0f}, "
+                                    f"last write {write_ms:.0f}ms)"
+                                )
+                                preview_hz_t0 = time.time()
+                                preview_write_n = 0
+                        except Exception as exc:  # noqa: BLE001
+                            if (not preview_logged) or frame_i % 60 == 0:
+                                print(
+                                    f"  ✗ preview write failed: {exc}",
+                                    file=sys.stderr,
+                                )
+                        finally:
+                            with preview_lock:
+                                preview_busy = False
+
+                    threading.Thread(
+                        target=_preview_async, daemon=True,
+                    ).start()
+            elif want_status:
+                threading.Thread(
+                    target=_status_async, args=(dict(live_status),),
+                    daemon=True,
+                ).start()
+                last_status_write_t = now
 
             if detect_armed and recording:
-                rec_l.append(raw_l.copy())
-                rec_r.append(raw_r.copy())
+                rec_l.append(raw_l)
+                rec_r.append(raw_r)
                 if motion:
                     last_motion_t = now
                 elapsed = now - rec_started
@@ -562,26 +764,39 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"  Discarded short motion ({n} frames)")
             elif detect_armed and not recording:
                 if motion and now >= cooldown_until:
-                    recording = True
-                    rec_started = now
-                    last_motion_t = now
-                    how = (
-                        f"both-cams×{hit_need}"
-                        if both_hits >= hit_need
-                        else f"one-cam×{hit_need_one}"
-                    )
-                    motion_hits = both_hits = one_hits = 0
-                    rec_l = list(preroll_l)
-                    rec_r = list(preroll_r)
-                    print(
-                        f"  * Motion -> REC  "
-                        f"(pre-roll {len(rec_l)} frames, {how})"
-                    )
+                    if not ok_l or not ok_r:
+                        # Don't publish half-dead clips (frozen/black side kills stereo)
+                        motion_hits = both_hits = one_hits = 0
+                        if frame_i % 45 == 0:
+                            print(
+                                "  · Motion ignored — waiting for both cameras live "
+                                f"(L={'ok' if ok_l else 'STALE'} "
+                                f"R={'ok' if ok_r else 'STALE'})",
+                                flush=True,
+                            )
+                    else:
+                        recording = True
+                        rec_started = now
+                        last_motion_t = now
+                        how = (
+                            f"both-cams×{hit_need}"
+                            if both_hits >= hit_need
+                            else f"one-cam×{hit_need_one}"
+                        )
+                        motion_hits = both_hits = one_hits = 0
+                        rec_l = list(preroll_l)
+                        rec_r = list(preroll_r)
+                        print(
+                            f"  * Motion -> REC  "
+                            f"(pre-roll {len(rec_l)} frames, {how})"
+                        )
 
             if args.preview:
+                show_l = view_l if view_l is not None else plane.orient_frame(raw_l, rotate_deg)
+                show_r = view_r if view_r is not None else plane.orient_frame(raw_r, rotate_deg)
                 panel = np.hstack([
-                    plane.fit_height(view_l, 480),
-                    plane.fit_height(view_r, 480),
+                    plane.fit_height(show_l, 480),
+                    plane.fit_height(show_r, 480),
                 ])
                 if not detect_armed:
                     status = "LIVE-ONLY"
@@ -610,8 +825,14 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\n  Stopped.")
     finally:
-        cap_l.release()
-        cap_r.release()
+        try:
+            reader_l.release()
+        except Exception:
+            pass
+        try:
+            reader_r.release()
+        except Exception:
+            pass
         if args.preview:
             cv2.destroyAllWindows()
 

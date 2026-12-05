@@ -322,6 +322,11 @@ def should_open_instant_replay(result) -> bool:
     return bool(event_ball_evidence(result))
 
 
+# Rebuilt only when clip size / align changes — stamping every replay frame
+# used to rebuild the full plane and made Call play at ~1 fps.
+_REPLAY_OV_CACHE: dict = {"key": None, "l": None, "r": None}
+
+
 def stamp_replay_planes(
     img_l: np.ndarray,
     img_r: np.ndarray,
@@ -337,52 +342,71 @@ def stamp_replay_planes(
     clicks: plane.ClickState,
 ) -> None:
     """
-    Draw goal plane (posts + crossbar + grid) onto both replay frames.
+    Draw goal plane (posts + mouth sheet) onto both replay frames.
 
-    Always draws world posts; pins through Align clicks when present so the
-    plane is readable during instant replay.
-
+    Overlays are cached by frame size + align snaps so replay stays real-time.
     Never raises — a bad overlay must not block the Call / replay window.
     """
     try:
-        half = float(baseline) / 2.0
-        vp_l = plane.resolve_post_vp(Po1, clicks.far_l, clicks.near_l)
-        vp_r = plane.resolve_post_vp(Po2, clicks.far_r, clicks.near_r)
-
-        pin_l = pin_xl = pin2_l = pin2_xl = None
-        pin_r = pin_xr = pin2_r = pin2_xr = None
-        if len(clicks.far_l) >= 2:
-            pin_l, pin_xl = pin_from_clicks(
-                Po1, clicks.far_l, baseline, extend_up, +half,
-            )
-        if len(clicks.near_l) >= 2:
-            pin2_l, pin2_xl = pin_from_clicks(
-                Po1, clicks.near_l, baseline, extend_up, -half,
-            )
-        if len(clicks.far_r) >= 2:
-            pin_r, pin_xr = pin_from_clicks(
-                Po2, clicks.far_r, baseline, extend_up, -half,
-            )
-        if len(clicks.near_r) >= 2:
-            pin2_r, pin2_xr = pin_from_clicks(
-                Po2, clicks.near_r, baseline, extend_up, +half,
-            )
-
-        ov_l = plane.build_plane_overlay(
-            img_l.shape[:2], Po1, baseline, extend_up,
-            pos_ol, pos_or, "L", affine=snap_l,
-            posts_only=False, compact=False,
-            pin_uv=pin_l, pin_post_x=pin_xl, pin_vp=vp_l,
-            pin2_uv=pin2_l, pin2_post_x=pin2_xl,
+        hl, wl = img_l.shape[:2]
+        hr, wr = img_r.shape[:2]
+        key = (
+            hl, wl, hr, wr,
+            round(float(baseline), 4),
+            round(float(extend_up), 4),
+            None if snap_l is None else id(snap_l),
+            None if snap_r is None else id(snap_r),
+            len(clicks.far_l), len(clicks.near_l),
+            len(clicks.far_r), len(clicks.near_r),
         )
-        ov_r = plane.build_plane_overlay(
-            img_r.shape[:2], Po2, baseline, extend_up,
-            pos_ol, pos_or, "R", affine=snap_r,
-            posts_only=False, compact=False,
-            pin_uv=pin_r, pin_post_x=pin_xr, pin_vp=vp_r,
-            pin2_uv=pin2_r, pin2_post_x=pin2_xr,
-        )
-        plane.stamp_plane_overlay(img_l, ov_l)
-        plane.stamp_plane_overlay(img_r, ov_r)
+        if (
+            _REPLAY_OV_CACHE.get("key") != key
+            or _REPLAY_OV_CACHE.get("l") is None
+            or _REPLAY_OV_CACHE.get("r") is None
+        ):
+            half = float(baseline) / 2.0
+            vp_l = plane.resolve_post_vp(Po1, clicks.far_l, clicks.near_l)
+            vp_r = plane.resolve_post_vp(Po2, clicks.far_r, clicks.near_r)
+
+            pin_l = pin_xl = pin2_l = pin2_xl = None
+            pin_r = pin_xr = pin2_r = pin2_xr = None
+            if len(clicks.far_l) >= 2:
+                pin_l, pin_xl = pin_from_clicks(
+                    Po1, clicks.far_l, baseline, extend_up, +half,
+                )
+            if len(clicks.near_l) >= 2:
+                pin2_l, pin2_xl = pin_from_clicks(
+                    Po1, clicks.near_l, baseline, extend_up, -half,
+                )
+            if len(clicks.far_r) >= 2:
+                pin_r, pin_xr = pin_from_clicks(
+                    Po2, clicks.far_r, baseline, extend_up, -half,
+                )
+            if len(clicks.near_r) >= 2:
+                pin2_r, pin2_xr = pin_from_clicks(
+                    Po2, clicks.near_r, baseline, extend_up, +half,
+                )
+
+            ov_l = plane.build_plane_overlay(
+                (hl, wl), Po1, baseline, extend_up,
+                pos_ol, pos_or, "L", affine=snap_l,
+                posts_only=False, compact=True,
+                pin_uv=pin_l, pin_post_x=pin_xl, pin_vp=vp_l,
+                pin2_uv=pin2_l, pin2_post_x=pin2_xl,
+            )
+            ov_r = plane.build_plane_overlay(
+                (hr, wr), Po2, baseline, extend_up,
+                pos_ol, pos_or, "R", affine=snap_r,
+                posts_only=False, compact=True,
+                pin_uv=pin_r, pin_post_x=pin_xr, pin_vp=vp_r,
+                pin2_uv=pin2_r, pin2_post_x=pin2_xr,
+            )
+            _REPLAY_OV_CACHE["key"] = key
+            _REPLAY_OV_CACHE["l"] = ov_l
+            _REPLAY_OV_CACHE["r"] = ov_r
+
+        # Hard stamp — soft alpha over the full frame was killing replay fps
+        plane.stamp_plane_overlay(img_l, _REPLAY_OV_CACHE["l"], soft=False)
+        plane.stamp_plane_overlay(img_r, _REPLAY_OV_CACHE["r"], soft=False)
     except Exception as exc:  # noqa: BLE001
         print(f"  ! Replay plane stamp skipped: {exc}")

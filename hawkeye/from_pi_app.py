@@ -406,10 +406,19 @@ def run_from_pi(
                 f"  * DECISION  {copy.short}  - Instant replay  "
                 f"({len(result.frames_l)} frames, {evidence})  [{result.message}]"
             )
-            _flash(
-                f"{copy.short} — Space pause · S slow · R restart · Enter close",
-                4.0,
+            qn = pkg.count_ready(
+                events_dir, min_mtime=accept_clips_after or None,
             )
+            if qn > 0:
+                _flash(
+                    f"{copy.short} — {qn} more waiting · Enter for next",
+                    4.0,
+                )
+            else:
+                _flash(
+                    f"{copy.short} — Space pause · S slow · Enter close",
+                    4.0,
+                )
             # Open Call immediately with frame 0 (don't wait a loop tick)
             try:
                 fl = result.frames_l[0].copy()
@@ -442,11 +451,16 @@ def run_from_pi(
                     playing=True,
                     slow=False,
                     now=time.time(),
+                    queue_waiting=qn,
                 )
                 if shell is not None:
                     shell.set_call_frame(canvas)
                     shell.show_call(
-                        copy.short, copy.meaning, color=copy.color, replay=True,
+                        copy.short,
+                        copy.meaning,
+                        color=copy.color,
+                        replay=True,
+                        queue_waiting=qn,
                     )
             except Exception as exc:  # noqa: BLE001
                 print(f"  ! Could not open Call window for replay: {exc}")
@@ -457,17 +471,24 @@ def run_from_pi(
             f"  * DECISION  {copy.short}  - no replay  ({why})  "
             f"[{result.message}]"
         )
-        _flash(f"{copy.short} — {why}", 4.0)
+        qn = pkg.count_ready(
+            events_dir, min_mtime=accept_clips_after or None,
+        )
+        if qn > 0:
+            _flash(f"{copy.short} — {why}  ·  {qn} more waiting", 3.5)
+        else:
+            _flash(f"{copy.short} — {why}", 4.0)
         enter_wait()
 
     def enter_wait() -> None:
-        nonlocal mode, phase, processing, current_pkg
+        nonlocal mode, phase, processing, current_pkg, last_poll_t
         mode = Mode.PLAY
         phase = FromPiPhase.WAIT
         processing = False
         current_pkg = None
         close_align_caps()
         close_call_window()
+        last_poll_t = 0.0  # claim next queued clip on the next loop
         print("  -> LIVE watch  (waiting for next Pi clip)")
 
     # Last good preview (keeps UI stable if one JPEG read fails)
@@ -479,6 +500,9 @@ def run_from_pi(
     preview_miss_since = 0.0
     preview_hz = 0.0
     preview_last_mt = 0.0
+    last_status_read_t = 0.0
+    # LIVE plane overlays — rebuild only when size/align changes (was every frame)
+    live_ov_cache: dict = {"key": None, "l": None, "r": None}
     # Detect starts OFF — LIVE only until D arms Pi motion + laptop YOLO
     detect_armed = False
     pkg.set_detect_armed(events_dir, False)
@@ -487,6 +511,10 @@ def run_from_pi(
     motion_hold_until = 0.0
     last_poll_t = 0.0
     poll_every_s = 0.45
+    # READY clips waiting (not yet claimed) — refreshed slowly (CIFS list)
+    queue_waiting = 0
+    last_queue_t = 0.0
+    queue_every_s = 1.0
     # After Enter: show LIVE first; ignore backlog clips from earlier sessions
     accept_clips_after = 0.0
     live_grace_until = 0.0
@@ -578,6 +606,16 @@ def run_from_pi(
                     print("     A = re-line posts anytime   |   D = detect shots")
                 continue
 
+            # Queue depth for HUD (throttled — CIFS list is costly)
+            if detect_armed and now - last_queue_t >= queue_every_s:
+                last_queue_t = now
+                try:
+                    queue_waiting = pkg.count_ready(
+                        events_dir, min_mtime=accept_clips_after or None,
+                    )
+                except OSError:
+                    pass
+
             # Poll shared folder only when detect is armed (throttled — CIFS list is costly)
             if (
                 detect_armed
@@ -594,7 +632,20 @@ def run_from_pi(
                 )
                 if nxt is not None:
                     current_pkg = nxt
+                    try:
+                        queue_waiting = pkg.count_ready(
+                            events_dir, min_mtime=accept_clips_after or None,
+                        )
+                    except OSError:
+                        queue_waiting = max(0, queue_waiting - 1)
+                    last_queue_t = now
                     print(f"  ◆ New clip from Pi  {nxt.event_id}")
+                    if queue_waiting > 0:
+                        print(f"     ({queue_waiting} more still queued)")
+                        _flash(
+                            f"Opening clip — {queue_waiting} more in queue",
+                            2.2,
+                        )
                     if not aligned:
                         # Only open mp4s on the UI thread when Align needs scrub frames
                         if open_align_from_pkg(nxt):
@@ -677,10 +728,16 @@ def run_from_pi(
             call_l = call_r = None  # optional second-window content
             pulse = 0.55 + 0.45 * abs((now * 2.0) % 2.0 - 1.0)
 
-            prev_mt = preview_decode.get("mt_l")
-            preview = pkg.read_live_preview(
-                events_dir, max_age_s=8.0, cache=preview_decode,
+            # During Call replay, don't thrash CIFS — that made replay ~3 fps
+            call_focus = phase in (
+                FromPiPhase.REPLAY, FromPiPhase.RESULT, FromPiPhase.PROCESS,
             )
+            prev_mt = preview_decode.get("mt_l")
+            preview = None
+            if (not call_focus) or (now - preview_last_mt >= 0.5) or not preview_ok:
+                preview = pkg.read_live_preview(
+                    events_dir, max_age_s=8.0, cache=preview_decode,
+                )
             if preview is not None:
                 preview_cache_l, preview_cache_r = preview[0], preview[1]
                 mt_now = float(preview_decode.get("mt_l") or 0.0)
@@ -731,24 +788,30 @@ def run_from_pi(
                         preview_lost_logged = True
                     preview_ok = False
 
-            # Pi motion/REC flag (preview_status.json) — hold briefly so the UI doesn't flicker
-            live_st = pkg.read_live_status(events_dir, max_age_s=2.5)
+            # Pi motion/REC flag — throttle CIFS reads (every-frame was a hitch)
             live_note = ""
             live_reason = ""
-            if live_st is not None:
-                live_recording = bool(live_st.get("recording"))
-                live_note = str(live_st.get("note") or "").strip()
-                live_reason = str(live_st.get("reason") or "").strip()
-                if live_st.get("motion") or live_recording or live_reason in (
-                    "one_cam", "shake", "cooldown", "both",
-                ):
-                    motion_hold_until = now + 0.55
+            if now - last_status_read_t >= 0.2:
+                last_status_read_t = now
+                live_st = pkg.read_live_status(events_dir, max_age_s=2.5)
+                if live_st is not None:
+                    live_recording = bool(live_st.get("recording"))
+                    live_note = str(live_st.get("note") or "").strip()
+                    live_reason = str(live_st.get("reason") or "").strip()
+                    if live_st.get("motion") or live_recording or live_reason in (
+                        "one_cam", "shake", "cooldown", "both",
+                    ):
+                        motion_hold_until = now + 0.55
+                    live_motion_on = bool(
+                        detect_armed and (now < motion_hold_until or live_recording)
+                    )
+                else:
+                    live_recording = False
+                    live_motion_on = bool(detect_armed and now < motion_hold_until)
+            else:
                 live_motion_on = bool(
                     detect_armed and (now < motion_hold_until or live_recording)
                 )
-            else:
-                live_recording = False
-                live_motion_on = bool(detect_armed and now < motion_hold_until)
 
             def _live_pair() -> tuple[np.ndarray, np.ndarray]:
                 if preview_cache_l is not None and preview_cache_r is not None:
@@ -758,6 +821,15 @@ def run_from_pi(
                     plane.draw_camera_hud(b, "R", event_rotate, show_north=False)
                     if live_recording:
                         badge = "REC"
+                        badge_col = ui.WIDE
+                    elif live_reason == "cam_l_stale":
+                        badge = "LEFT STALLED"
+                        badge_col = ui.WIDE
+                    elif live_reason == "cam_r_stale":
+                        badge = "RIGHT STALLED"
+                        badge_col = ui.WIDE
+                    elif live_reason == "cams_stale":
+                        badge = "CAMS STALLED"
                         badge_col = ui.WIDE
                     elif live_reason == "one_cam":
                         badge = "1-CAM MOTION"
@@ -788,50 +860,90 @@ def run_from_pi(
                             else "NO LIVE FEED"
                         )
                         badge_col = ui.ACCENT if preview_ok else ui.WARN
-                    ui.draw_live_badge(a, badge, badge_col, pulse=pulse)
-                    if live_motion_on or live_recording or live_reason in (
-                        "one_cam", "shake", "cooldown", "hang",
-                    ):
-                        ui.draw_live_badge(b, badge, badge_col, pulse=pulse)
-                    # Posts overlay whenever Align is locked (both uprights via clicks)
+                    # Per-side stall: mark the dead camera clearly
+                    if live_reason == "cam_l_stale":
+                        ui.draw_live_badge(a, "LEFT STALLED", ui.WIDE, pulse=pulse)
+                        ui.draw_live_badge(b, badge if badge != "LEFT STALLED" else "LIVE", ui.PLAY, pulse=pulse)
+                    elif live_reason == "cam_r_stale":
+                        ui.draw_live_badge(a, badge if badge != "RIGHT STALLED" else "LIVE", ui.PLAY, pulse=pulse)
+                        ui.draw_live_badge(b, "RIGHT STALLED", ui.WIDE, pulse=pulse)
+                    else:
+                        ui.draw_live_badge(a, badge, badge_col, pulse=pulse)
+                        if live_motion_on or live_recording or live_reason in (
+                            "one_cam", "shake", "cooldown", "hang", "cams_stale",
+                        ):
+                            ui.draw_live_badge(b, badge, badge_col, pulse=pulse)
+                    # Queue is global — show on the right panel so it stays visible
+                    if queue_waiting > 0:
+                        ui.draw_queue_badge(b if b is not None else a, queue_waiting, pulse=pulse)
+                    # Posts overlay when Align is locked — cached (rebuild was ~1–2 fps)
                     if snap_l is not None or snap_r is not None:
-                        half = baseline / 2.0
-                        vp_l = plane.resolve_post_vp(Po1, clicks.far_l, clicks.near_l)
-                        vp_r = plane.resolve_post_vp(Po2, clicks.far_r, clicks.near_r)
-                        if snap_l is not None:
-                            pin_l = pin_xl = pin2_l = pin2_xl = None
-                            if len(clicks.far_l) >= 2:
-                                pin_l, pin_xl = pin_from_clicks(
-                                    Po1, clicks.far_l, baseline, extend_up, +half,
-                                )
-                            if len(clicks.near_l) >= 2:
-                                pin2_l, pin2_xl = pin_from_clicks(
-                                    Po1, clicks.near_l, baseline, extend_up, -half,
-                                )
-                            ov = plane.build_plane_overlay(
-                                a.shape[:2], Po1, baseline, extend_up,
-                                pos_ol, pos_or, "L", affine=snap_l, posts_only=True,
-                                pin_uv=pin_l, pin_post_x=pin_xl, pin_vp=vp_l,
-                                pin2_uv=pin2_l, pin2_post_x=pin2_xl,
+                        ov_key = (
+                            a.shape[0], a.shape[1], b.shape[0], b.shape[1],
+                            round(float(baseline), 4),
+                            None if snap_l is None else id(snap_l),
+                            None if snap_r is None else id(snap_r),
+                            len(clicks.far_l), len(clicks.near_l),
+                            len(clicks.far_r), len(clicks.near_r),
+                        )
+                        if (
+                            live_ov_cache.get("key") != ov_key
+                            or live_ov_cache.get("l") is None
+                            or live_ov_cache.get("r") is None
+                        ):
+                            half = baseline / 2.0
+                            vp_l = plane.resolve_post_vp(
+                                Po1, clicks.far_l, clicks.near_l,
                             )
-                            plane.stamp_plane_overlay(a, ov)
-                        if snap_r is not None:
-                            pin_r = pin_xr = pin2_r = pin2_xr = None
-                            if len(clicks.far_r) >= 2:
-                                pin_r, pin_xr = pin_from_clicks(
-                                    Po2, clicks.far_r, baseline, extend_up, -half,
-                                )
-                            if len(clicks.near_r) >= 2:
-                                pin2_r, pin2_xr = pin_from_clicks(
-                                    Po2, clicks.near_r, baseline, extend_up, +half,
-                                )
-                            ov = plane.build_plane_overlay(
-                                b.shape[:2], Po2, baseline, extend_up,
-                                pos_ol, pos_or, "R", affine=snap_r, posts_only=True,
-                                pin_uv=pin_r, pin_post_x=pin_xr, pin_vp=vp_r,
-                                pin2_uv=pin2_r, pin2_post_x=pin2_xr,
+                            vp_r = plane.resolve_post_vp(
+                                Po2, clicks.far_r, clicks.near_r,
                             )
-                            plane.stamp_plane_overlay(b, ov)
+                            ov_l = ov_r = None
+                            if snap_l is not None:
+                                pin_l = pin_xl = pin2_l = pin2_xl = None
+                                if len(clicks.far_l) >= 2:
+                                    pin_l, pin_xl = pin_from_clicks(
+                                        Po1, clicks.far_l, baseline, extend_up, +half,
+                                    )
+                                if len(clicks.near_l) >= 2:
+                                    pin2_l, pin2_xl = pin_from_clicks(
+                                        Po1, clicks.near_l, baseline, extend_up, -half,
+                                    )
+                                ov_l = plane.build_plane_overlay(
+                                    a.shape[:2], Po1, baseline, extend_up,
+                                    pos_ol, pos_or, "L", affine=snap_l,
+                                    posts_only=True,
+                                    pin_uv=pin_l, pin_post_x=pin_xl, pin_vp=vp_l,
+                                    pin2_uv=pin2_l, pin2_post_x=pin2_xl,
+                                )
+                            if snap_r is not None:
+                                pin_r = pin_xr = pin2_r = pin2_xr = None
+                                if len(clicks.far_r) >= 2:
+                                    pin_r, pin_xr = pin_from_clicks(
+                                        Po2, clicks.far_r, baseline, extend_up, -half,
+                                    )
+                                if len(clicks.near_r) >= 2:
+                                    pin2_r, pin2_xr = pin_from_clicks(
+                                        Po2, clicks.near_r, baseline, extend_up, +half,
+                                    )
+                                ov_r = plane.build_plane_overlay(
+                                    b.shape[:2], Po2, baseline, extend_up,
+                                    pos_ol, pos_or, "R", affine=snap_r,
+                                    posts_only=True,
+                                    pin_uv=pin_r, pin_post_x=pin_xr, pin_vp=vp_r,
+                                    pin2_uv=pin2_r, pin2_post_x=pin2_xr,
+                                )
+                            live_ov_cache["key"] = ov_key
+                            live_ov_cache["l"] = ov_l
+                            live_ov_cache["r"] = ov_r
+                        if live_ov_cache.get("l") is not None:
+                            plane.stamp_plane_overlay(
+                                a, live_ov_cache["l"], soft=False,
+                            )
+                        if live_ov_cache.get("r") is not None:
+                            plane.stamp_plane_overlay(
+                                b, live_ov_cache["r"], soft=False,
+                            )
                     return a, b
                 idle_l = np.zeros((540, 720, 3), dtype=np.uint8)
                 idle_r = idle_l.copy()
@@ -852,6 +964,8 @@ def run_from_pi(
                         ((panel.shape[1] - tw) // 2, panel.shape[0] // 2 + 18),
                         0.36, ui.MUTED, 1,
                     )
+                if queue_waiting > 0:
+                    ui.draw_queue_badge(idle_r, queue_waiting, pulse=pulse)
                 return idle_l, idle_r
 
             # Main window: Align (LIVE or clip) OR always-on LIVE feed
@@ -933,6 +1047,12 @@ def run_from_pi(
                     ui.draw_calib_coach(disp_l, disp_r, calib, now, toast="")
                 else:
                     disp_l, disp_r = _live_pair()
+            elif phase in (FromPiPhase.REPLAY, FromPiPhase.RESULT):
+                # Keep last LIVE freeze — full _live_pair() here made Call ~3 fps
+                if preview_cache_l is not None and preview_cache_r is not None:
+                    disp_l, disp_r = preview_cache_l, preview_cache_r
+                else:
+                    disp_l, disp_r = _live_pair()
             else:
                 disp_l, disp_r = _live_pair()
                 if now < toast_until and toast:
@@ -942,20 +1062,34 @@ def run_from_pi(
             # Call popup window: analyze / replay / result (does NOT replace LIVE)
             if phase == FromPiPhase.PROCESS and processing and current_pkg is not None:
                 elapsed = time.time() - process_t0
-                call_l, call_r = _live_pair()
+                # Reuse frozen LIVE pair — don't rebuild HUD/plane for Call spinner
+                if disp_l is not None and disp_r is not None:
+                    call_l, call_r = disp_l, disp_r
+                else:
+                    call_l, call_r = _live_pair()
                 call_combo = plane.side_by_side_full(call_l, call_r)[0]
+                check_lines = [
+                    current_pkg.event_id,
+                    f"Elapsed {elapsed:.0f}s  -  often 20-90s on this laptop",
+                    "Main window keeps the live cameras",
+                ]
+                if queue_waiting > 0:
+                    check_lines.append(
+                        f"{queue_waiting} more clip"
+                        f"{'s' if queue_waiting != 1 else ''} waiting after this"
+                    )
+                else:
+                    check_lines.append(
+                        "This window will show GOAL / WIDE / NO DEPTH / ..."
+                    )
                 ui.draw_decision_popup(
                     call_combo,
                     "CHECKING SHOT",
                     "Looking for the ball in both cameras",
                     ui.WARN,
                     now,
-                    lines=[
-                        current_pkg.event_id,
-                        f"Elapsed {elapsed:.0f}s  -  often 20-90s on this laptop",
-                        "Main window keeps the live cameras",
-                        "This window will show GOAL / WIDE / NO DEPTH / ...",
-                    ],
+                    lines=check_lines,
+                    queue_waiting=queue_waiting,
                     footer="Not frozen - please wait for the call",
                 )
                 call_l = call_combo  # single canvas shown in call window
@@ -971,14 +1105,29 @@ def run_from_pi(
                 if n < 1:
                     enter_wait()
                     continue
+                # Catch up by wall clock so a slow UI tick still plays at clip rate
+                clip_fps = float(getattr(last_event, "clip_fps", 0) or 0) or 15.0
+                clip_fps = float(np.clip(clip_fps, 8.0, 60.0))
+                step_s = (1.0 / clip_fps) / max(0.15, float(replay_speed))
+                if replay_auto:
+                    elapsed = now - replay_last_advance
+                    steps = int(elapsed / step_s) if step_s > 1e-6 else 1
+                    if steps > 0:
+                        replay_idx = min(n - 1, replay_idx + steps)
+                        replay_last_advance += steps * step_s
+                        if replay_idx >= n - 1:
+                            replay_auto = False
+                            replay_idx = n - 1
                 replay_idx = int(np.clip(replay_idx, 0, n - 1))
                 call_l = last_event.frames_l[replay_idx].copy()
                 call_r = last_event.frames_r[replay_idx].copy()
-                # Projections must match clip size (may differ from live preview)
                 hl, wl = call_l.shape[:2]
                 hr, wr = call_r.shape[:2]
-                _p1, _p2, Po1, Po2, focal_px, focal_r = build_projs(wl, hl, wr, hr)
-                img_w, img_h = wl, hl
+                if (img_w, img_h) != (wl, hl):
+                    _p1, _p2, Po1, Po2, focal_px, focal_r = build_projs(
+                        wl, hl, wr, hr,
+                    )
+                    img_w, img_h = wl, hl
                 stamp_replay_planes(
                     call_l, call_r,
                     Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
@@ -996,16 +1145,6 @@ def run_from_pi(
                 ball_call, banner, color = _call_style(last_event)
                 if last_event.banner == "NO 3D":
                     banner = "NO 3D"
-                # Play at clip capture rate (Pi ~15 fps), not a fixed 25
-                clip_fps = float(getattr(last_event, "clip_fps", 0) or 0) or 15.0
-                clip_fps = float(np.clip(clip_fps, 8.0, 60.0))
-                step_s = (1.0 / clip_fps) / max(0.15, float(replay_speed))
-                if replay_auto and now - replay_last_advance >= step_s:
-                    replay_last_advance = now
-                    if replay_idx < n - 1:
-                        replay_idx += 1
-                    else:
-                        replay_auto = False
 
             elif phase == FromPiPhase.RESULT and last_event is not None:
                 if last_event.frames_l and last_event.frames_r:
@@ -1032,7 +1171,13 @@ def run_from_pi(
                     distance_side = "crossing"
                 if result_until > 0 and now >= result_until:
                     enter_wait()
-                    _flash("Call closed - LIVE continues", 1.5)
+                    if queue_waiting > 0:
+                        _flash(
+                            f"Next clip — {queue_waiting} still waiting",
+                            2.0,
+                        )
+                    else:
+                        _flash("Call closed - LIVE continues", 1.5)
                     continue
 
             if disp_l is None or disp_r is None:
@@ -1074,12 +1219,18 @@ def run_from_pi(
                             playing=replay_auto,
                             slow=replay_speed < 0.75,
                             now=now,
+                            queue_waiting=queue_waiting,
                         )
                     else:
                         eta = (
                             max(0.0, result_until - now)
                             if result_until > now
                             else None
+                        )
+                        foot = (
+                            f"Enter → next ({queue_waiting} waiting)"
+                            if queue_waiting > 0
+                            else "Enter closes"
                         )
                         ui.draw_decision_popup(
                             call_canvas,
@@ -1088,7 +1239,8 @@ def run_from_pi(
                             copy.color,
                             now,
                             lines=ui.call_popup_lines(copy, eta_s=eta),
-                            footer="Enter closes",
+                            footer=foot,
+                            queue_waiting=queue_waiting,
                         )
                     if distance_xyz is not None:
                         ui.draw_distance_chip(
@@ -1120,6 +1272,11 @@ def run_from_pi(
                 result_eta=f"{max(0.0, result_until - now):.1f}s" if result_until > now else "",
                 processing=processing,
             )
+            q_note = (
+                f"  ·  {queue_waiting} waiting"
+                if queue_waiting > 0
+                else ""
+            )
             if phase == FromPiPhase.WAIT:
                 if now < live_grace_until:
                     primary = "Starting live view"
@@ -1130,19 +1287,26 @@ def run_from_pi(
                         else "Waiting for live cameras from the Pi"
                     )
                 elif live_note:
-                    primary = live_note
+                    primary = live_note + q_note
                 elif live_recording:
-                    primary = f"Recording motion clip  ({preview_hz:.0f} Hz)"
+                    primary = f"Recording motion clip  ({preview_hz:.0f} Hz){q_note}"
                 elif live_motion_on:
                     primary = (
                         f"Motion seen — waiting for a solid streak before recording  "
-                        f"({preview_hz:.0f} Hz)"
+                        f"({preview_hz:.0f} Hz){q_note}"
                     )
                 elif detect_armed:
-                    primary = (
-                        f"Watching for shots — motion must become a ball for replay  "
-                        f"({preview_hz:.0f} Hz)"
-                    )
+                    if queue_waiting > 0:
+                        primary = (
+                            f"Queue: {queue_waiting} clip"
+                            f"{'s' if queue_waiting != 1 else ''} waiting — "
+                            f"opening next…  ({preview_hz:.0f} Hz)"
+                        )
+                    else:
+                        primary = (
+                            f"Watching for shots — motion must become a ball for replay  "
+                            f"({preview_hz:.0f} Hz)"
+                        )
                 else:
                     primary = f"View only  ({preview_hz:.0f} Hz)  -  press D to watch for shots"
                 keys = [
@@ -1161,30 +1325,68 @@ def run_from_pi(
                     primary = "LEFT: far then near · then RIGHT: far then near"
                     keys = ["Click", "Z undo", "C restart", "Enter/Esc leave", "Q quit"]
             elif phase == FromPiPhase.PROCESS:
-                primary = "Checking shot in Call window - live view stays here"
+                primary = (
+                    f"Checking shot — {queue_waiting} more queued"
+                    if queue_waiting > 0
+                    else "Checking shot in Call window - live view stays here"
+                )
                 keys = ["Q quit"]
             elif mode == Mode.RESULT:
                 eta = max(0.0, result_until - now) if result_until > now else 0.0
                 copy = _explain(last_event)
-                primary = f"{copy.short}  -  {copy.meaning}  ({eta:.0f}s)"
-                keys = ["Enter close", "I replay", "Q quit"]
+                if queue_waiting > 0:
+                    primary = (
+                        f"{copy.short}  -  {copy.meaning}  ·  "
+                        f"{queue_waiting} more waiting  ({eta:.0f}s)"
+                    )
+                    keys = ["Enter next", "I replay", "Q quit"]
+                else:
+                    primary = f"{copy.short}  -  {copy.meaning}  ({eta:.0f}s)"
+                    keys = ["Enter close", "I replay", "Q quit"]
             elif mode == Mode.REPLAY:
                 nrep = max(len(last_event.frames_l) if last_event else 1, 1)
                 copy = _explain(last_event)
                 state = "PLAY" if replay_auto else "PAUSE"
                 spd = "SLOW" if replay_speed < 0.75 else "1x"
-                primary = f"Replay {state} {spd}  {replay_idx + 1}/{nrep}  -  {copy.short}"
-                keys = [
-                    "Space play/pause", "S slow-mo", "R restart",
-                    "Enter close", "Q quit",
-                ]
-            phase_chip = {
-                FromPiPhase.WAIT: ("WATCHING" if detect_armed else "VIEW ONLY"),
-                FromPiPhase.ALIGN_EVENT: "LINE UP",
-                FromPiPhase.PROCESS: "CHECKING",
-                FromPiPhase.REPLAY: "REPLAY",
-                FromPiPhase.RESULT: "CALL",
-            }.get(phase, phase.name)
+                if queue_waiting > 0:
+                    primary = (
+                        f"Replay {state} {spd}  {replay_idx + 1}/{nrep}  -  "
+                        f"{copy.short}  ·  {queue_waiting} more waiting"
+                    )
+                    keys = [
+                        "Space pause", "S slow", "R restart",
+                        "Enter next", "Q quit",
+                    ]
+                else:
+                    primary = (
+                        f"Replay {state} {spd}  {replay_idx + 1}/{nrep}  -  {copy.short}"
+                    )
+                    keys = [
+                        "Space play/pause", "S slow-mo", "R restart",
+                        "Enter close", "Q quit",
+                    ]
+            if phase == FromPiPhase.WAIT and detect_armed and queue_waiting > 0:
+                phase_chip = f"QUEUE {queue_waiting}"
+            else:
+                phase_chip = {
+                    FromPiPhase.WAIT: ("WATCHING" if detect_armed else "VIEW ONLY"),
+                    FromPiPhase.ALIGN_EVENT: "LINE UP",
+                    FromPiPhase.PROCESS: (
+                        f"CHECKING · {queue_waiting}Q"
+                        if queue_waiting > 0
+                        else "CHECKING"
+                    ),
+                    FromPiPhase.REPLAY: (
+                        f"REPLAY · {queue_waiting}Q"
+                        if queue_waiting > 0
+                        else "REPLAY"
+                    ),
+                    FromPiPhase.RESULT: (
+                        f"CALL · {queue_waiting}Q"
+                        if queue_waiting > 0
+                        else "CALL"
+                    ),
+                }.get(phase, phase.name)
             align_title = ""
             align_detail = ""
             align_ready = False
@@ -1247,6 +1449,7 @@ def run_from_pi(
                     call_detail,
                     color=call_col,
                     replay=(phase == FromPiPhase.REPLAY),
+                    queue_waiting=queue_waiting,
                 )
                 call_window_open = True
             elif call_window_open:
@@ -1330,7 +1533,13 @@ def run_from_pi(
                 and mode in (Mode.REPLAY, Mode.RESULT)
             ):
                 enter_wait()
-                _flash("Replay closed — live cameras continue", 1.5)
+                if queue_waiting > 0:
+                    _flash(
+                        f"Opening next — {queue_waiting} still waiting",
+                        2.0,
+                    )
+                else:
+                    _flash("Replay closed — live cameras continue", 1.5)
                 key = -1
             if key in (ord("d"), ord("D")) and mode not in (Mode.ALIGN, Mode.REPLAY, Mode.RESULT):
                 detect_armed = not detect_armed

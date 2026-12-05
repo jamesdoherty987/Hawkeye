@@ -304,20 +304,14 @@ def configure_capture(
     height: int = DEFAULT_CAM_H,
     fps: float = DEFAULT_CAM_FPS,
 ) -> None:
-    """Force MJPEG + resolution before streaming (critical for dual USB on Pi)."""
+    """Set MJPG and frame size."""
     mjpg = _fourcc_mjpg()
-    # Cap V4L2 select() stalls — default ~10s per failed read() hangs edge open.
-    try_set(cap, getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", 53), 2500.0)
-    try_set(cap, getattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC", 54), 2500.0)
-    # FourCC before size — some UVC drivers ignore MJPG if set after.
     try_set(cap, cv2.CAP_PROP_FOURCC, mjpg)
     try_set(cap, cv2.CAP_PROP_FRAME_WIDTH, float(width))
     try_set(cap, cv2.CAP_PROP_FRAME_HEIGHT, float(height))
-    try_set(cap, cv2.CAP_PROP_FPS, float(fps))
-    # 1–2 buffers: dual OV9281 on Pi USB; large buffers worsen select() stalls.
+    if fps and float(fps) > 0:
+        try_set(cap, cv2.CAP_PROP_FPS, float(fps))
     try_set(cap, cv2.CAP_PROP_BUFFERSIZE, 1.0)
-    # Re-assert after geometry — drivers often reset FOURCC on size change.
-    try_set(cap, cv2.CAP_PROP_FOURCC, mjpg)
 
 
 def _backends() -> list[tuple[str, int]]:
@@ -414,109 +408,20 @@ def open_camera(
     raise RuntimeError(last_err)
 
 
-def _linux_video_path(spec: int | str) -> int | str:
-    """Prefer /dev/videoN on Linux — stabler than OpenCV indexes after a stall."""
-    if platform.system() != "Linux":
-        return spec
-    if isinstance(spec, int) or str(spec).strip().isdigit():
-        path = Path(f"/dev/video{int(spec)}")
-        if path.exists():
-            return str(path)
-    return spec
-
-
 def open_camera_pair(
     left: int | str,
     right: int | str,
     width: int | None = None,
     height: int | None = None,
+    fps: float = 0.0,
 ) -> tuple[cv2.VideoCapture, cv2.VideoCapture]:
-    """
-    Open BOTH UVC cams before draining frames.
-
-    Opening/draining left alone for a long time then opening right often triggers
-    V4L2 select() timeouts on Pi dual OV9281.
-    """
-    w = DEFAULT_CAM_W if width is None else int(width)
-    h_cap = DEFAULT_CAM_H if height is None else int(height)
-    left = _linux_video_path(left)
-    right = _linux_video_path(right)
-
-    def _open_handle(spec: int | str) -> cv2.VideoCapture:
-        raw = str(spec).strip()
-        if raw.isdigit():
-            cap = cv2.VideoCapture(int(raw), cv2.CAP_V4L2)
-            if not cap.isOpened():
-                cap.release()
-                cap = cv2.VideoCapture(int(raw), cv2.CAP_ANY)
-        else:
-            _name, source, backend = resolve_camera_source(spec)
-            cap = cv2.VideoCapture(source, backend)
-        if not cap.isOpened():
-            try:
-                cap.release()
-            except Exception:
-                pass
-            raise RuntimeError(f"Could not open camera {spec!r}")
-        configure_capture(cap, width=w, height=h_cap)
-        return cap
-
-    def _release_pair(a, b) -> None:
-        for cap in (a, b):
-            if cap is None:
-                continue
-            try:
-                cap.release()
-            except Exception:
-                pass
-
-    def _open_and_probe(first: int | str, second: int | str, *, label: str):
-        print(
-            f"  Opening pair L={left!r} R={right!r} "
-            f"(MJPG {w}×{h_cap}, dual-open{label})..."
-        )
-        # Open both handles before any long drain (order can matter on Pi USB)
-        cap_a = _open_handle(first)
-        cap_b = _open_handle(second)
-        try:
-            # Map back to L/R regardless of open order
-            if first == left:
-                cap_l, cap_r = cap_a, cap_b
-            else:
-                cap_l, cap_r = cap_b, cap_a
-            frame_l, frame_r = probe_dual_stream(cap_l, cap_r, pairs=12)
-            return cap_l, cap_r, frame_l, frame_r
-        except Exception:
-            _release_pair(cap_a, cap_b)
-            raise
-
-    try:
-        cap_l, cap_r, frame_l, frame_r = _open_and_probe(left, right, label="")
-    except Exception as first_exc:
-        print(
-            f"  ! Dual-open failed ({first_exc}). "
-            "USB settle 1.5s, retry opening RIGHT first…"
-        )
-        time.sleep(1.5)
-        try:
-            cap_l, cap_r, frame_l, frame_r = _open_and_probe(
-                right, left, label=", right-first",
-            )
-        except Exception as second_exc:
-            raise RuntimeError(
-                f"{second_exc}\n"
-                "  Recovery after Ctrl+C / USB stall:\n"
-                "    1)  sudo fuser -v /dev/video0 /dev/video1\n"
-                "    2)  sudo fuser -k /dev/video0 /dev/video1   # free stuck opens\n"
-                "    3)  unplug both cams 5s, replug (different USB hubs if possible)\n"
-                "    4)  python -m hawkeye.edge --out /mnt/share/pi_events "
-                "--left /dev/video0 --right /dev/video1 --preview-fps 15"
-            ) from second_exc
-
-    hl, wl = frame_l.shape[:2]
-    hr, wr = frame_r.shape[:2]
-    print(f"  Pair OK — L {wl}×{hl}  R {wr}×{hr}")
-    return cap_l, cap_r
+    """Open both cameras at MJPG 640×480."""
+    _ = fps  # keep signature; don't force FPS on dual USB
+    print(f"  Opening L={left!r} R={right!r} (MJPG {DEFAULT_CAM_W if width is None else width}×{DEFAULT_CAM_H if height is None else height})...")
+    return (
+        open_one_camera(left, width=width, height=height),
+        open_one_camera(right, width=width, height=height),
+    )
 
 
 def probe_camera(index: int) -> tuple[bool, str]:
@@ -629,130 +534,205 @@ def list_working_cameras(
 def probe_dual_stream(
     cap_l: cv2.VideoCapture,
     cap_r: cv2.VideoCapture,
-    pairs: int = 12,
+    pairs: int = 8,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Alternate reads on both cams before YOLO / background threads.
-    Raises RuntimeError if simultaneous streaming fails.
-    Aborts early if one cam stalls so Ctrl+C is not the only escape.
-    """
-    pairs = max(6, int(pairs))
-    print(f"  Dual-stream probe ({pairs} alternating reads)...")
-    ok_l = ok_r = 0
-    fail_l = fail_r = 0
+    """Read a few frames from both cams; raise if either side stays empty."""
     last_l = last_r = None
-    t0 = time.time()
-    for i in range(pairs):
-        l_ok, frame_l, l_stall = read_cam_timed(cap_l, timeout_s=2.0)
-        r_ok, frame_r, r_stall = read_cam_timed(cap_r, timeout_s=2.0)
-        if l_stall or r_stall:
-            which = "both" if (l_stall and r_stall) else ("left" if l_stall else "right")
-            raise RuntimeError(
-                f"{which} cam read hung >2s (V4L2 select timeout). "
-                "Free devices (sudo fuser -k /dev/video0 /dev/video1) or replug USB."
-            )
+    for _ in range(max(4, int(pairs))):
+        l_ok, frame_l = read_cam(cap_l)
+        r_ok, frame_r = read_cam(cap_r)
         if l_ok and frame_l is not None:
-            ok_l += 1
-            fail_l = 0
             last_l = frame_l
-        else:
-            fail_l += 1
         if r_ok and frame_r is not None:
-            ok_r += 1
-            fail_r = 0
             last_r = frame_r
-        else:
-            fail_r += 1
-        if i % 4 == 3 or i == pairs - 1:
-            print(f"    pair {i + 1}/{pairs}: L={ok_l} R={ok_r} OK")
-        # One side dead while the other streams → USB stall; fail fast
-        if fail_l >= 3 and ok_r >= 3:
-            raise RuntimeError(
-                "Left cam stalled (V4L2 select timeout) while right kept streaming. "
-                "Usually a leftover open after Ctrl+C — free devices and retry."
-            )
-        if fail_r >= 3 and ok_l >= 3:
-            raise RuntimeError(
-                "Right cam stalled (V4L2 select timeout) while left kept streaming. "
-                "Usually a leftover open after Ctrl+C — free devices and retry."
-            )
-        if fail_l >= 4 and fail_r >= 4:
-            raise RuntimeError(
-                "Both cams stalled on read (V4L2 select timeout). "
-                "Free /dev/video* and replug USB."
-            )
-        time.sleep(0.005)
-    dt = max(time.time() - t0, 1e-6)
-    print(
-        f"  Dual-stream result: L {ok_l}/{pairs}  R {ok_r}/{pairs}  "
-        f"in {dt:.2f}s (~{pairs / dt:.1f} pair/s)"
-    )
-    need = max(3, pairs // 2)
-    if last_l is None or last_r is None or ok_l < need or ok_r < need:
-        raise RuntimeError(
-            "Simultaneous OpenCV streaming failed (select timeout / USB stall). "
-            "Use MJPG 640x480, open BOTH devices before any background reader, "
-            "prefer --left /dev/video0 --right /dev/video1 --preview-fps 15, "
-            "and different USB hubs when possible."
-        )
+    if last_l is None or last_r is None:
+        raise RuntimeError("Dual cam stream failed — try --left 0 --right 2")
     return last_l, last_r
 
 
 class LatestFrameCam:
     """
-    Gentle background reader — one read() per tick, no grab-storm.
-    Aggressive grab()/retrieve loops cause V4L2 select() timeouts with dual UVC.
+    Background thread that keeps the newest frame from one camera.
+
+    Important: after a V4L2 stall, do NOT keep reporting the last frame as a
+    successful live read — that freezes one side of the LIVE pair forever.
     """
 
-    def __init__(self, cap: cv2.VideoCapture, name: str = "cam") -> None:
+    def __init__(
+        self,
+        cap: cv2.VideoCapture,
+        name: str = "cam",
+        *,
+        stale_s: float = 1.5,
+    ) -> None:
         self.cap = cap
         self.name = name
+        self.stale_s = max(0.4, float(stale_s))
         self._lock = threading.Lock()
         self._frame: np.ndarray | None = None
         self._ok_reads = 0
         self._fail_reads = 0
+        self._last_ok_t = 0.0
+        self._started_t = time.time()
+        self._warmup_s = 3.0  # don't treat "no frame yet" as dead during USB spin-up
+        self._last_thumb: np.ndarray | None = None
+        self._same_thumb_since = 0.0
+        self._frozen = False
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._loop, name=f"cam-latest-{name}", daemon=True,
         )
         self._thread.start()
 
+    @staticmethod
+    def _thumb(frame: np.ndarray) -> np.ndarray:
+        """Tiny grayscale thumb — exact equality means the driver reused one buffer."""
+        small = cv2.resize(frame, (48, 36), interpolation=cv2.INTER_AREA)
+        if small.ndim == 3:
+            small = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        return small
+
     def _loop(self) -> None:
         while not self._stop.is_set():
-            ok, frame = self.cap.read()
+            cap = self.cap
+            if cap is None:
+                time.sleep(0.05)
+                continue
+            try:
+                ok, frame = cap.read()
+            except Exception:
+                ok, frame = False, None
+            now = time.time()
             if ok and frame is not None and getattr(frame, "size", 0) > 0:
+                thumb = self._thumb(frame)
                 with self._lock:
-                    self._frame = frame
-                    self._ok_reads += 1
+                    prev = self._last_thumb
+                    # Bit-identical thumbs = stuck buffer (sensor noise normally changes it)
+                    if prev is not None and prev.shape == thumb.shape and np.array_equal(prev, thumb):
+                        if self._same_thumb_since <= 0.0:
+                            self._same_thumb_since = now
+                        if (now - self._same_thumb_since) >= max(self.stale_s, 2.5):
+                            self._frozen = True
+                            self._fail_reads += 1
+                        else:
+                            # Still accept briefly — first duplicate can be a fluke
+                            self._frame = frame
+                            self._ok_reads += 1
+                            self._last_ok_t = now
+                    else:
+                        self._frame = frame
+                        self._ok_reads += 1
+                        self._last_ok_t = now
+                        self._last_thumb = thumb
+                        self._same_thumb_since = 0.0
+                        self._frozen = False
                 # ~25 Hz max — leaves USB bandwidth for the sibling camera.
                 time.sleep(0.04)
             else:
-                self._fail_reads += 1
+                with self._lock:
+                    self._fail_reads += 1
+                    if self._last_ok_t > 0 and (now - self._last_ok_t) >= self.stale_s:
+                        self._frozen = True
                 time.sleep(0.02)
 
     def read(self, retries: int = 5) -> tuple[bool, np.ndarray | None]:
+        """
+        Returns (True, frame) only while the camera is freshly grabbing.
+        Stale / frozen: (False, last_frame_or_None) so callers can stand in black.
+        """
         for _ in range(max(1, int(retries))):
             with self._lock:
-                if self._frame is not None:
-                    return True, self._frame.copy()
+                frame = None if self._frame is None else self._frame.copy()
+                last_ok = self._last_ok_t
+                frozen = self._frozen
+            now = time.time()
+            if frame is not None and not frozen and last_ok > 0 and (now - last_ok) < self.stale_s:
+                return True, frame
+            if frame is not None and (frozen or (last_ok > 0 and (now - last_ok) >= self.stale_s)):
+                return False, frame
             time.sleep(0.02)
-        return False, None
+        with self._lock:
+            frame = None if self._frame is None else self._frame.copy()
+        return False, frame
+
+    def age_s(self) -> float:
+        with self._lock:
+            t = self._last_ok_t
+        if t <= 0.0:
+            return max(0.0, time.time() - self._started_t)
+        return max(0.0, time.time() - t)
+
+    def is_stale(self) -> bool:
+        """True only after warmup, when grabs have stopped or frozen."""
+        now = time.time()
+        with self._lock:
+            if self._frozen:
+                return True
+            t = self._last_ok_t
+        if t <= 0.0:
+            # Still spinning up — not stale yet
+            return (now - self._started_t) >= self._warmup_s
+        return (now - t) >= self.stale_s
 
     def set(self, prop: int, value: float | int) -> bool:
         """Passthrough for AE exposure/gain while the reader thread runs."""
         try:
-            return bool(self.cap.set(prop, value))
+            cap = self.cap
+            if cap is None:
+                return False
+            return bool(cap.set(prop, value))
         except Exception:
             return False
 
     def get(self, prop: int) -> float:
         try:
-            return float(self.cap.get(prop))
+            cap = self.cap
+            if cap is None:
+                return -1.0
+            return float(cap.get(prop))
         except Exception:
             return -1.0
 
+    def drop_capture(self) -> None:
+        """
+        Release the device without stopping the reader thread.
+
+        Call this *before* opening a replacement — V4L2 won't open the same
+        node twice, and release() often unblocks a hung cap.read().
+        """
+        old = self.cap
+        self.cap = None
+        with self._lock:
+            self._frame = None
+            self._last_ok_t = 0.0
+            self._last_thumb = None
+            self._same_thumb_since = 0.0
+            self._frozen = False
+            self._started_t = time.time()
+        if old is not None:
+            try:
+                old.release()
+            except Exception:
+                pass
+
+    def replace_capture(self, cap: cv2.VideoCapture) -> None:
+        """Attach a newly opened VideoCapture (device already released)."""
+        self.cap = cap
+        with self._lock:
+            self._frame = None
+            self._last_ok_t = 0.0
+            self._last_thumb = None
+            self._same_thumb_since = 0.0
+            self._frozen = False
+            self._started_t = time.time()
+
     def stats(self) -> str:
-        return f"{self.name}: ok={self._ok_reads} fail={self._fail_reads}"
+        age = self.age_s()
+        flag = " STALE" if self.is_stale() else ""
+        return (
+            f"{self.name}: ok={self._ok_reads} fail={self._fail_reads} "
+            f"age={age:.1f}s{flag}"
+        )
 
     def release(self) -> None:
         self._stop.set()
@@ -761,6 +741,42 @@ class LatestFrameCam:
             self.cap.release()
         except Exception:
             pass
+
+
+def open_one_camera(
+    spec: int | str,
+    width: int | None = None,
+    height: int | None = None,
+) -> cv2.VideoCapture:
+    """Open a single capture node the same way as open_camera_pair."""
+    w = DEFAULT_CAM_W if width is None else int(width)
+    h_cap = DEFAULT_CAM_H if height is None else int(height)
+    raw = str(spec).strip()
+    if isinstance(spec, int) or raw.isdigit():
+        idx = int(spec) if isinstance(spec, int) else int(raw)
+        # Prefer /dev/videoN on Linux — index open is flaky when nodes renumber
+        dev = f"/dev/video{idx}"
+        if Path(dev).exists():
+            cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
+            if not cap.isOpened():
+                cap.release()
+                cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
+        else:
+            cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
+        if not cap.isOpened():
+            cap.release()
+            cap = cv2.VideoCapture(idx)
+    else:
+        _name, source, backend = resolve_camera_source(spec)
+        cap = cv2.VideoCapture(source, backend)
+    if not cap.isOpened():
+        try:
+            cap.release()
+        except Exception:
+            pass
+        raise RuntimeError(f"Could not open camera {spec!r}")
+    configure_capture(cap, width=w, height=h_cap, fps=0.0)
+    return cap
 
 
 def load_saved_cameras() -> tuple[int, int] | None:
@@ -867,34 +883,6 @@ def resolve_camera_pair(
 def read_cam(cap: cv2.VideoCapture) -> tuple[bool, np.ndarray | None]:
     ok, frame = cap.read()
     return (True, frame) if (ok and frame is not None) else (False, None)
-
-
-def read_cam_timed(
-    cap: cv2.VideoCapture,
-    timeout_s: float = 2.0,
-) -> tuple[bool, np.ndarray | None, bool]:
-    """
-    Like read_cam, but give up after timeout_s so V4L2 select() stalls
-    don't freeze the process for ~10s each (OpenCV default).
-
-    Returns (ok, frame, stalled). If stalled, release the capture — do not reuse.
-    """
-    box: list = [False, None]
-
-    def _worker() -> None:
-        try:
-            ok, frame = cap.read()
-            box[0] = bool(ok and frame is not None)
-            box[1] = frame if box[0] else None
-        except Exception:
-            box[0], box[1] = False, None
-
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
-    t.join(max(0.2, float(timeout_s)))
-    if t.is_alive():
-        return False, None, True
-    return bool(box[0]), box[1], False
 
 
 def resolve_media_path(raw: str, kind: str) -> Path:
@@ -1276,6 +1264,108 @@ def resolve_post_vp(
     return None
 
 
+# Subtle mouth fill / rungs (BGR) — muted so hard-stamp still looks light
+COL_MOUTH_FILL = (45, 70, 45)
+COL_MOUTH_GRID = (110, 145, 110)
+
+
+def draw_mouth_sheet_2d(
+    img: np.ndarray,
+    pin_uv: tuple[tuple[float, float], tuple[float, float]],
+    pin2_uv: tuple[tuple[float, float], tuple[float, float]],
+    *,
+    bar_thick: int = 2,
+    rungs: int = 10,
+    vp: tuple[float, float] | None = None,
+    blend: float = 0.22,
+) -> None:
+    """
+    Draw the goal mouth in IMAGE space between two click-pinned uprights.
+
+    Fills the full strip between the two post lines — from where they meet the
+    frame edge, through the bar, all the way to the vanishing point — not just
+    between the click marks.
+    """
+    _ = (bar_thick, blend)  # bar intentionally not drawn (stray orange)
+    h, w = img.shape[:2]
+    b0 = np.array([float(pin_uv[0][0]), float(pin_uv[0][1])], dtype=np.float64)
+    t0 = np.array([float(pin_uv[1][0]), float(pin_uv[1][1])], dtype=np.float64)
+    b1 = np.array([float(pin2_uv[0][0]), float(pin2_uv[0][1])], dtype=np.float64)
+    t1 = np.array([float(pin2_uv[1][0]), float(pin2_uv[1][1])], dtype=np.float64)
+    d0 = t0 - b0
+    d1 = t1 - b1
+    n0 = float(np.linalg.norm(d0))
+    n1 = float(np.linalg.norm(d1))
+    if n0 < 1.0 or n1 < 1.0:
+        return
+    u0 = d0 / n0
+    u1 = d1 / n1
+    span = max(float(h), float(w), n0, n1) * 40.0
+
+    def _pt(a: np.ndarray) -> tuple[int, int]:
+        return int(round(float(a[0]))), int(round(float(a[1])))
+
+    def _full_chord(b: np.ndarray, u: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+        """Both border hits of this upright line (past bar AND past sky)."""
+        clipped = _clip_segment_to_image(
+            (float(b[0] - span * u[0]), float(b[1] - span * u[1])),
+            (float(b[0] + span * u[0]), float(b[1] + span * u[1])),
+            w, h,
+        )
+        if clipped is None:
+            return None
+        p_a = np.array([float(clipped[0][0]), float(clipped[0][1])], dtype=np.float64)
+        p_b = np.array([float(clipped[1][0]), float(clipped[1][1])], dtype=np.float64)
+        # Order: ground side (opposite sky dir) first, sky side second
+        if float(np.dot(p_a - b, u)) <= float(np.dot(p_b - b, u)):
+            return p_a, p_b
+        return p_b, p_a
+
+    def _sky_end(b: np.ndarray, t: np.ndarray, u: np.ndarray, n: float) -> np.ndarray:
+        far = t + span * u
+        if vp is None:
+            return far
+        v = np.array([float(vp[0]), float(vp[1])], dtype=np.float64)
+        along = float(np.dot(v - b, u))
+        perp = float(np.linalg.norm((v - b) - along * u))
+        if along >= n * 0.25 and perp <= 60.0:
+            return v
+        return far
+
+    chord0 = _full_chord(b0, u0)
+    chord1 = _full_chord(b1, u1)
+    if chord0 is None or chord1 is None:
+        return
+    g0, edge_sky0 = chord0
+    g1, edge_sky1 = chord1
+    s0 = _sky_end(b0, t0, u0, n0)
+    s1 = _sky_end(b1, t1, u1, n1)
+    # Prefer VP when both converge; else use each line's sky-side border hit
+    same_vp = float(np.linalg.norm(s0 - s1)) < 4.0
+    if same_vp:
+        top0 = top1 = s0
+        poly = np.array([_pt(g0), _pt(g1), _pt(s0)], dtype=np.int32)
+    else:
+        # Use further of VP-aim vs border so we don't cut off at the post edge
+        def _further(b: np.ndarray, u: np.ndarray, a: np.ndarray, c: np.ndarray) -> np.ndarray:
+            return a if float(np.dot(a - b, u)) >= float(np.dot(c - b, u)) else c
+        top0 = _further(b0, u0, s0, edge_sky0)
+        top1 = _further(b1, u1, s1, edge_sky1)
+        poly = np.array([_pt(g0), _pt(g1), _pt(top1), _pt(top0)], dtype=np.int32)
+
+    cv2.fillConvexPoly(img, poly, COL_MOUTH_FILL, cv2.LINE_AA)
+
+    # Rungs along the FULL strip (frame edge → VP), not just click-to-click
+    n = max(4, int(rungs))
+    for i in range(1, n + 1):
+        f = i / float(n)
+        p0 = g0 + f * (top0 - g0)
+        p1 = g1 + f * (top1 - g1)
+        if float(np.linalg.norm(p0 - p1)) < 2.0:
+            continue
+        cv2.line(img, _pt(p0), _pt(p1), COL_MOUTH_GRID, 1, cv2.LINE_AA)
+
+
 def draw_post_ray(
     img: np.ndarray,
     bot: tuple[float, float] | tuple[int, int],
@@ -1379,11 +1469,13 @@ def draw_goal_plane(
     thick = 2 if (compact or posts_only) else 3
     post_seg = 48 if posts_only else 64
 
-    # Orange = real crossbar (Y = 0).
-    draw_line_world(
-        img, P, np.array([-half, 0.0, 0.0]), np.array([half, 0.0, 0.0]),
-        COL_BAR, thick, n_seg=seg, affine=affine,
-    )
+    # Orange crossbar — skip when both posts are click-pinned (world bar becomes
+    # a stray orange streak when looking up the mouth).
+    if pin_uv is None or pin2_uv is None:
+        draw_line_world(
+            img, P, np.array([-half, 0.0, 0.0]), np.array([half, 0.0, 0.0]),
+            COL_BAR, thick, n_seg=seg, affine=affine,
+        )
 
     # Always draw click pins when present (even if both map to the same ±half —
     # otherwise only one yellow upright appears after load / lock).
@@ -1415,7 +1507,22 @@ def draw_goal_plane(
 
     _draw_post(-half)
     _draw_post(+half)
+
+    # LIVE (posts_only): yellow uprights + orange bar only — no green.
+    # Rebuilding a mouth/grid every UI tick made LIVE feel like 1–2 fps.
     if posts_only:
+        return
+
+    # Replay/analyze: image-space mouth to the VP. Skip world Z=0 grid when
+    # pins exist — that grid collapses to a stray green line when looking up.
+    if pin_uv is not None and pin2_uv is not None:
+        draw_mouth_sheet_2d(
+            img, pin_uv, pin2_uv,
+            bar_thick=thick,
+            rungs=8 if compact else 10,
+            vp=pin_vp,
+            blend=0.22,
+        )
         return
 
     if compact:
@@ -1462,12 +1569,43 @@ def draw_goal_plane(
         label_world_point(img, P, xyz, pos_l, pos_r, name, which_cam, affine)
 
 
-def stamp_plane_overlay(frame: np.ndarray, overlay: np.ndarray) -> None:
-    """Copy non-black overlay pixels onto frame (cached plane draw)."""
+def stamp_plane_overlay(
+    frame: np.ndarray,
+    overlay: np.ndarray,
+    *,
+    soft: bool = False,
+) -> None:
+    """
+    Stamp plane overlay onto a frame.
+
+    Default is a fast hard copy (LIVE). soft=True alpha-blends muted greens
+    (replay mouth fill) so the plane reads as a light tint.
+    """
     if overlay.shape[:2] != frame.shape[:2]:
         return
     mask = overlay.any(axis=2)
-    frame[mask] = overlay[mask]
+    if not mask.any():
+        return
+    if not soft:
+        frame[mask] = overlay[mask]
+        return
+    # Mouth greens are muted (G clearly dominant, not neon yellow-post territory)
+    g = overlay[:, :, 1].astype(np.int16)
+    soft_m = (
+        mask
+        & (g > overlay[:, :, 0].astype(np.int16) + 12)
+        & (g > overlay[:, :, 2].astype(np.int16) + 12)
+        & (g < 210)
+        & (overlay[:, :, 0] < 160)
+    )
+    hard = mask & ~soft_m
+    if soft_m.any():
+        a = 0.20
+        base = frame[soft_m].astype(np.float32)
+        over = overlay[soft_m].astype(np.float32)
+        frame[soft_m] = np.clip(base * (1.0 - a) + over * a, 0, 255).astype(np.uint8)
+    if hard.any():
+        frame[hard] = overlay[hard]
 
 
 def nudge_affine(
@@ -1630,7 +1768,7 @@ class ClickState:
     def looks_like_stacked_posts(self) -> bool:
         """
         Looking up the goal: far upright lower in the frame, near upright a
-        tiny mark at the top — both nearly the same vertical column.
+        tiny mark at the top — columns can lean a bit (perspective).
         Stereo width is degenerate here; Align should still pin overlays.
         """
         if not self.both_posts_ready():
@@ -1642,13 +1780,13 @@ class ClickState:
         far_y = 0.5 * (_mean_y(self.far_l) + _mean_y(self.far_r))
         near_y = 0.5 * (_mean_y(self.near_l) + _mean_y(self.near_r))
         # Near higher on screen (smaller y) and clearly above far
-        if near_y > far_y - 50.0:
+        if near_y > far_y - 40.0:
             return False
         sep = self.far_near_image_sep_px()
         if sep is None:
             return False
-        # Typical stacked view: columns almost aligned (allow a little lean)
-        return sep[0] < 45.0 and sep[1] < 45.0
+        # Allow perspective lean (one cam often shows a wider gap than the other)
+        return max(sep[0], sep[1]) < 100.0 and min(sep[0], sep[1]) < 60.0
 
     def add(self, side: str, xy: tuple[int, int]) -> int:
         bucket = {
@@ -2146,8 +2284,9 @@ def estimate_posts_from_clicks(
             if sep is not None
             else "n/a"
         )
+        # Looking up the mouth: correct clicks still collapse in stereo.
+        # Lock with config goal width (stacked_view) instead of failing.
         if clicks.looks_like_stacked_posts():
-            # Expected when looking up the mouth — caller may use config width
             return None, (
                 f"stacked_view stereo X span {span:.3f}m (image gap {sep_txt}) "
                 f"[far X={x_far:+.3f} near X={x_near:+.3f}]"
