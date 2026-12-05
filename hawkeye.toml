@@ -56,14 +56,16 @@ max_buffer_s = 12.0            # hard cap on REC length
 show_plane = true              # G toggles live; set false to start plane-off
 crop_yolo = false              # motion-crop YOLO (heavier; leave off on Pi)
 
-# ── Motion gate (false triggers = YOLO spam = low FPS) ───────────────────────
+# ── Motion gate (stricter = fewer false clips from camera nudges) ────────────
 [motion]
-warmup_frames = 8
-min_blob_area = 55.0
+warmup_frames = 12
+min_blob_area = 120.0           # ignore tiny speckles (at motion_scale)
 max_blob_area = 14000.0
-diff_threshold = 26            # higher = less sensitive
-motion_scale = 0.5             # run detector at this image scale
-cooldown_s = 0.8               # ignore motion after empty CHECK
+diff_threshold = 36             # higher = less sensitive to tiny brightness change
+motion_scale = 0.5              # run detector at this image scale
+cooldown_s = 1.5                # ignore motion after empty CHECK / clip
+max_mask_frac = 0.045           # if >4.5% of frame moves → treat as camera shake
+hit_frames = 3                  # need this many hits in a row before REC/CHECK
 
 # ── Stereo decide / triangulation ────────────────────────────────────────────
 [decide]

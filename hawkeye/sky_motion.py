@@ -35,6 +35,8 @@ class MotionResult:
     blobs: list[MotionBlob] = field(default_factory=list)
     ready: bool = False
     mask: np.ndarray | None = None
+    mask_frac: float = 0.0  # fraction of pixels flagged as motion
+    shake: bool = False  # True when motion looks like a camera nudge / lighting flash
 
 
 class SkyMotionDetector:
@@ -42,6 +44,7 @@ class SkyMotionDetector:
     Detect moving regions against a learned sky background.
 
     Call process(frame) each frame. Background stabilises over warmup_frames.
+    Large whole-frame changes (camera nudge, exposure pop) are rejected as shake.
     """
 
     def __init__(
@@ -49,22 +52,25 @@ class SkyMotionDetector:
         warmup_frames: int = 25,
         warmup_learning_rate: float = 0.08,
         steady_learning_rate: float = 0.01,
-        diff_threshold: int = 22,
-        blur_ksize: int = 5,
-        min_blob_area: float = 25.0,
+        diff_threshold: int = 36,
+        blur_ksize: int = 7,
+        min_blob_area: float = 110.0,
         max_blob_area: float = 12000.0,
-        min_compactness: float = 0.20,
-        max_aspect_ratio: float = 4.0,
+        min_compactness: float = 0.28,
+        max_aspect_ratio: float = 3.2,
+        max_mask_frac: float = 0.045,
     ) -> None:
         self.warmup_frames = warmup_frames
         self.warmup_learning_rate = warmup_learning_rate
         self.steady_learning_rate = steady_learning_rate
-        self.diff_threshold = diff_threshold
+        self.diff_threshold = int(diff_threshold)
         self.blur_ksize = blur_ksize | 1  # must be odd
-        self.min_blob_area = min_blob_area
-        self.max_blob_area = max_blob_area
-        self.min_compactness = min_compactness
-        self.max_aspect_ratio = max_aspect_ratio
+        self.min_blob_area = float(min_blob_area)
+        self.max_blob_area = float(max_blob_area)
+        self.min_compactness = float(min_compactness)
+        self.max_aspect_ratio = float(max_aspect_ratio)
+        # If more than this fraction of the frame moves, treat as nudge / flash
+        self.max_mask_frac = float(max_mask_frac)
 
         self._background: np.ndarray | None = None
         self._prev_gray: np.ndarray | None = None
@@ -160,16 +166,37 @@ class SkyMotionDetector:
         self._frame_count += 1
 
         ready = self._frame_count >= self.warmup_frames
-        # Frame-diff works from the 2nd frame — return blobs immediately so
-        # callers can fire YOLO on the first motion frame (no warmup wait).
-        # `ready` still means the background model has finished warming up.
-        blobs = self._extract_blobs(mask) if self._frame_count >= 2 else []
+        pix = int(mask.size) if mask is not None else 1
+        mask_frac = float(np.count_nonzero(mask)) / float(max(pix, 1))
+        shake = mask_frac > self.max_mask_frac
+
+        # Frame-diff works from the 2nd frame. Reject whole-frame shake so a
+        # tiny camera nudge does not look like a ball.
+        if self._frame_count < 2 or shake:
+            blobs: list[MotionBlob] = []
+        else:
+            blobs = self._extract_blobs(mask)
 
         return MotionResult(
             blobs=blobs,
             ready=ready,
             mask=mask if return_mask else None,
+            mask_frac=mask_frac,
+            shake=shake,
         )
+
+
+def is_significant_motion(
+    result: MotionResult,
+    *,
+    min_area: float | None = None,
+) -> bool:
+    """True when motion looks like a compact moving object, not a camera nudge."""
+    if result is None or result.shake or not result.blobs:
+        return False
+    if min_area is None:
+        return True
+    return any(b.area >= float(min_area) for b in result.blobs)
 
 
 def box_overlaps_motion(

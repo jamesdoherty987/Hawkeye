@@ -57,13 +57,15 @@ class AppSettings:
     show_plane: bool = True
     crop_yolo: bool = False
 
-    # motion
-    motion_warmup_frames: int = 8
-    motion_min_blob_area: float = 55.0
+    # motion (stricter defaults — ignore tiny camera nudges)
+    motion_warmup_frames: int = 12
+    motion_min_blob_area: float = 120.0
     motion_max_blob_area: float = 14000.0
-    motion_diff_threshold: int = 26
+    motion_diff_threshold: int = 36
     motion_scale: float = 0.5
-    motion_cooldown_s: float = 0.8
+    motion_cooldown_s: float = 1.5
+    motion_max_mask_frac: float = 0.045  # >this fraction moving = camera shake
+    motion_hit_frames: int = 3  # consecutive hits before WATCH→REC / CHECK
 
     # decide
     plane_cross_m: float = 0.05
@@ -159,6 +161,8 @@ def load_settings(path: Path | None = None) -> AppSettings:
     s.motion_diff_threshold = _g(motion, "diff_threshold", s.motion_diff_threshold)
     s.motion_scale = _g(motion, "motion_scale", s.motion_scale)
     s.motion_cooldown_s = _g(motion, "cooldown_s", s.motion_cooldown_s)
+    s.motion_max_mask_frac = _g(motion, "max_mask_frac", s.motion_max_mask_frac)
+    s.motion_hit_frames = max(1, int(_g(motion, "hit_frames", s.motion_hit_frames)))
 
     decide = data.get("decide", {})
     s.plane_cross_m = _g(decide, "plane_cross_m", s.plane_cross_m)

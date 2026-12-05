@@ -59,7 +59,7 @@ from hawkeye.app_common import (
     window_client_size,
 )
 from hawkeye.settings import apply_settings, get_settings, goal_label, resolve_goal_rig
-from hawkeye.sky_motion import SkyMotionDetector
+from hawkeye.sky_motion import SkyMotionDetector, is_significant_motion
 from hawkeye.stereo_calibrate import make_proj_matrix
 
 KALMAN_SEARCH_RADIUS = 120.0
@@ -204,9 +204,19 @@ def _fuse_side(
 
 def _scale_motion_result(mr, inv: float):
     """Map motion blobs from downscaled space back to full-frame pixels."""
-    if inv == 1.0 or not mr.blobs:
-        return mr
     from hawkeye.sky_motion import MotionBlob, MotionResult
+
+    shake = bool(getattr(mr, "shake", False))
+    mask_frac = float(getattr(mr, "mask_frac", 0.0))
+    if inv == 1.0 or not mr.blobs:
+        # Still re-wrap so shake/mask_frac survive even when blobs empty
+        return MotionResult(
+            blobs=list(mr.blobs),
+            ready=mr.ready,
+            mask=None,
+            mask_frac=mask_frac,
+            shake=shake,
+        )
 
     blobs = [
         MotionBlob(
@@ -221,7 +231,13 @@ def _scale_motion_result(mr, inv: float):
         )
         for b in mr.blobs
     ]
-    return MotionResult(blobs=blobs, ready=mr.ready, mask=None)
+    return MotionResult(
+        blobs=blobs,
+        ready=mr.ready,
+        mask=None,
+        mask_frac=mask_frac,
+        shake=shake,
+    )
 
 
 def run_motion(
@@ -535,18 +551,17 @@ def main() -> int:
 
     model: YOLO | None = None
     ball_classes: list[int] | None = None
-    motion_l = SkyMotionDetector(
-        warmup_frames=settings.motion_warmup_frames,
-        min_blob_area=settings.motion_min_blob_area,
-        max_blob_area=settings.motion_max_blob_area,
-        diff_threshold=settings.motion_diff_threshold,
-    )
-    motion_r = SkyMotionDetector(
-        warmup_frames=settings.motion_warmup_frames,
-        min_blob_area=settings.motion_min_blob_area,
-        max_blob_area=settings.motion_max_blob_area,
-        diff_threshold=settings.motion_diff_threshold,
-    )
+    def _make_motion() -> tuple[SkyMotionDetector, SkyMotionDetector]:
+        kwargs = dict(
+            warmup_frames=settings.motion_warmup_frames,
+            min_blob_area=settings.motion_min_blob_area,
+            max_blob_area=settings.motion_max_blob_area,
+            diff_threshold=settings.motion_diff_threshold,
+            max_mask_frac=settings.motion_max_mask_frac,
+        )
+        return SkyMotionDetector(**kwargs), SkyMotionDetector(**kwargs)
+
+    motion_l, motion_r = _make_motion()
     track_l = CamTrackState()
     track_r = CamTrackState()
 
@@ -557,6 +572,8 @@ def main() -> int:
     last_event: ev.EventResult | None = None
     confirm_until = 0.0
     processing_hint = False
+    hit_need = max(1, int(settings.motion_hit_frames))
+    motion_hits = 0
 
     replay_idx = 0
     replay_auto = True
@@ -670,7 +687,7 @@ def main() -> int:
 
     def enter_watch() -> None:
         nonlocal mode, play_phase, confirm_until, processing_hint, result_until
-        nonlocal last_yolo_dets, yolo_stride_i
+        nonlocal last_yolo_dets, yolo_stride_i, motion_hits
         mode = Mode.PLAY
         play_phase = ev.PlayPhase.WATCH
         confirm_until = 0.0
@@ -681,6 +698,7 @@ def main() -> int:
         track_r.reset()
         motion_l.reset()
         motion_r.reset()
+        motion_hits = 0
         last_yolo_dets = (None, None)
         yolo_stride_i = 0
 
@@ -998,13 +1016,17 @@ def main() -> int:
             if done is not None:
                 last_event = done
                 processing_hint = False
-                banner_flash = done.banner or done.call.value.upper().replace("_", " ")
+                copy = ui.explain_call(
+                    done.banner,
+                    call_value=done.call.value,
+                    tech_note=done.message or "",
+                )
                 print(
-                    f"  Event → {banner_flash}  "
+                    f"  Event -> {copy.short}  "
                     f"({done.message})  saved={done.saved_path}"
                 )
                 # Decisive calls: auto-replay, then brief RESULT, then Watch.
-                # NO CROSS / SHORT / NO 3D: short RESULT hold only (no forever stick).
+                # NO CROSS / SHORT / NO DEPTH: short RESULT hold only (no forever stick).
                 if (
                     done.call in (ev.EventCall.GOAL, ev.EventCall.WIDE, ev.EventCall.POST)
                     and done.frames_l
@@ -1014,12 +1036,14 @@ def main() -> int:
                     replay_idx = 0
                     replay_auto = True
                     replay_last_advance = time.time()
-                    _flash(f"{banner_flash}  ·  replaying", 1.6)
+                    _flash(f"{copy.short} - {copy.meaning}", 2.5)
                 else:
                     enter_result(done)
-                    can_replay = bool(done.frames_l)
-                    tip = " ·  I replay" if can_replay else ""
-                    _flash(f"{banner_flash}{tip}  ·  back to watch", result_hold_s(done))
+                    tip = "  |  I replays" if done.frames_l else ""
+                    _flash(
+                        f"{copy.short} - {copy.meaning}{tip}",
+                        result_hold_s(done),
+                    )
 
             ring_call = ""
             # Freeze feed on RESULT so video doesn't burn through under a stuck banner
@@ -1056,18 +1080,8 @@ def main() -> int:
                     ok_r, next_r = plane.read_cam(cap_r)
                     track_l.reset()
                     track_r.reset()
-                    motion_l = SkyMotionDetector(
-                        warmup_frames=settings.motion_warmup_frames,
-                        min_blob_area=settings.motion_min_blob_area,
-                        max_blob_area=settings.motion_max_blob_area,
-                        diff_threshold=settings.motion_diff_threshold,
-                    )
-                    motion_r = SkyMotionDetector(
-                        warmup_frames=settings.motion_warmup_frames,
-                        min_blob_area=settings.motion_min_blob_area,
-                        max_blob_area=settings.motion_max_blob_area,
-                        diff_threshold=settings.motion_diff_threshold,
-                    )
+                    motion_l, motion_r = _make_motion()
+                    motion_hits = 0
                 if not ok_l or next_l is None or not ok_r or next_r is None:
                     time.sleep(0.02)
                     continue
@@ -1154,20 +1168,8 @@ def main() -> int:
             )
             if mode == Mode.ALIGN:
                 clicks.draw_on(disp_l, disp_r)
-                live_toast = toast if now < toast_until else ""
-                ui.draw_calib_coach(
-                    disp_l, disp_r, calib, now, live_toast,
-                    ctx=ui.AlignContext(
-                        baseline_m=baseline,
-                        behind_m=behind,
-                        h_left_deg=h_left,
-                        h_right_deg=h_right,
-                        v_angle_deg=v_angle,
-                        rotate_deg=rotate_deg,
-                        goal_txt=goal_txt,
-                        gaa_mode=gaa_mode,
-                    ),
-                )
+                # Compact per-cam cues; full instructions on chrome Align strip
+                ui.draw_calib_coach(disp_l, disp_r, calib, now, toast="")
 
             ball_call = "none"
             banner = ""
@@ -1189,9 +1191,21 @@ def main() -> int:
                         motion_l, motion_r, view_l, view_r, scale=motion_scale,
                     )
                 mr_l, mr_r = last_mr_l, last_mr_r
-                has_motion = bool(mr_l.blobs) or bool(mr_r.blobs)
+                raw_hit = (
+                    is_significant_motion(mr_l) or is_significant_motion(mr_r)
+                )
+                if getattr(mr_l, "shake", False) or getattr(mr_r, "shake", False):
+                    motion_hits = 0
+                    raw_hit = False
                 if now < motion_cool_until:
-                    has_motion = False
+                    raw_hit = False
+                    motion_hits = 0
+                if run_sense:
+                    if raw_hit:
+                        motion_hits += 1
+                    else:
+                        motion_hits = 0
+                has_motion = motion_hits >= hit_need
 
                 def _maybe_yolo(force: bool = False):
                     """Run YOLO on a stride so CHECK/REC don't lock FPS at ~10."""
@@ -1217,7 +1231,8 @@ def main() -> int:
                         play_phase = ev.PlayPhase.CONFIRM
                         confirm_until = now + confirm_s
                         yolo_stride_i = 0
-                        print("  motion → CHECK")
+                        motion_hits = 0
+                        print("  motion -> CHECK")
                         det_l, det_r = _maybe_yolo(force=True)
                         if det_l is not None or det_r is not None:
                             n_pre = _start_record_from_hit(
@@ -1315,30 +1330,40 @@ def main() -> int:
 
             elif mode == Mode.RESULT and last_event is not None:
                 phase_name = "RESULT"
-                if last_event.call == ev.EventCall.GOAL:
-                    ball_call, banner, color = "goal", "GOAL", plane.COL_CALL_GREEN
-                elif last_event.call == ev.EventCall.WIDE:
-                    ball_call, banner, color = "wide", "WIDE", plane.COL_CALL_RED
-                elif last_event.call == ev.EventCall.POST:
-                    ball_call, banner, color = "post", "ON POST", plane.COL_CALL_BLUE
-                elif last_event.call == ev.EventCall.SHORT:
-                    ball_call, banner, color = "none", "TOO SHORT", ui.WARN
-                else:
-                    # NO CROSS / NO 3D — use decide banner; drop big flash near auto-return
-                    ball_call, banner, color = "none", last_event.banner, ui.WARN
-                    if result_until > 0 and (result_until - now) < 0.35:
-                        banner = ""
+                copy = ui.explain_call(
+                    last_event.banner,
+                    call_value=last_event.call.value,
+                    tech_note=last_event.message or "",
+                )
+                ball_call = {
+                    ev.EventCall.GOAL: "goal",
+                    ev.EventCall.WIDE: "wide",
+                    ev.EventCall.POST: "post",
+                }.get(last_event.call, "none")
+                banner, color = copy.short, copy.color
+                # Drop big flash near auto-return so Watch doesn't feel stuck
+                if (
+                    last_event.call not in (
+                        ev.EventCall.GOAL, ev.EventCall.WIDE, ev.EventCall.POST,
+                    )
+                    and result_until > 0
+                    and (result_until - now) < 0.35
+                ):
+                    banner = ""
 
             elif mode == Mode.REPLAY and last_event is not None:
                 phase_name = "REPLAY"
-                if last_event.call == ev.EventCall.GOAL:
-                    ball_call, banner, color = "goal", "GOAL", plane.COL_CALL_GREEN
-                elif last_event.call == ev.EventCall.WIDE:
-                    ball_call, banner, color = "wide", "WIDE", plane.COL_CALL_RED
-                elif last_event.call == ev.EventCall.POST:
-                    ball_call, banner, color = "post", "ON POST", plane.COL_CALL_BLUE
-                else:
-                    ball_call, banner, color = ring_call, last_event.banner, ui.WARN
+                copy = ui.explain_call(
+                    last_event.banner,
+                    call_value=last_event.call.value,
+                    tech_note=last_event.message or "",
+                )
+                ball_call = {
+                    ev.EventCall.GOAL: "goal",
+                    ev.EventCall.WIDE: "wide",
+                    ev.EventCall.POST: "post",
+                }.get(last_event.call, ring_call or "none")
+                banner, color = copy.short, copy.color
                 if last_event.dets and replay_idx < len(last_event.dets):
                     fd = last_event.dets[replay_idx]
                     _paint_det(disp_l, fd.det_l)
@@ -1437,7 +1462,20 @@ def main() -> int:
                 align_progress=(
                     len(clicks.far_l), len(clicks.far_r),
                     snap_l is not None, snap_r is not None,
+                ) if mode == Mode.ALIGN else None,
+                align_ctx=(
+                    ui.AlignContext(
+                        baseline_m=baseline,
+                        behind_m=behind,
+                        h_left_deg=h_left,
+                        h_right_deg=h_right,
+                        v_angle_deg=v_angle,
+                        rotate_deg=rotate_deg,
+                        goal_txt=goal_txt,
+                        gaa_mode=gaa_mode,
+                    ) if mode == Mode.ALIGN else None
                 ),
+                align_toast=(toast if mode == Mode.ALIGN and now < toast_until else ""),
                 call_banner=(ball_call, banner, color) if banner else None,
                 help_checklist=checklist,
                 help_aligned=aligned,

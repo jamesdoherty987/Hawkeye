@@ -199,6 +199,109 @@ class AlignContext:
     gaa_mode: bool = False
 
 
+@dataclass(frozen=True)
+class CallCopy:
+    """Plain-language decision text for operators (not engineers)."""
+
+    title: str
+    meaning: str
+    next_step: str
+    color: tuple[int, int, int]
+    short: str = ""  # compact dock / chip label
+
+
+def explain_call(
+    banner: str | None,
+    *,
+    call_value: str | None = None,
+    tech_note: str = "",
+) -> CallCopy:
+    """
+    Turn GOAL / WIDE / NO 3D / … into a headline + what it means + what to do.
+
+    Prefer the decide `banner` string; `call_value` is a fallback (e.g. event_call.value).
+    """
+    raw = (banner or call_value or "").strip().upper().replace("_", " ")
+    note = (tech_note or "").strip()
+
+    if raw in ("GOAL",):
+        return CallCopy(
+            title="GOAL",
+            meaning="Ball crossed the goal plane between the posts.",
+            next_step="Call stands. Press Enter to close, or I to watch again.",
+            color=GOAL,
+            short="GOAL",
+        )
+    if raw in ("WIDE",):
+        return CallCopy(
+            title="WIDE",
+            meaning="Ball crossed the goal plane outside the posts.",
+            next_step="Missed left or right of the uprights. Enter closes Call.",
+            color=WIDE,
+            short="WIDE",
+        )
+    if raw in ("ON POST", "POST"):
+        return CallCopy(
+            title="ON POST",
+            meaning="Ball path skimmed a post at the goal plane.",
+            next_step="Borderline hit. Enter closes Call, I replays.",
+            color=ACCENT,
+            short="ON POST",
+        )
+    if raw in ("TOO SHORT", "SHORT"):
+        return CallCopy(
+            title="TOO SHORT",
+            meaning="The clip was too brief to make a fair call.",
+            next_step="Wait for a longer shot, or arm detect again with D.",
+            color=WARN,
+            short="TOO SHORT",
+        )
+    if raw in ("NO 3D", "NO DEPTH", "NODEPTH"):
+        return CallCopy(
+            title="NO DEPTH",
+            meaning=(
+                "Ball was never locked in BOTH cameras at once, "
+                "so depth could not be measured. This is not a stereo crash."
+            ),
+            next_step=(
+                "Press A to re-line posts if yellow looks off. "
+                "Check lighting and that the ball is visible left+right."
+            ),
+            color=WARN,
+            short="NO DEPTH",
+        )
+    if raw in ("NO CROSS", "NO_CROSS", "NONE"):
+        return CallCopy(
+            title="NO CROSS",
+            meaning=(
+                "Ball was tracked in 3D but never crossed the goal plane "
+                "(stayed short or stayed field-side)."
+            ),
+            next_step="Not a goal/wide. Enter closes Call, I replays the clip.",
+            color=WARN,
+            short="NO CROSS",
+        )
+
+    # Unknown / custom banner — still explain something useful
+    title = raw or "NO CALL"
+    meaning = note or "Hawkeye could not classify this clip."
+    return CallCopy(
+        title=title,
+        meaning=meaning,
+        next_step="Enter closes Call. Press A to re-Align if posts look off.",
+        color=WARN,
+        short=title[:16] or "NO CALL",
+    )
+
+
+def call_popup_lines(copy: CallCopy, *, eta_s: float | None = None) -> list[str]:
+    """Extra lines under the decision title for draw_decision_popup."""
+    lines = [copy.meaning, copy.next_step]
+    if eta_s is not None and eta_s > 0:
+        lines.append(f"Closes automatically in {eta_s:.1f}s")
+    return lines
+
+
 def draw_start_screen(
     width: int,
     height: int,
@@ -237,20 +340,20 @@ def draw_start_screen(
 
     # Left: what happens next
     mode_txt = info.mode_label or ("Offline video" if info.video_mode else "Live cameras")
-    next_title = "READY TO WATCH" if info.plane_ready else "NEXT: ALIGN THE POSTS"
+    next_title = "READY TO WATCH" if info.plane_ready else "NEXT: LINE UP THE POSTS"
     next_body = (
         [
-            "1. Enter starts LIVE dual feed",
-            "2. Press D when you want detect / calls",
-            "3. A = re-Align posts anytime",
-            "4. Q quits",
+            "1. Enter = live dual camera view",
+            "2. D = start watching for shots (detect)",
+            "3. A = re-line posts if yellow looks off",
+            "4. Q = quit",
         ]
         if info.plane_ready
         else [
-            "1. Enter starts LIVE (Align opens on first clip)",
-            "2. Mark FAR post BOTTOM then TOP on LEFT cam",
-            "3. Same FAR post BOTTOM then TOP on RIGHT cam",
-            "4. Drag to fine-tune, Enter to lock",
+            "1. Enter = live view, then mark the posts",
+            "2. LEFT cam: far post BOTTOM, then TOP",
+            "3. RIGHT cam: same far post BOTTOM, then TOP",
+            "4. Enter locks  |  D later starts detect",
         ]
     )
     card_h = 52 + 28 + len(next_body) * 26 + 20
@@ -317,12 +420,37 @@ def draw_start_screen(
         _text(img, value, (right_x + 118, y), 0.40, TEXT, 1)
         y += 26
 
+    # Call glossary — what the big words mean later
+    glossary = [
+        ("GOAL", "Ball crossed between the posts", GOAL),
+        ("WIDE", "Crossed the plane outside posts", WIDE),
+        ("NO DEPTH", "Ball not locked in both cams", WARN),
+        ("NO CROSS", "Tracked, but never reached plane", WARN),
+    ]
+    g_y0 = max(top_y + card_h, top_y + rig_h) + 18
+    g_h = 28 + 2 * 22 + 16
+    col2 = left_x + col_w + gap
+    _fill_round(img, left_x, g_y0, left_x + col_w * 2 + gap, g_y0 + g_h, BG_ELEV, 12, 0.96)
+    cv2.rectangle(
+        img, (left_x, g_y0), (left_x + col_w * 2 + gap, g_y0 + g_h), LINE_SOFT, 1, cv2.LINE_AA,
+    )
+    _text(img, "WHAT THE CALLS MEAN", (left_x + 20, g_y0 + 22), 0.38, FAINT, 1)
+    pairs = [
+        (left_x + 20, g_y0 + 48, glossary[0]),
+        (left_x + 20, g_y0 + 70, glossary[1]),
+        (col2 + 20, g_y0 + 48, glossary[2]),
+        (col2 + 20, g_y0 + 70, glossary[3]),
+    ]
+    for x, yy, (lab, meaning, col) in pairs:
+        _text(img, lab, (x, yy), 0.40, col, 1)
+        _text(img, meaning, (x + 108, yy), 0.38, MUTED, 1)
+
     # CTA
-    cta = "Press  Enter  to  Start" if info.plane_ready else "Press  Enter  -  then Align posts"
+    cta = "Press  Enter  to  Start" if info.plane_ready else "Press  Enter  -  then line up posts"
     cw, ch = _text_size(cta, 0.68, 2)
     btn_w, btn_h = cw + 56, ch + 28
     bx0 = (w - btn_w) // 2
-    by0 = max(top_y + card_h, top_y + rig_h) + 28
+    by0 = g_y0 + g_h + 22
     border = tuple(int(c * (0.65 + 0.35 * pulse)) for c in ACCENT)
     _fill_round(img, bx0, by0, bx0 + btn_w, by0 + btn_h, BG_SOFT, 14, 0.98)
     cv2.rectangle(img, (bx0, by0), (bx0 + btn_w, by0 + btn_h), border, 2, cv2.LINE_AA)
@@ -331,9 +459,9 @@ def draw_start_screen(
     if info.hint:
         hint = info.hint
     elif info.plane_ready:
-        hint = "Enter = LIVE   |   D later = detect   |   A = re-Align   |   Q quit"
+        hint = "Enter = live view   |   D = detect shots   |   A = re-line posts   |   Q quit"
     else:
-        hint = "Far post = across the goal mouth   |   BOT then TOP on each camera   |   Q quit"
+        hint = "Far post = across the goal mouth   |   bottom then top on each camera   |   Q quit"
     hw, _ = _text_size(hint, 0.40, 1)
     _text(img, hint, ((w - hw) // 2, by0 + btn_h + 28), 0.40, FAINT, 1)
 
@@ -383,7 +511,9 @@ def draw_top_bar(img: np.ndarray, hud: HudInfo) -> int:
     mid_chips: list[tuple[str, tuple[int, int, int]]] = []
     if hud.phase and hud.phase != hud.mode_name:
         mid_chips.append((hud.phase, mode_color(hud.phase)))
-    mid_chips.append(("ALIGNED" if hud.aligned else "ALIGN NEEDED", OK if hud.aligned else WARN))
+    mid_chips.append(
+        ("POSTS OK" if hud.aligned else "LINE UP POSTS", OK if hud.aligned else WARN)
+    )
     if hud.video_mode:
         mid_chips.append(("VIDEO", ACCENT))
     for label, fg in mid_chips:
@@ -480,42 +610,42 @@ def get_calib_step(
     if far_l < 1:
         return CalibStep(
             0, "L", "BOTTOM",
-            "Click BOTTOM of the FAR post",
-            "LEFT camera only  -  far post = across the mouth, not the near upright",
+            "Click the BOTTOM of the far post",
+            "LEFT camera - far post is across the goal, not the near upright",
             False,
         )
     if far_l < 2:
         return CalibStep(
             1, "L", "TOP",
-            "Click TOP of that same post",
-            "Still LEFT  -  highest visible point on the same yellow upright",
+            "Click the TOP of that same post",
+            "Still LEFT - highest point you can see on the same upright",
             False,
         )
     if far_r < 1:
         return CalibStep(
             2, "R", "BOTTOM",
-            "Click BOTTOM of the FAR post",
-            "RIGHT camera now  -  same physical post as on the left view",
+            "Click the BOTTOM of the far post",
+            "RIGHT camera - same physical post you marked on the left",
             False,
         )
     if far_r < 2:
         return CalibStep(
             3, "R", "TOP",
-            "Click TOP of that same post",
-            "Last mark  -  locks yellow posts on both cameras",
+            "Click the TOP of that same post",
+            "Last mark - yellow posts lock on both cameras",
             False,
         )
     if snap_l and snap_r:
         return CalibStep(
             4, "", "",
             "Posts locked on both cameras",
-            "Drag either view to nudge  -  Enter saves and continues  -  Z undo / C restart",
+            "Drag to nudge if yellow is off - Enter when it looks right",
             True,
         )
     return CalibStep(
         3, "R", "TOP",
         "Finish the last mark",
-        "Need TOP on the RIGHT view",
+        "Need TOP on the RIGHT camera",
         False,
     )
 
@@ -526,10 +656,14 @@ def draw_align_progress(
     far_r: int,
     snap_l: bool,
     snap_r: bool,
+    *,
+    ctx: AlignContext | None = None,
+    toast: str = "",
 ) -> None:
+    """Full-width Align HUD (spans both cameras — avoids half-pane text cutoff)."""
     h, w = img.shape[:2]
     step = get_calib_step(far_l, far_r, snap_l, snap_r)
-    labels = ["L · bottom", "L · top", "R · bottom", "R · top"]
+    labels = ["L bot", "L top", "R bot", "R top"]
     done_flags = [
         far_l >= 1,
         far_l >= 2 or snap_l,
@@ -537,21 +671,27 @@ def draw_align_progress(
         far_r >= 2 or snap_r,
     ]
     n = 4
-    total_w = min(720, w - 40)
+    total_w = min(760, w - 32)
     x0 = (w - total_w) // 2
-    y = 26
+    y = 18
     gap = total_w // n
+    box_h = 118 if not step.done else 96
+    if ctx is not None:
+        box_h += 18
+    if toast:
+        box_h += 18
 
-    _fill_round(img, x0 - 16, y - 16, x0 + total_w + 16, y + 52, BG, 14, 0.72)
+    _fill_round(img, x0 - 14, y - 10, x0 + total_w + 14, y + box_h, BG, 14, 0.82)
     cv2.rectangle(
-        img, (x0 - 16, y - 16), (x0 + total_w + 16, y + 52), LINE_SOFT, 1, cv2.LINE_AA,
+        img, (x0 - 14, y - 10), (x0 + total_w + 14, y + box_h),
+        OK if step.done else ACCENT, 1, cv2.LINE_AA,
     )
-    hdr = "ALIGN POSTS" if not step.done else "ALIGN COMPLETE"
+    hdr = "ALIGN COMPLETE" if step.done else "ALIGN POSTS"
     hw, _ = _text_size(hdr, 0.42, 1)
-    _text(img, hdr, (x0, y - 2), 0.42, ACCENT if not step.done else OK, 1)
+    _text(img, hdr, (x0, y + 2), 0.42, OK if step.done else ACCENT, 1)
     if not step.done:
         sub = f"Step {step.index + 1} of 4"
-        _text(img, sub, (x0 + hw + 14, y - 2), 0.38, MUTED, 1)
+        _text(img, sub, (x0 + hw + 14, y + 2), 0.38, MUTED, 1)
 
     for i, label in enumerate(labels):
         cx = x0 + i * gap + gap // 2
@@ -563,29 +703,48 @@ def draw_align_progress(
             col = ACCENT
         else:
             col = MUTED
-        radius = 12 if current else 9
+        radius = 11 if current else 8
         fill = col if done else (BG_SOFT if current else LINE)
-        cv2.circle(img, (cx, y + 22), radius, fill, -1, cv2.LINE_AA)
-        cv2.circle(img, (cx, y + 22), radius, col, 2, cv2.LINE_AA)
+        cy = y + 28
+        cv2.circle(img, (cx, cy), radius, fill, -1, cv2.LINE_AA)
+        cv2.circle(img, (cx, cy), radius, col, 2, cv2.LINE_AA)
         if current:
-            cv2.circle(img, (cx, y + 22), radius + 5, col, 1, cv2.LINE_AA)
+            cv2.circle(img, (cx, cy), radius + 4, col, 1, cv2.LINE_AA)
         if done:
-            # check mark
-            cv2.line(
-                img, (cx - 4, y + 22), (cx - 1, y + 25), TEXT, 2, cv2.LINE_AA,
-            )
-            cv2.line(
-                img, (cx - 1, y + 25), (cx + 5, y + 18), TEXT, 2, cv2.LINE_AA,
-            )
+            cv2.line(img, (cx - 4, cy), (cx - 1, cy + 3), TEXT, 2, cv2.LINE_AA)
+            cv2.line(img, (cx - 1, cy + 3), (cx + 5, cy - 4), TEXT, 2, cv2.LINE_AA)
         else:
-            _text(img, str(i + 1), (cx - 4, y + 27), 0.40, TEXT if current else MUTED, 1)
+            _text(img, str(i + 1), (cx - 4, cy + 5), 0.38, TEXT if current else MUTED, 1)
         if i < n - 1:
             x1 = cx + radius + 3
-            x2 = x0 + (i + 1) * gap + gap // 2 - 12
-            link = OK if done else LINE
-            cv2.line(img, (x1, y + 22), (x2, y + 22), link, 2, cv2.LINE_AA)
-        tw, _ = _text_size(label, 0.36, 1)
-        _text(img, label, (cx - tw // 2, y + 46), 0.36, col, 1)
+            x2 = x0 + (i + 1) * gap + gap // 2 - 11
+            cv2.line(img, (x1, cy), (x2, cy), OK if done else LINE, 2, cv2.LINE_AA)
+        tw, _ = _text_size(label, 0.34, 1)
+        _text(img, label, (cx - tw // 2, cy + 22), 0.34, col, 1)
+
+    # Full-width instruction — readable across both panes
+    title = step.title if not step.done else "Posts locked - drag to fine-tune, then Enter"
+    detail = step.detail if not step.done else (
+        "Yellow posts should sit on your BOT-TOP marks"
+    )
+    ty = y + 62
+    tw, th = _text_size(title, 0.58, 2)
+    _text(img, title, ((w - tw) // 2, ty + th), 0.58, TEXT, 2)
+    tw2, th2 = _text_size(detail, 0.40, 1)
+    _text(img, detail, ((w - tw2) // 2, ty + th + th2 + 10), 0.40, MUTED, 1)
+    y_extra = ty + th + th2 + 14
+    if ctx is not None:
+        rig = (
+            f"{ctx.goal_txt or ('GAA' if ctx.gaa_mode else 'Goal')}  "
+            f"base {ctx.baseline_m:.2f}m  behind {ctx.behind_m * 100:.0f}cm  "
+            f"H {ctx.h_left_deg:+.0f}/{ctx.h_right_deg:+.0f}  V {ctx.v_angle_deg:.0f}"
+        )
+        tw3, th3 = _text_size(rig, 0.34, 1)
+        _text(img, rig, ((w - tw3) // 2, y_extra + th3 + 4), 0.34, FAINT, 1)
+        y_extra += th3 + 8
+    if toast:
+        tw4, th4 = _text_size(toast, 0.40, 1)
+        _text(img, toast, ((w - tw4) // 2, y_extra + th4 + 4), 0.40, WARN, 1)
 
 
 def _draw_post_guide(
@@ -636,6 +795,11 @@ def draw_calib_coach(
     toast: str = "",
     ctx: AlignContext | None = None,
 ) -> None:
+    """
+    Per-camera Align cues only (dim / border / click target).
+    Long instructions go on the full-width strip via draw_align_progress(..., ctx=).
+    """
+    _ = ctx  # rig numbers drawn full-width on the pair strip
     pulse = 0.55 + 0.45 * abs((now * 2.0) % 2.0 - 1.0)
 
     def _dim(img: np.ndarray, amount: float = 0.55) -> None:
@@ -649,137 +813,59 @@ def draw_calib_coach(
 
     def _idle_badge(img: np.ndarray, label: str) -> None:
         hh, ww = img.shape[:2]
-        tw, th = _text_size(label, 0.50, 1)
-        x0 = (ww - tw) // 2 - 14
-        y0 = 20
-        _fill_round(img, x0, y0, x0 + tw + 28, y0 + th + 16, BG, 10, 0.75)
-        _text(img, label, (x0 + 14, y0 + th + 6), 0.50, FAINT, 1)
+        tw, th = _text_size(label, 0.48, 1)
+        x0 = (ww - tw) // 2 - 12
+        y0 = max(24, hh // 2 - 12)
+        _fill_round(img, x0, y0, x0 + tw + 24, y0 + th + 14, BG, 10, 0.78)
+        _text(img, label, (x0 + 12, y0 + th + 6), 0.48, FAINT, 1)
 
-    def _rig_panel(img: np.ndarray) -> None:
-        if ctx is None:
-            return
+    def _click_target(img: np.ndarray) -> None:
         hh, ww = img.shape[:2]
-        lines = [
-            ctx.goal_txt or ("GAA goal" if ctx.gaa_mode else "Custom goal"),
-            f"Baseline {ctx.baseline_m:.2f}m   behind {ctx.behind_m * 100:.0f}cm",
-            f"H L {ctx.h_left_deg:+.0f}  R {ctx.h_right_deg:+.0f} deg",
-            f"V {ctx.v_angle_deg:.0f} deg up   rotate {ctx.rotate_deg}",
-        ]
-        pad_x, pad_y = 12, 10
-        widths = [_text_size(ln, 0.36, 1)[0] for ln in lines]
-        box_w = min(ww - 16, max(widths) + pad_x * 2)
-        box_h = pad_y * 2 + len(lines) * 18
-        x0, y0 = 10, hh - box_h - 10
-        _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG, 10, 0.82)
-        cv2.rectangle(img, (x0, y0), (x0 + box_w, y0 + box_h), LINE_SOFT, 1, cv2.LINE_AA)
-        y = y0 + pad_y + 12
-        for i, ln in enumerate(lines):
-            _text(img, ln, (x0 + pad_x, y), 0.36, TEXT if i == 0 else MUTED, 1)
-            y += 18
-
-    def _prompt(img: np.ndarray, side_label: str) -> None:
-        hh, ww = img.shape[:2]
-        step_lbl = f"STEP  {step.index + 1}  /  4"
-        lines = [
-            step_lbl,
-            side_label,
-            step.title,
-            step.detail,
-            "Far post across the goal - yellow snaps to BOT-TOP clicks",
-        ]
-        scales = (0.40, 0.52, 0.72, 0.40, 0.34)
-        thicks = (1, 1, 2, 1, 1)
-        colors = (ACCENT, MUTED, TEXT, MUTED, FAINT)
-        pad_x, pad_y = 20, 14
-        widths, heights = [], []
-        for line, sc, th in zip(lines, scales, thicks):
-            tw, thh = _text_size(line, sc, th)
-            widths.append(tw)
-            heights.append(thh)
-        box_w = min(ww - 20, max(widths) + pad_x * 2)
-        box_h = sum(heights) + pad_y * 2 + 18
-        x0 = (ww - box_w) // 2
-        y0 = 58
-        _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG, 16, 0.90)
-        border = tuple(int(c * pulse + 50 * (1 - pulse)) for c in ACCENT)
-        cv2.rectangle(img, (x0, y0), (x0 + box_w, y0 + box_h), border, 2, cv2.LINE_AA)
-        y = y0 + pad_y + heights[0]
-        for line, sc, th, col, hhgt in zip(lines, scales, thicks, colors, heights):
-            tw, _ = _text_size(line, sc, th)
-            _text(img, line, (x0 + (box_w - tw) // 2, y), sc, col, th)
-            y += hhgt + 6
-
         _draw_post_guide(img, step.point, pulse)
-
         if step.point == "BOTTOM":
             ty = int(hh * 0.70)
         elif step.point == "TOP":
             ty = int(hh * 0.30)
         else:
-            _rig_panel(img)
             return
         tx = ww // 2
-        r = int(32 + 10 * pulse)
+        r = int(28 + 8 * pulse)
         cv2.circle(img, (tx, ty), r, ACCENT, 2, cv2.LINE_AA)
-        cv2.drawMarker(img, (tx, ty), ACCENT, cv2.MARKER_CROSS, 22, 2, cv2.LINE_AA)
-        tip = f"Click {step.point.lower()} of the far upright"
+        cv2.drawMarker(img, (tx, ty), ACCENT, cv2.MARKER_CROSS, 20, 2, cv2.LINE_AA)
+        tip = f"Click {step.point.lower()}"
         tw, _ = _text_size(tip, 0.42, 1)
         _fill_round(
-            img, tx - tw // 2 - 12, ty + r + 8, tx + tw // 2 + 12, ty + r + 32, BG, 8, 0.80,
+            img, tx - tw // 2 - 10, ty + r + 6, tx + tw // 2 + 10, ty + r + 28, BG, 8, 0.80,
         )
-        _text(img, tip, (tx - tw // 2, ty + r + 26), 0.42, ACCENT, 1)
+        _text(img, tip, (tx - tw // 2, ty + r + 22), 0.42, ACCENT, 1)
 
-        help_l = "Z undo  |  C restart  |  click only on the bright camera"
-        tw, _ = _text_size(help_l, 0.36, 1)
-        _text(img, help_l, ((ww - tw) // 2, hh - 18), 0.36, FAINT, 1)
-        _rig_panel(img)
-
-    def _ready(img: np.ndarray) -> None:
+    def _side_chip(img: np.ndarray, label: str, color: tuple[int, int, int]) -> None:
         hh, ww = img.shape[:2]
-        _active_border(img, OK)
-        lines = (
-            "POSTS LOCKED",
-            "Yellow posts should sit on your BOT-TOP marks",
-            "Drag to fine-tune  |  Enter when ready  |  A later to re-Align",
+        tw, th = _text_size(label, 0.46, 1)
+        x0, y0 = 12, max(12, hh - th - 28)
+        _fill_round(img, x0, y0, x0 + tw + 20, y0 + th + 14, BG, 8, 0.82)
+        cv2.rectangle(
+            img, (x0, y0), (x0 + tw + 20, y0 + th + 14), color, 1, cv2.LINE_AA,
         )
-        scales = (0.70, 0.40, 0.38)
-        heights = [
-            _text_size(l, sc, 2 if i == 0 else 1)[1]
-            for i, (l, sc) in enumerate(zip(lines, scales))
-        ]
-        widths = [
-            _text_size(l, sc, 2 if i == 0 else 1)[0]
-            for i, (l, sc) in enumerate(zip(lines, scales))
-        ]
-        box_w = max(widths) + 40
-        box_h = sum(heights) + 40
-        x0 = (ww - box_w) // 2
-        y0 = 58
-        _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG, 14, 0.88)
-        cv2.rectangle(img, (x0, y0), (x0 + box_w, y0 + box_h), OK, 2, cv2.LINE_AA)
-        y = y0 + 22 + heights[0]
-        for i, (line, sc) in enumerate(zip(lines, scales)):
-            tw, _ = _text_size(line, sc, 2 if i == 0 else 1)
-            _text(
-                img, line, (x0 + (box_w - tw) // 2, y), sc,
-                OK if i == 0 else MUTED, 2 if i == 0 else 1,
-            )
-            y += heights[i] + 10
-        _rig_panel(img)
+        _text(img, label, (x0 + 10, y0 + th + 6), 0.46, color, 1)
 
     if step.done:
-        _ready(img_l)
-        _ready(img_r)
+        _active_border(img_l, OK)
+        _active_border(img_r, OK)
+        _side_chip(img_l, "LOCKED - drag or Enter", OK)
+        _side_chip(img_r, "LOCKED - drag or Enter", OK)
     elif step.side == "L":
         _dim(img_r, 0.58)
-        _idle_badge(img_r, "RIGHT  -  waiting")
+        _idle_badge(img_r, "RIGHT waiting")
         _active_border(img_l, ACCENT)
-        _prompt(img_l, "LEFT CAMERA  -  click here")
+        _click_target(img_l)
+        _side_chip(img_l, "LEFT - click here", ACCENT)
     elif step.side == "R":
         _dim(img_l, 0.58)
-        _idle_badge(img_l, "LEFT  -  done")
+        _idle_badge(img_l, "LEFT done")
         _active_border(img_r, ACCENT)
-        _prompt(img_r, "RIGHT CAMERA  -  click here")
+        _click_target(img_r)
+        _side_chip(img_r, "RIGHT - click here", ACCENT)
 
     if toast:
         draw_toast(img_l, toast)
@@ -791,18 +877,29 @@ def draw_call_banner(
     call: str,
     banner: str,
     color: tuple[int, int, int],
+    *,
+    subtitle: str = "",
 ) -> None:
     if not banner:
         return
     h, w = img.shape[:2]
-    label = banner.upper()
-    tw, th = _text_size(label, 1.1, 3)
-    pw, ph = tw + 48, th + 28
+    copy = explain_call(banner, call_value=call)
+    label = copy.short or banner.upper()
+    sub = (subtitle or copy.meaning).strip()
+    # Keep subtitle short for the thin banner
+    if len(sub) > 64:
+        sub = sub[:61] + "..."
+    tw, th = _text_size(label, 1.0, 3)
+    tw2, th2 = _text_size(sub, 0.40, 1) if sub else (0, 0)
+    pw = max(tw, tw2) + 48
+    ph = th + (th2 + 12 if sub else 0) + 28
     x0 = (w - pw) // 2
-    y0 = 70
-    _fill_round(img, x0, y0, x0 + pw, y0 + ph, BG, 14, 0.78)
+    y0 = 56
+    _fill_round(img, x0, y0, x0 + pw, y0 + ph, BG, 14, 0.82)
     cv2.rectangle(img, (x0, y0), (x0 + pw, y0 + ph), color, 3, cv2.LINE_AA)
-    _text(img, label, (x0 + 24, y0 + ph - 14), 1.1, color, 3)
+    _text(img, label, (x0 + (pw - tw) // 2, y0 + th + 14), 1.0, color, 3)
+    if sub:
+        _text(img, sub, (x0 + (pw - tw2) // 2, y0 + ph - 12), 0.40, MUTED, 1)
 
 
 def draw_live_badge(
@@ -1034,6 +1131,8 @@ def compose_chrome(
     accent: tuple[int, int, int] | None,
     *,
     align_progress: tuple[int, int, bool, bool] | None = None,
+    align_ctx: AlignContext | None = None,
+    align_toast: str = "",
     call_banner: tuple[str, str, tuple[int, int, int]] | None = None,
     help_checklist: list[tuple[str, bool]] | None = None,
     help_aligned: bool = False,
@@ -1066,7 +1165,9 @@ def compose_chrome(
         draw_info_rail(region, hud)
 
     if align_progress is not None and hud.mode_name == "ALIGN":
-        draw_align_progress(region, *align_progress)
+        draw_align_progress(
+            region, *align_progress, ctx=align_ctx, toast=align_toast,
+        )
 
     if call_banner is not None and call_banner[1]:
         draw_call_banner(region, call_banner[0], call_banner[1], call_banner[2])
@@ -1143,53 +1244,51 @@ def dock_for_mode(
         step = get_calib_step(far_l, far_r, snap_l, snap_r)
         if step.done or aligned:
             return (
-                "Posts locked — drag to nudge  ·  click a cam to re-mark  ·  Enter when ready",
-                ["Drag nudge", "Click re-mark", "Z undo", "Enter"],
+                "Posts locked - drag to nudge, Enter when the yellow posts look right",
+                ["Drag nudge", "Z undo", "Enter done", "H help"],
                 PLAY,
             )
         return (
-            f"{step.title}  ·  {step.detail}",
+            f"{step.title}  -  {step.detail}",
             ["Click mark", "Z undo", "C restart", "H help"],
             ACCENT,
         )
     if mode_name == "RESULT":
-        label = (event or "—").upper().replace("_", " ")
+        copy = explain_call(event)
         eta = f" in {result_eta}" if result_eta else ""
-        accent = GOAL if label == "GOAL" else (
-            WIDE if label == "WIDE" else (ACCENT if label == "ON POST" else WARN)
-        )
         return (
-            f"{label}   ·   returning to watch{eta}",
-            ["Enter watch now", "I replay", "A align", "H help"],
-            accent,
+            f"{copy.short}  -  {copy.meaning}  -  back to live{eta}",
+            ["Enter now", "I replay", "A re-line posts", "H help"],
+            copy.color,
         )
     if mode_name == "REPLAY":
+        copy = explain_call(event)
         return (
-            f"Replay  {replay_idx + 1}/{max(replay_n, 1)}   {(event or '—').upper()}   ·   distance on frame",
-            ["Space pause", "←/→ scrub", "Enter watch", "H help"],
+            f"Replay {replay_idx + 1}/{max(replay_n, 1)}  -  {copy.short}  -  {copy.meaning}",
+            ["Space pause", "Enter close", "H help"],
             REPLAY,
         )
     if processing:
         return (
-            "Deciding call in background — still watching",
-            ["A align", "E AE", "H help"],
+            "Working out the call in the background - live view keeps running",
+            ["A re-line posts", "E AE", "H help"],
             WARN,
         )
     if play_phase == "REC":
         return (
-            f"Recording event  ·  {rec_frames} frames",
-            ["auto-stop when ball leaves", "A align", "H help"],
+            f"Recording this shot  -  {rec_frames} frames",
+            ["stops when ball leaves", "A re-line", "H help"],
             BAD,
         )
     if play_phase == "CHECK":
         return (
-            "Motion seen — confirming ball…",
-            ["A align", "E AE", "H help"],
+            "Motion seen - checking if it is the ball...",
+            ["A re-line posts", "E AE", "H help"],
             WARN,
         )
-    ae = "AE on" if ae_on else "AE off"
+    ae = "auto-exposure on" if ae_on else "auto-exposure off"
     return (
-        f"Listening for motion  ·  {ae}  ·  {ball_status}",
-        ["A align", "E AE", "H help", "Q quit"],
+        f"Watching for motion  -  {ae}  -  {ball_status}",
+        ["A re-line posts", "E AE", "H help", "Q quit"],
         PLAY,
     )

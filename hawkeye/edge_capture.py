@@ -28,7 +28,7 @@ from hawkeye import event_package as pkg
 from hawkeye import stereo_config as cfg
 from hawkeye import stereo_plane_calib as plane
 from hawkeye.settings import apply_settings, get_settings
-from hawkeye.sky_motion import SkyMotionDetector
+from hawkeye.sky_motion import SkyMotionDetector, is_significant_motion
 
 WINDOW = "Hawkeye Edge (Pi)"
 
@@ -162,13 +162,17 @@ def main(argv: list[str] | None = None) -> int:
         min_blob_area=settings.motion_min_blob_area,
         max_blob_area=settings.motion_max_blob_area,
         diff_threshold=settings.motion_diff_threshold,
+        max_mask_frac=settings.motion_max_mask_frac,
     )
     motion_r = SkyMotionDetector(
         warmup_frames=settings.motion_warmup_frames,
         min_blob_area=settings.motion_min_blob_area,
         max_blob_area=settings.motion_max_blob_area,
         diff_threshold=settings.motion_diff_threshold,
+        max_mask_frac=settings.motion_max_mask_frac,
     )
+    hit_need = max(1, int(settings.motion_hit_frames))
+    motion_hits = 0
 
     preroll_n = 30
     preroll_l: deque[np.ndarray] = deque(maxlen=preroll_n)
@@ -200,6 +204,8 @@ def main(argv: list[str] | None = None) -> int:
         f"(--preview-fps; 30 is max, often too heavy)\n"
         f"  Detect   OFF until laptop presses D (writes {pkg.DETECT_ON_NAME})\n"
         f"  Motion every {process_every} frame(s)  "
+        f"need {hit_need} hits  thr={settings.motion_diff_threshold}  "
+        f"min_area={settings.motion_min_blob_area:.0f}  "
         f"pre-roll={pre_roll_s:.1f}s  lost={lost_s:.1f}s  max={max_s:.1f}s\n"
         f"  Laptop:  python hawkeye.py --from-pi\n"
         f"  Stop: Ctrl+C"
@@ -283,15 +289,16 @@ def main(argv: list[str] | None = None) -> int:
 
             if want_detect != detect_armed:
                 detect_armed = want_detect
+                motion_hits = 0
                 if detect_armed:
-                    print("  → DETECT ON (laptop armed) — motion clips enabled")
+                    print("  -> DETECT ON (laptop armed) - motion clips enabled")
                     motion_l.reset()
                     motion_r.reset()
                     cooldown_until = now + 0.5
                 else:
-                    print("  → DETECT OFF — LIVE preview only (no motion/REC)")
+                    print("  -> DETECT OFF - LIVE preview only (no motion/REC)")
                     if recording:
-                        print("  (dropped in-progress REC — detect disarmed)")
+                        print("  (dropped in-progress REC - detect disarmed)")
                     recording = False
                     rec_l, rec_r = [], []
                     motion_l.reset()
@@ -337,9 +344,18 @@ def main(argv: list[str] | None = None) -> int:
                     small_l, small_r = view_l, view_r
                 res_l = motion_l.process(small_l)
                 res_r = motion_r.process(small_r)
-                motion = bool(
-                    (res_l.ready and res_l.blobs) or (res_r.ready and res_r.blobs)
-                )
+                # Ignore whole-frame shake (camera nudge) and tiny speckles
+                hit_l = res_l.ready and is_significant_motion(res_l)
+                hit_r = res_r.ready and is_significant_motion(res_r)
+                if res_l.shake or res_r.shake:
+                    motion_hits = 0
+                    motion = False
+                elif hit_l or hit_r:
+                    motion_hits += 1
+                    motion = motion_hits >= hit_need
+                else:
+                    motion_hits = 0
+                    motion = False
             frame_i += 1
 
             if detect_armed and recording:
@@ -354,6 +370,7 @@ def main(argv: list[str] | None = None) -> int:
                     frames_l, frames_r = rec_l[:n], rec_r[:n]
                     recording = False
                     rec_l, rec_r = [], []
+                    motion_hits = 0
                     cooldown_until = now + cooldown_s
                     motion_l.reset()
                     motion_r.reset()
@@ -382,11 +399,12 @@ def main(argv: list[str] | None = None) -> int:
                     recording = True
                     rec_started = now
                     last_motion_t = now
+                    motion_hits = 0
                     rec_l = list(preroll_l)
                     rec_r = list(preroll_r)
                     print(
-                        f"  ◆ Motion → REC  "
-                        f"(pre-roll {len(rec_l)} frames)"
+                        f"  * Motion -> REC  "
+                        f"(pre-roll {len(rec_l)} frames, {hit_need} hits)"
                     )
 
             if args.preview:
