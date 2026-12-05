@@ -414,6 +414,17 @@ def open_camera(
     raise RuntimeError(last_err)
 
 
+def _linux_video_path(spec: int | str) -> int | str:
+    """Prefer /dev/videoN on Linux — stabler than OpenCV indexes after a stall."""
+    if platform.system() != "Linux":
+        return spec
+    if isinstance(spec, int) or str(spec).strip().isdigit():
+        path = Path(f"/dev/video{int(spec)}")
+        if path.exists():
+            return str(path)
+    return spec
+
+
 def open_camera_pair(
     left: int | str,
     right: int | str,
@@ -428,6 +439,8 @@ def open_camera_pair(
     """
     w = DEFAULT_CAM_W if width is None else int(width)
     h_cap = DEFAULT_CAM_H if height is None else int(height)
+    left = _linux_video_path(left)
+    right = _linux_video_path(right)
 
     def _open_handle(spec: int | str) -> cv2.VideoCapture:
         raw = str(spec).strip()
@@ -448,24 +461,61 @@ def open_camera_pair(
         configure_capture(cap, width=w, height=h_cap)
         return cap
 
-    print(f"  Opening pair L={left!r} R={right!r} (MJPG {w}×{h_cap}, dual-open)...")
-    cap_l = _open_handle(left)
-    cap_r = _open_handle(right)
+    def _release_pair(a, b) -> None:
+        for cap in (a, b):
+            if cap is None:
+                continue
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+    def _open_and_probe(first: int | str, second: int | str, *, label: str):
+        print(
+            f"  Opening pair L={left!r} R={right!r} "
+            f"(MJPG {w}×{h_cap}, dual-open{label})..."
+        )
+        # Open both handles before any long drain (order can matter on Pi USB)
+        cap_a = _open_handle(first)
+        cap_b = _open_handle(second)
+        try:
+            # Map back to L/R regardless of open order
+            if first == left:
+                cap_l, cap_r = cap_a, cap_b
+            else:
+                cap_l, cap_r = cap_b, cap_a
+            frame_l, frame_r = probe_dual_stream(cap_l, cap_r, pairs=12)
+            return cap_l, cap_r, frame_l, frame_r
+        except Exception:
+            _release_pair(cap_a, cap_b)
+            raise
+
     try:
-        frame_l, frame_r = probe_dual_stream(cap_l, cap_r, pairs=20)
-        hl, wl = frame_l.shape[:2]
-        hr, wr = frame_r.shape[:2]
-        print(f"  Pair OK — L {wl}×{hl}  R {wr}×{hr}")
-    except Exception:
+        cap_l, cap_r, frame_l, frame_r = _open_and_probe(left, right, label="")
+    except Exception as first_exc:
+        print(
+            f"  ! Dual-open failed ({first_exc}). "
+            "USB settle 1.5s, retry opening RIGHT first…"
+        )
+        time.sleep(1.5)
         try:
-            cap_l.release()
-        except Exception:
-            pass
-        try:
-            cap_r.release()
-        except Exception:
-            pass
-        raise
+            cap_l, cap_r, frame_l, frame_r = _open_and_probe(
+                right, left, label=", right-first",
+            )
+        except Exception as second_exc:
+            raise RuntimeError(
+                f"{second_exc}\n"
+                "  Recovery after Ctrl+C / USB stall:\n"
+                "    1)  sudo fuser -v /dev/video0 /dev/video1\n"
+                "    2)  sudo fuser -k /dev/video0 /dev/video1   # free stuck opens\n"
+                "    3)  unplug both cams 5s, replug (different USB hubs if possible)\n"
+                "    4)  python -m hawkeye.edge --out /mnt/share/pi_events "
+                "--left /dev/video0 --right /dev/video1 --preview-fps 15"
+            ) from second_exc
+
+    hl, wl = frame_l.shape[:2]
+    hr, wr = frame_r.shape[:2]
+    print(f"  Pair OK — L {wl}×{hl}  R {wr}×{hr}")
     return cap_l, cap_r
 
 
@@ -579,38 +629,71 @@ def list_working_cameras(
 def probe_dual_stream(
     cap_l: cv2.VideoCapture,
     cap_r: cv2.VideoCapture,
-    pairs: int = 40,
+    pairs: int = 12,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Alternate reads on both cams before YOLO / background threads.
     Raises RuntimeError if simultaneous streaming fails.
+    Aborts early if one cam stalls so Ctrl+C is not the only escape.
     """
+    pairs = max(6, int(pairs))
     print(f"  Dual-stream probe ({pairs} alternating reads)...")
     ok_l = ok_r = 0
+    fail_l = fail_r = 0
     last_l = last_r = None
     t0 = time.time()
     for i in range(pairs):
-        l_ok, frame_l = read_cam(cap_l)
-        r_ok, frame_r = read_cam(cap_r)
+        l_ok, frame_l, l_stall = read_cam_timed(cap_l, timeout_s=2.0)
+        r_ok, frame_r, r_stall = read_cam_timed(cap_r, timeout_s=2.0)
+        if l_stall or r_stall:
+            which = "both" if (l_stall and r_stall) else ("left" if l_stall else "right")
+            raise RuntimeError(
+                f"{which} cam read hung >2s (V4L2 select timeout). "
+                "Free devices (sudo fuser -k /dev/video0 /dev/video1) or replug USB."
+            )
         if l_ok and frame_l is not None:
             ok_l += 1
+            fail_l = 0
             last_l = frame_l
+        else:
+            fail_l += 1
         if r_ok and frame_r is not None:
             ok_r += 1
+            fail_r = 0
             last_r = frame_r
-        if i % 10 == 9:
+        else:
+            fail_r += 1
+        if i % 4 == 3 or i == pairs - 1:
             print(f"    pair {i + 1}/{pairs}: L={ok_l} R={ok_r} OK")
+        # One side dead while the other streams → USB stall; fail fast
+        if fail_l >= 3 and ok_r >= 3:
+            raise RuntimeError(
+                "Left cam stalled (V4L2 select timeout) while right kept streaming. "
+                "Usually a leftover open after Ctrl+C — free devices and retry."
+            )
+        if fail_r >= 3 and ok_l >= 3:
+            raise RuntimeError(
+                "Right cam stalled (V4L2 select timeout) while left kept streaming. "
+                "Usually a leftover open after Ctrl+C — free devices and retry."
+            )
+        if fail_l >= 4 and fail_r >= 4:
+            raise RuntimeError(
+                "Both cams stalled on read (V4L2 select timeout). "
+                "Free /dev/video* and replug USB."
+            )
         time.sleep(0.005)
     dt = max(time.time() - t0, 1e-6)
     print(
         f"  Dual-stream result: L {ok_l}/{pairs}  R {ok_r}/{pairs}  "
         f"in {dt:.2f}s (~{pairs / dt:.1f} pair/s)"
     )
-    if last_l is None or last_r is None or ok_l < pairs // 2 or ok_r < pairs // 2:
+    need = max(3, pairs // 2)
+    if last_l is None or last_r is None or ok_l < need or ok_r < need:
         raise RuntimeError(
             "Simultaneous OpenCV streaming failed (select timeout / USB stall). "
-            "Both devices work alone with v4l2-ctl, so use MJPG 640x480, open BOTH "
-            "devices before any background reader, and prefer USB2/3 ports on different hubs."
+            "Use MJPG 640x480, open BOTH devices before any background reader, "
+            "prefer --left /dev/video0 --right /dev/video1 --preview-fps 15, "
+            "and different USB hubs when possible."
         )
     return last_l, last_r
 
@@ -784,6 +867,34 @@ def resolve_camera_pair(
 def read_cam(cap: cv2.VideoCapture) -> tuple[bool, np.ndarray | None]:
     ok, frame = cap.read()
     return (True, frame) if (ok and frame is not None) else (False, None)
+
+
+def read_cam_timed(
+    cap: cv2.VideoCapture,
+    timeout_s: float = 2.0,
+) -> tuple[bool, np.ndarray | None, bool]:
+    """
+    Like read_cam, but give up after timeout_s so V4L2 select() stalls
+    don't freeze the process for ~10s each (OpenCV default).
+
+    Returns (ok, frame, stalled). If stalled, release the capture — do not reuse.
+    """
+    box: list = [False, None]
+
+    def _worker() -> None:
+        try:
+            ok, frame = cap.read()
+            box[0] = bool(ok and frame is not None)
+            box[1] = frame if box[0] else None
+        except Exception:
+            box[0], box[1] = False, None
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(max(0.2, float(timeout_s)))
+    if t.is_alive():
+        return False, None, True
+    return bool(box[0]), box[1], False
 
 
 def resolve_media_path(raw: str, kind: str) -> Path:

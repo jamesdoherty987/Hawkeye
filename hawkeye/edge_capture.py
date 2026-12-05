@@ -189,10 +189,12 @@ def main(argv: list[str] | None = None) -> int:
     except RuntimeError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         print(
-            "  Tip: run  python -m hawkeye.edge --list\n"
-            "    Use the printed paths or indexes, e.g.\n"
-            "      --left 4 --right 1\n"
-            "    Dual USB on Pi: prefer --preview-fps 15 (30 often stalls).",
+            "  Tip: prefer device paths + lower preview rate:\n"
+            "    python -m hawkeye.edge --out /mnt/share/pi_events "
+            "--left /dev/video0 --right /dev/video1 --preview-fps 15\n"
+            "  If select() timeout after Ctrl+C:\n"
+            "    sudo fuser -k /dev/video0 /dev/video1\n"
+            "    # or unplug both cams 5s and replug",
             file=sys.stderr,
         )
         return 1
@@ -200,10 +202,14 @@ def main(argv: list[str] | None = None) -> int:
         plane.save_cameras(cam_l, cam_r)
 
     # Light fix: camera AE on + gentle gain if NOIR frames are crushed dark
-    print(f"  Exposure L: {prefer_camera_auto_exposure(cap_l)}")
-    print(f"  Exposure R: {prefer_camera_auto_exposure(cap_r)}")
-    print(f"  {nudge_if_too_dark(cap_l, label='L')}")
-    print(f"  {nudge_if_too_dark(cap_r, label='R')}")
+    # (never block startup if AE ioctls misbehave)
+    try:
+        print(f"  Exposure L: {prefer_camera_auto_exposure(cap_l)}")
+        print(f"  Exposure R: {prefer_camera_auto_exposure(cap_r)}")
+        print(f"  {nudge_if_too_dark(cap_l, label='L')}")
+        print(f"  {nudge_if_too_dark(cap_r, label='R')}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ! Exposure tweak skipped: {exc}")
 
     motion_l = SkyMotionDetector(
         warmup_frames=settings.motion_warmup_frames,
