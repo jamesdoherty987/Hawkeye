@@ -27,10 +27,10 @@ from hawkeye import stereo_plane_calib as plane
 from hawkeye import ui
 from hawkeye.app_common import (
     Mode,
+    lock_align_geometry,
     nudge_click_pts,
     pin_from_clicks,
     print_mode_banner,
-    try_snap,
 )
 from hawkeye.qt_shell import HawkeyeShell
 from hawkeye.settings import AppSettings, goal_label
@@ -114,6 +114,9 @@ def run_from_pi(
         h_right = float(data.get("h_right_deg", -abs(h_left)))
         v_ang = float(data.get("v_angle_deg", v_ang))
         extend_up = float(data.get("extend_up_m", extend_up))
+        if data.get("baseline_m") is not None:
+            baseline = float(data["baseline_m"])
+            goal_txt = goal_label(gaa_mode, baseline, behind)
         rd = int(data.get("rotate_deg", rotate_deg))
         if rd in (0, 90, 270):
             rotate_deg = rd
@@ -123,7 +126,11 @@ def run_from_pi(
         snap_l = None if sl is None else np.array(sl, dtype=np.float64)
         snap_r = None if sr is None else np.array(sr, dtype=np.float64)
 
-    aligned = snap_l is not None and snap_r is not None
+    aligned = (
+        snap_l is not None
+        and snap_r is not None
+        and clicks.both_posts_ready()
+    )
     # Always idle-wait until an event arrives (Align opens on LIVE if needed — no D)
     mode = Mode.START if not no_help else Mode.PLAY
     phase = FromPiPhase.WAIT
@@ -172,6 +179,55 @@ def run_from_pi(
         )
 
     P1, P2, Po1, Po2, focal_px, focal_r = build_projs(img_w, img_h, img_w, img_h)
+
+    def apply_baseline(new_baseline: float) -> None:
+        nonlocal baseline, pos_l, pos_r, pos_ol, pos_or, goal_txt
+        nonlocal P1, P2, Po1, Po2, focal_px, focal_r
+        baseline = float(new_baseline)
+        xyz_l2, xyz_r2 = cfg.camera_positions(baseline, behind)
+        pos_l = np.array(xyz_l2)
+        pos_r = np.array(xyz_r2)
+        xyz_ol2, xyz_or2 = cfg.camera_positions(baseline, 0.0)
+        pos_ol = np.array(xyz_ol2)
+        pos_or = np.array(xyz_or2)
+        goal_txt = goal_label(gaa_mode, baseline, behind)
+        P1, P2, Po1, Po2, focal_px, focal_r = build_projs(
+            img_w, img_h, img_w, img_h,
+        )
+
+    def try_lock_plane_from_clicks() -> bool:
+        nonlocal snap_l, snap_r, aligned, P1, P2, Po1, Po2, focal_px, focal_r
+        if not clicks.both_posts_ready():
+            return False
+        P1, P2, Po1, Po2, focal_px, focal_r = build_projs(
+            img_w, img_h, img_w, img_h,
+        )
+        new_b, sl, sr, note = lock_align_geometry(
+            clicks, P1, P2, Po1, Po2, baseline, extend_up, snap_l, snap_r,
+        )
+        if new_b is None:
+            _flash("Could not lock plane — check both posts in both cams", 2.5)
+            print(f"  Plane lock failed — {note}")
+            return False
+        apply_baseline(new_b)
+        snap_l, snap_r = sl, sr
+        aligned = True
+        plane.save_plane(
+            baseline, behind, abs(h_left), v_ang, extend_up,
+            focal_px, img_w, img_h, clicks, event_rotate,
+            h_left=h_left, h_right=h_right,
+            v_left=v_ang, v_right=v_ang,
+            snap_l=snap_l, snap_r=snap_r,
+        )
+        finish = (
+            "Plane locked — drag, Enter to process clip"
+            if current_pkg is not None and not align_from_live
+            else "Plane locked — drag, Enter for live view"
+        )
+        _flash(finish, 3.0)
+        print(f"  {note}")
+        print(f"  Align locked - {finish}")
+        return True
 
     # Align-on-event video caps
     align_cap_l = align_cap_r = None
@@ -347,6 +403,9 @@ def run_from_pi(
     # Detect starts OFF — LIVE only until D arms Pi motion + laptop YOLO
     detect_armed = False
     pkg.set_detect_armed(events_dir, False)
+    live_motion_on = False
+    live_recording = False
+    motion_hold_until = 0.0
     last_poll_t = 0.0
     poll_every_s = 0.45
     # After Enter: show LIVE first; ignore backlog clips from earlier sessions
@@ -593,13 +652,32 @@ def run_from_pi(
                         preview_lost_logged = True
                     preview_ok = False
 
+            # Pi motion/REC flag (preview_status.json) — hold briefly so the UI doesn't flicker
+            live_st = pkg.read_live_status(events_dir, max_age_s=2.5)
+            if live_st is not None:
+                live_recording = bool(live_st.get("recording"))
+                if live_st.get("motion") or live_recording:
+                    motion_hold_until = now + 0.55
+                live_motion_on = bool(
+                    detect_armed and (now < motion_hold_until or live_recording)
+                )
+            else:
+                live_recording = False
+                live_motion_on = bool(detect_armed and now < motion_hold_until)
+
             def _live_pair() -> tuple[np.ndarray, np.ndarray]:
                 if preview_cache_l is not None and preview_cache_r is not None:
                     a = preview_cache_l.copy()
                     b = preview_cache_r.copy()
                     plane.draw_camera_hud(a, "L", event_rotate, show_north=False)
                     plane.draw_camera_hud(b, "R", event_rotate, show_north=False)
-                    if detect_armed:
+                    if live_recording:
+                        badge = "REC"
+                        badge_col = ui.WIDE
+                    elif live_motion_on:
+                        badge = "MOTION"
+                        badge_col = ui.WARN
+                    elif detect_armed:
                         badge = (
                             f"WATCHING  {preview_hz:.0f} Hz"
                             if preview_ok
@@ -614,6 +692,8 @@ def run_from_pi(
                         )
                         badge_col = ui.ACCENT if preview_ok else ui.WARN
                     ui.draw_live_badge(a, badge, badge_col, pulse=pulse)
+                    if live_motion_on or live_recording:
+                        ui.draw_live_badge(b, badge, badge_col, pulse=pulse)
                     # Posts overlay is expensive — only while detect/align needs it
                     if detect_armed or mode == Mode.ALIGN:
                         if snap_l is not None:
@@ -695,14 +775,21 @@ def run_from_pi(
                             pin_uv=pin_r, pin_post_x=pin_xr,
                         )
                         plane.stamp_plane_overlay(disp_r, ov)
+                    aligned = (
+                        snap_l is not None
+                        and snap_r is not None
+                        and clicks.both_posts_ready()
+                    )
                     calib = ui.get_calib_step(
                         len(clicks.far_l), len(clicks.far_r),
                         snap_l is not None, snap_r is not None,
+                        near_l=len(clicks.near_l), near_r=len(clicks.near_r),
+                        plane_ready=aligned,
                     )
+                    clicks.mode = calib.post or clicks.mode or "far"
                     clicks.draw_on(disp_l, disp_r)
                     # Compact per-cam cues; full instructions on chrome strip
                     ui.draw_calib_coach(disp_l, disp_r, calib, now, toast="")
-                    aligned = snap_l is not None and snap_r is not None
                 else:
                     disp_l, disp_r = _live_pair()
             else:
@@ -852,6 +939,10 @@ def run_from_pi(
                         if preview_cache_l is not None
                         else "Waiting for live cameras from the Pi"
                     )
+                elif live_recording:
+                    primary = f"Recording motion clip  ({preview_hz:.0f} Hz)"
+                elif live_motion_on:
+                    primary = f"Motion seen  ({preview_hz:.0f} Hz)"
                 elif detect_armed:
                     primary = f"Watching for shots  ({preview_hz:.0f} Hz)"
                 else:
@@ -863,17 +954,13 @@ def run_from_pi(
             elif mode == Mode.ALIGN:
                 if aligned:
                     primary = (
-                        "Posts locked - drag to nudge, Enter to check clip"
+                        "Plane locked — press Enter to check the clip"
                         if current_pkg is not None and not align_from_live
-                        else "Posts locked - drag to nudge, Enter for live view"
+                        else "Plane locked — press Enter for live view"
                     )
-                    keys = (
-                        ["Drag", "Z undo", "Enter check", "Q quit"]
-                        if current_pkg is not None and not align_from_live
-                        else ["Drag", "Z undo", "Enter live", "Q quit"]
-                    )
+                    keys = ["Drag", "Z undo", "Enter done", "Q quit"]
                 else:
-                    primary = "Click BOTTOM then TOP of the far post"
+                    primary = "Mark FAR then NEAR posts on LEFT and RIGHT"
                     keys = ["Click", "Z undo", "C restart", "Q quit"]
             elif phase == FromPiPhase.PROCESS:
                 primary = "Checking shot in Call window - live view stays here"
@@ -897,15 +984,24 @@ def run_from_pi(
             }.get(phase, phase.name)
             align_title = ""
             align_detail = ""
+            align_ready = False
+            align_side = ""
+            align_step = 0
             if mode == Mode.ALIGN:
                 calib_hud = ui.get_calib_step(
                     len(clicks.far_l), len(clicks.far_r),
                     snap_l is not None, snap_r is not None,
+                    near_l=len(clicks.near_l), near_r=len(clicks.near_r),
+                    plane_ready=aligned,
                 )
                 align_title = calib_hud.title
                 align_detail = (
                     toast if now < toast_until and toast else calib_hud.detail
                 )
+                align_ready = bool(calib_hud.done)
+                align_side = calib_hud.side or ""
+                align_step = int(calib_hud.index)
+                clicks.mode = calib_hud.post or clicks.mode or "far"
             shell.set_cameras(disp_l, disp_r)
             shell.set_state(
                 primary=primary,
@@ -917,7 +1013,12 @@ def run_from_pi(
                 toast=toast if now < toast_until else "",
                 align_title=align_title,
                 align_detail=align_detail,
+                align_ready=align_ready,
+                align_side=align_side,
+                align_step=align_step,
                 detect_on=detect_armed,
+                motion_on=live_motion_on,
+                recording=live_recording,
                 goal_txt=goal_txt,
                 extra=(
                     current_pkg.event_id if current_pkg
@@ -944,7 +1045,7 @@ def run_from_pi(
             if mode == Mode.ALIGN and view_l is not None and view_r is not None:
                 for mev in mouse_events:
                     side, xy = mev.side, (mev.x, mev.y)
-                    if mev.kind == "drag" and (snap_l is not None or snap_r is not None):
+                    if mev.kind == "drag" and aligned:
                         prev = drag_last.get(side)
                         if prev is not None:
                             idx = float(xy[0] - prev[0])
@@ -952,34 +1053,25 @@ def run_from_pi(
                             if side == "L":
                                 snap_l = plane.nudge_affine(snap_l, idx, idy)
                                 clicks.far_l = nudge_click_pts(clicks.far_l, idx, idy)
+                                clicks.near_l = nudge_click_pts(clicks.near_l, idx, idy)
                             else:
                                 snap_r = plane.nudge_affine(snap_r, idx, idy)
                                 clicks.far_r = nudge_click_pts(clicks.far_r, idx, idy)
+                                clicks.near_r = nudge_click_pts(clicks.near_r, idx, idy)
                         drag_last[side] = xy
                     elif mev.kind == "down":
                         drag_last[side] = xy
                     elif mev.kind == "up":
                         if mev.dragging:
                             if aligned:
-                                plane.save_plane(
-                                    baseline, behind, abs(h_left), v_ang, extend_up,
-                                    focal_px, img_w, img_h, clicks, event_rotate,
-                                    h_left=h_left, h_right=h_right,
-                                    v_left=v_ang, v_right=v_ang,
-                                    snap_l=snap_l, snap_r=snap_r,
-                                )
+                                try_lock_plane_from_clicks()
+                                _flash("Posts nudged — plane updated", 1.2)
                         else:
-                            if aligned:
-                                if side == "L":
-                                    clicks.far_l.clear()
-                                    snap_l = None
-                                else:
-                                    clicks.far_r.clear()
-                                    snap_r = None
-                                aligned = False
                             calib_now = ui.get_calib_step(
                                 len(clicks.far_l), len(clicks.far_r),
                                 snap_l is not None, snap_r is not None,
+                                near_l=len(clicks.near_l), near_r=len(clicks.near_r),
+                                plane_ready=aligned,
                             )
                             if calib_now.done:
                                 pass
@@ -987,28 +1079,13 @@ def run_from_pi(
                                 want = "LEFT" if calib_now.side == "L" else "RIGHT"
                                 _flash(f"Use the {want} camera for this step")
                             else:
+                                clicks.mode = calib_now.post or "far"
                                 n = clicks.add(side, xy)
-                                if n >= 2:
-                                    snap_l, snap_r, _ = try_snap(
-                                        side, clicks, Po1, Po2, baseline, extend_up,
-                                        snap_l, snap_r,
-                                    )
-                                    aligned = snap_l is not None and snap_r is not None
-                                    if aligned:
-                                        plane.save_plane(
-                                            baseline, behind, abs(h_left), v_ang, extend_up,
-                                            focal_px, img_w, img_h, clicks, event_rotate,
-                                            h_left=h_left, h_right=h_right,
-                                            v_left=v_ang, v_right=v_ang,
-                                            snap_l=snap_l, snap_r=snap_r,
-                                        )
-                                        finish = (
-                                            "Locked - drag, Enter to process clip"
-                                            if current_pkg is not None and not align_from_live
-                                            else "Locked - drag, Enter to return to LIVE"
-                                        )
-                                        _flash(finish, 3.0)
-                                        print(f"  Align locked - {finish}")
+                                point = calib_now.point or ("BOTTOM" if n == 1 else "TOP")
+                                which = (calib_now.post or "far").upper()
+                                _flash(f"{side} {which} {point} marked", 1.2)
+                                if clicks.both_posts_ready():
+                                    try_lock_plane_from_clicks()
                         drag_last.pop(side, None)
 
             shell.render()
@@ -1059,11 +1136,8 @@ def run_from_pi(
                     _flash("Call closed - live cameras continue", 1.5)
             if key in (ord("z"), ord("Z"), 8) and mode == Mode.ALIGN:
                 undone = clicks.undo_far()
-                if undone == "L":
-                    snap_l = None
-                    aligned = False
-                elif undone == "R":
-                    snap_r = None
+                if undone and not clicks.both_posts_ready():
+                    snap_l = snap_r = None
                     aligned = False
                 _flash(f"Undid {undone}" if undone else "Nothing to undo", 1.2)
             if key in (ord("c"), ord("C")) and mode == Mode.ALIGN:
@@ -1078,7 +1152,7 @@ def run_from_pi(
                 if phase in (FromPiPhase.PROCESS, FromPiPhase.REPLAY, FromPiPhase.RESULT):
                     enter_wait()
                 if open_align_from_live():
-                    _flash("Re-line posts - click BOTTOM then TOP on the bright camera", 2.5)
+                    _flash("Re-line — mark FAR then NEAR posts on both cameras", 2.5)
                     print("  -> ALIGN on LIVE (A)")
                 else:
                     _flash("Waiting for live cameras before re-lining posts", 2.5)

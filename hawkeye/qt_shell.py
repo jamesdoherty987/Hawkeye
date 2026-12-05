@@ -49,10 +49,15 @@ class ShellState:
     toast: str = ""
     align_title: str = ""
     align_detail: str = ""
+    align_ready: bool = False
+    align_side: str = ""  # "L" | "R" | ""
+    align_step: int = 0
     call_title: str = ""
     call_detail: str = ""
     call_visible: bool = False
     detect_on: bool = False
+    motion_on: bool = False
+    recording: bool = False
     goal_txt: str = ""
     extra: str = ""
 
@@ -84,9 +89,19 @@ QFrame#header, QFrame#footer, QFrame#alignStrip {
     border: 1px solid #2a2c34;
     border-radius: 10px;
 }
+QFrame#alignStripReady {
+    background-color: #18241c;
+    border: 1px solid #3d7a4e;
+    border-radius: 10px;
+}
 QLabel#camTitle {
     font-size: 12px;
     color: #6a6e76;
+    font-weight: 700;
+}
+QLabel#camTitleActive {
+    font-size: 12px;
+    color: #4aa3c8;
     font-weight: 700;
 }
 QLabel#status { font-size: 17px; color: #f0f0f4; }
@@ -101,6 +116,11 @@ QPushButton {
 }
 QPushButton:hover { background-color: #32323c; }
 QPushButton:pressed { background-color: #4aa3c8; color: #0c0c0e; }
+QPushButton:disabled {
+    color: #5a5e66;
+    background-color: #1e1e24;
+    border: 1px solid #2a2c34;
+}
 QPushButton#cta {
     background-color: #4aa3c8;
     color: #0c0c0e;
@@ -109,6 +129,14 @@ QPushButton#cta {
     padding: 12px 28px;
 }
 QPushButton#cta:hover { background-color: #5bb4d8; }
+QPushButton#ctaDone {
+    background-color: #78c88c;
+    color: #0c0c0e;
+    border: none;
+    font-size: 16px;
+    padding: 12px 24px;
+}
+QPushButton#ctaDone:hover { background-color: #8ad69c; }
 QWidget#callWin { background-color: #141418; }
 QLabel#callTitle { font-size: 26px; font-weight: 700; }
 QLabel#callDetail { font-size: 15px; color: #9a9ea6; }
@@ -398,10 +426,10 @@ class MainWindow(QMainWindow):
             ]
             if ready
             else [
-                "1. Start — live view, then mark posts",
-                "2. LEFT: far post BOTTOM, then TOP",
-                "3. RIGHT: same post BOTTOM, then TOP",
-                "4. Enter locks  ·  D later detects",
+                "1. Start — live view, then mark both posts",
+                "2. FAR post: LEFT then RIGHT (BOTTOM, TOP)",
+                "3. NEAR post: LEFT then RIGHT (BOTTOM, TOP)",
+                "4. Plane locks from your marks — Enter when yellow looks right",
             ]
         )
         for line in steps:
@@ -520,11 +548,14 @@ class MainWindow(QMainWindow):
         self.hud_phase.setStyleSheet(_chip_style("#9a9ea6"))
         self.hud_posts = QLabel("NEED ALIGN")
         self.hud_posts.setStyleSheet(_chip_style("#f0aa50"))
+        self.hud_motion = QLabel("MOTION")
+        self.hud_motion.setStyleSheet(_chip_style("#f05a5a"))
+        self.hud_motion.hide()
         self.hud_fps = QLabel("0 fps")
         self.hud_fps.setStyleSheet("color: #82d28c; font-weight: 700; font-size: 14px;")
         self.hud_goal = QLabel("")
         self.hud_goal.setObjectName("muted")
-        for w in (brand, self.hud_mode, self.hud_phase, self.hud_posts):
+        for w in (brand, self.hud_mode, self.hud_phase, self.hud_posts, self.hud_motion):
             h.addWidget(w)
         h.addStretch(1)
         h.addWidget(self.hud_goal)
@@ -534,16 +565,32 @@ class MainWindow(QMainWindow):
 
         self.align_strip = QFrame()
         self.align_strip.setObjectName("alignStrip")
-        self.align_strip.setFixedHeight(66)
-        a = QVBoxLayout(self.align_strip)
-        a.setContentsMargins(16, 10, 16, 10)
-        a.setSpacing(2)
+        self.align_strip.setMinimumHeight(72)
+        a = QHBoxLayout(self.align_strip)
+        a.setContentsMargins(16, 12, 16, 12)
+        a.setSpacing(14)
+        copy_col = QVBoxLayout()
+        copy_col.setSpacing(4)
+        self.align_steps = QLabel("")
+        self.align_steps.setStyleSheet(
+            "color: #6a6e76; font-size: 12px; font-weight: 700; letter-spacing: 1px;"
+        )
         self.align_title = QLabel("")
         self.align_title.setStyleSheet("color: #4aa3c8; font-size: 17px; font-weight: 700;")
         self.align_detail = QLabel("")
         self.align_detail.setObjectName("muted")
-        a.addWidget(self.align_title)
-        a.addWidget(self.align_detail)
+        self.align_detail.setWordWrap(True)
+        copy_col.addWidget(self.align_steps)
+        copy_col.addWidget(self.align_title)
+        copy_col.addWidget(self.align_detail)
+        a.addLayout(copy_col, 1)
+        self.btn_align_enter = QPushButton("Enter  —  Done")
+        self.btn_align_enter.setObjectName("ctaDone")
+        self.btn_align_enter.setMinimumHeight(48)
+        self.btn_align_enter.setMinimumWidth(168)
+        self.btn_align_enter.clicked.connect(lambda: self._push_key(13))
+        self.btn_align_enter.hide()
+        a.addWidget(self.btn_align_enter, 0, Qt.AlignmentFlag.AlignVCenter)
         self.align_strip.hide()
         layout.addWidget(self.align_strip)
 
@@ -551,18 +598,18 @@ class MainWindow(QMainWindow):
         cams.setSpacing(12)
         left_col = QVBoxLayout()
         left_col.setSpacing(4)
-        lt = QLabel("LEFT")
-        lt.setObjectName("camTitle")
+        self.cam_l_title = QLabel("LEFT")
+        self.cam_l_title.setObjectName("camTitle")
         self.cam_l = CamView("L")
-        left_col.addWidget(lt)
+        left_col.addWidget(self.cam_l_title)
         left_col.addWidget(self.cam_l, 1)
 
         right_col = QVBoxLayout()
         right_col.setSpacing(4)
-        rt = QLabel("RIGHT")
-        rt.setObjectName("camTitle")
+        self.cam_r_title = QLabel("RIGHT")
+        self.cam_r_title.setObjectName("camTitle")
         self.cam_r = CamView("R")
-        right_col.addWidget(rt)
+        right_col.addWidget(self.cam_r_title)
         right_col.addWidget(self.cam_r, 1)
 
         cams.addLayout(left_col, 1)
@@ -795,7 +842,12 @@ class HawkeyeShell:
         toast: str | None = None,
         align_title: str | None = None,
         align_detail: str | None = None,
+        align_ready: bool | None = None,
+        align_side: str | None = None,
+        align_step: int | None = None,
         detect_on: bool | None = None,
+        motion_on: bool | None = None,
+        recording: bool | None = None,
         goal_txt: str | None = None,
         extra: str | None = None,
     ) -> None:
@@ -818,8 +870,18 @@ class HawkeyeShell:
             s.align_title = align_title
         if align_detail is not None:
             s.align_detail = align_detail
+        if align_ready is not None:
+            s.align_ready = align_ready
+        if align_side is not None:
+            s.align_side = align_side
+        if align_step is not None:
+            s.align_step = int(align_step)
         if detect_on is not None:
             s.detect_on = detect_on
+        if motion_on is not None:
+            s.motion_on = motion_on
+        if recording is not None:
+            s.recording = recording
         if goal_txt is not None:
             s.goal_txt = goal_txt
         if extra is not None:
@@ -841,8 +903,9 @@ class HawkeyeShell:
 
         # Align / check / call beat "watching" so the chip matches what to do now
         aligning = bool(s.align_title) or mode == "ALIGN" or phase in ("LINE UP", "ALIGN")
+        ready = bool(s.align_ready) and aligning
         if aligning:
-            phase_txt, phase_fg = "LINE UP", "#f0aa50"
+            phase_txt, phase_fg = ("READY", "#78c88c") if ready else ("LINE UP", "#f0aa50")
         elif phase in ("CHECKING", "CALL", "RESULT", "REPLAY"):
             phase_txt, phase_fg = phase, "#f0aa50"
         elif s.detect_on:
@@ -856,31 +919,126 @@ class HawkeyeShell:
         w.hud_posts.setStyleSheet(
             _chip_style("#78c88c") if s.aligned else _chip_style("#f0aa50")
         )
+        if s.recording:
+            w.hud_motion.setText("REC")
+            w.hud_motion.setStyleSheet(_chip_style("#f05a5a"))
+            w.hud_motion.show()
+        elif s.motion_on:
+            w.hud_motion.setText("MOTION")
+            w.hud_motion.setStyleSheet(_chip_style("#f0aa50"))
+            w.hud_motion.show()
+        else:
+            w.hud_motion.hide()
         w.hud_fps.setText(f"{s.fps:.0f} fps")
         w.hud_goal.setText(s.goal_txt or "")
 
         status = s.toast if s.toast else (s.primary or "Ready")
+        if ready and not s.toast:
+            status = "Plane locked from your posts — press Enter when yellow looks right"
+        elif s.recording and not s.toast and not aligning:
+            status = "Recording motion clip…"
+        elif s.motion_on and not s.toast and not aligning:
+            status = "Motion seen — watching…"
         w.hud_primary.setText(status)
         w.hud_primary.setStyleSheet(
-            "font-size: 17px; color: #f0aa50;" if s.toast else "font-size: 17px; color: #f0f0f4;"
+            "font-size: 17px; color: #78c88c;"
+            if ready and not s.toast
+            else (
+                "font-size: 17px; color: #f0aa50;"
+                if s.toast
+                else "font-size: 17px; color: #f0f0f4;"
+            )
         )
 
         w.btn_d.setText("D  Stop" if s.detect_on and not aligning else "D  Watch")
         w.btn_d.setEnabled(not aligning)
-        if aligning:
-            w.btn_enter.setText("Enter  Lock")
+        w.btn_enter.setObjectName("")
+        if ready:
+            w.btn_enter.setText("Enter  —  Done")
+            w.btn_enter.setObjectName("ctaDone")
+            w.btn_enter.setEnabled(True)
+        elif aligning:
+            w.btn_enter.setText("Enter")
+            w.btn_enter.setEnabled(False)
         elif s.call_visible:
             w.btn_enter.setText("Enter  Close")
+            w.btn_enter.setEnabled(True)
         else:
             w.btn_enter.setText("Enter")
+            w.btn_enter.setEnabled(True)
+        # Re-polish after objectName change
+        w.btn_enter.style().unpolish(w.btn_enter)
+        w.btn_enter.style().polish(w.btn_enter)
         w.btn_i.setEnabled(s.call_visible or phase in ("CALL", "RESULT", "REPLAY", "CHECKING"))
+
+        side = (s.align_side or "").upper()
+        if aligning and side == "L":
+            w.cam_l_title.setText("LEFT  ·  click here")
+            w.cam_l_title.setObjectName("camTitleActive")
+            w.cam_r_title.setText("RIGHT")
+            w.cam_r_title.setObjectName("camTitle")
+        elif aligning and side == "R":
+            w.cam_l_title.setText("LEFT")
+            w.cam_l_title.setObjectName("camTitle")
+            w.cam_r_title.setText("RIGHT  ·  click here")
+            w.cam_r_title.setObjectName("camTitleActive")
+        else:
+            w.cam_l_title.setText("LEFT")
+            w.cam_l_title.setObjectName("camTitle")
+            w.cam_r_title.setText("RIGHT")
+            w.cam_r_title.setObjectName("camTitle")
+        for lab in (w.cam_l_title, w.cam_r_title):
+            lab.style().unpolish(lab)
+            lab.style().polish(lab)
 
         if aligning:
             w.align_strip.show()
-            w.align_title.setText(s.align_title or "Line up the posts")
-            w.align_detail.setText(s.align_detail or "")
+            step = max(0, min(8, int(s.align_step)))
+            dots = []
+            for i in range(8):
+                if ready or i < step:
+                    dots.append("●")
+                elif i == step:
+                    dots.append("◉")
+                else:
+                    dots.append("○")
+            phase_tag = "FAR" if step < 4 and not ready else ("NEAR" if not ready else "READY")
+            w.align_steps.setText(
+                "  ".join(dots)
+                + (
+                    "   READY"
+                    if ready
+                    else f"   {phase_tag}  {min(step + 1, 8)}/8"
+                )
+            )
+            w.align_title.setText(
+                s.align_title or ("Looks good? Press Enter" if ready else "Line up both posts")
+            )
+            w.align_detail.setText(
+                s.align_detail
+                or (
+                    "Plane locked from your posts · drag to nudge · Enter finishes"
+                    if ready
+                    else ""
+                )
+            )
+            if ready:
+                w.align_strip.setObjectName("alignStripReady")
+                w.align_title.setStyleSheet(
+                    "color: #78c88c; font-size: 18px; font-weight: 700;"
+                )
+                w.btn_align_enter.show()
+            else:
+                w.align_strip.setObjectName("alignStrip")
+                w.align_title.setStyleSheet(
+                    "color: #4aa3c8; font-size: 17px; font-weight: 700;"
+                )
+                w.btn_align_enter.hide()
+            w.align_strip.style().unpolish(w.align_strip)
+            w.align_strip.style().polish(w.align_strip)
         else:
             w.align_strip.hide()
+            w.btn_align_enter.hide()
 
     def poll_key(self) -> int:
         if self.win is not None and self.win._keys:

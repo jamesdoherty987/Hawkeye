@@ -350,10 +350,10 @@ def draw_start_screen(
         ]
         if info.plane_ready
         else [
-            "1. Enter = live view, then mark the posts",
-            "2. LEFT cam: far post BOTTOM, then TOP",
-            "3. RIGHT cam: same far post BOTTOM, then TOP",
-            "4. Enter locks  |  D later starts detect",
+            "1. Enter = live view, then mark both posts",
+            "2. FAR post: LEFT then RIGHT (BOTTOM, TOP)",
+            "3. NEAR post: LEFT then RIGHT (BOTTOM, TOP)",
+            "4. Yellow plane locks · Enter when it looks right",
         ]
     )
     card_h = 52 + 28 + len(next_body) * 26 + 20
@@ -590,6 +590,7 @@ class CalibStep:
     title: str
     detail: str
     done: bool
+    post: str = "far"  # "far" | "near" | ""
 
 
 def get_calib_step(
@@ -597,47 +598,89 @@ def get_calib_step(
     far_r: int,
     snap_l: bool,
     snap_r: bool,
+    near_l: int = 0,
+    near_r: int = 0,
+    plane_ready: bool | None = None,
 ) -> CalibStep:
+    """
+    Both-post Align wizard (8 clicks) then READY.
+
+    plane_ready: when set, overrides snap_l/snap_r for the done state.
+    Legacy callers can omit near_* / plane_ready (near defaults 0).
+    """
+    ready = (
+        bool(plane_ready)
+        if plane_ready is not None
+        else bool(snap_l and snap_r and far_l >= 2 and far_r >= 2 and near_l >= 2 and near_r >= 2)
+    )
     if far_l < 1:
         return CalibStep(
             0, "L", "BOTTOM",
-            "L: click BOTTOM of far post",
-            "Far post = across the goal mouth",
-            False,
+            "FAR · LEFT — click BOTTOM of the far post",
+            "Across the goal mouth",
+            False, "far",
         )
     if far_l < 2:
         return CalibStep(
             1, "L", "TOP",
-            "L: click TOP of same post",
-            "Highest point on that upright",
-            False,
+            "FAR · LEFT — click TOP of the same post",
+            "Highest visible point on that upright",
+            False, "far",
         )
     if far_r < 1:
         return CalibStep(
             2, "R", "BOTTOM",
-            "R: click BOTTOM of far post",
+            "FAR · RIGHT — click BOTTOM of the same far post",
             "Same physical post as on the left",
-            False,
+            False, "far",
         )
     if far_r < 2:
         return CalibStep(
             3, "R", "TOP",
-            "R: click TOP of same post",
-            "Last mark - then yellow posts lock",
-            False,
+            "FAR · RIGHT — click TOP of that post",
+            "Next: mark the near post on both cameras",
+            False, "far",
         )
-    if snap_l and snap_r:
+    if near_l < 1:
         return CalibStep(
-            4, "", "",
-            "Posts locked - drag to nudge, Enter when OK",
-            "Yellow should sit on your marks",
-            True,
+            4, "L", "BOTTOM",
+            "NEAR · LEFT — click BOTTOM of the near post",
+            "The post this camera is clamped to (edge of frame)",
+            False, "near",
+        )
+    if near_l < 2:
+        return CalibStep(
+            5, "L", "TOP",
+            "NEAR · LEFT — click TOP of the near post",
+            "Highest visible point (may be near the top of the image)",
+            False, "near",
+        )
+    if near_r < 1:
+        return CalibStep(
+            6, "R", "BOTTOM",
+            "NEAR · RIGHT — click BOTTOM of the near post",
+            "Same near-side upright on the right camera",
+            False, "near",
+        )
+    if near_r < 2:
+        return CalibStep(
+            7, "R", "TOP",
+            "NEAR · RIGHT — click TOP of the near post",
+            "Last mark — locks the 3D goal plane from your posts",
+            False, "near",
+        )
+    if ready:
+        return CalibStep(
+            8, "", "",
+            "Looks good? Press Enter to finish",
+            "Plane locked from your posts · drag to nudge · Enter continues",
+            True, "",
         )
     return CalibStep(
-        3, "R", "TOP",
-        "R: click TOP to finish",
-        "Need TOP on the RIGHT camera",
-        False,
+        7, "R", "TOP",
+        "NEAR · RIGHT — click TOP to finish",
+        "Need TOP on the RIGHT near post",
+        False, "near",
     )
 
 
@@ -648,17 +691,27 @@ def draw_align_progress(
     snap_l: bool,
     snap_r: bool,
     *,
+    near_l: int = 0,
+    near_r: int = 0,
+    plane_ready: bool | None = None,
     ctx: AlignContext | None = None,
     toast: str = "",
 ) -> None:
     """Compact full-width Align strip — keeps most of the pair visible."""
     h, w = img.shape[:2]
-    step = get_calib_step(far_l, far_r, snap_l, snap_r)
+    step = get_calib_step(
+        far_l, far_r, snap_l, snap_r,
+        near_l=near_l, near_r=near_r, plane_ready=plane_ready,
+    )
     done_flags = [
         far_l >= 1,
-        far_l >= 2 or snap_l,
+        far_l >= 2,
         far_r >= 1,
-        far_r >= 2 or snap_r,
+        far_r >= 2,
+        near_l >= 1,
+        near_l >= 2,
+        near_r >= 1,
+        near_r >= 2 or bool(step.done),
     ]
     # Thin top strip: step dots + one instruction line (+ optional toast)
     box_h = 44 if not toast else 58
@@ -670,20 +723,20 @@ def draw_align_progress(
         img, (x0, y0), (x1, y1), OK if step.done else ACCENT, 1, cv2.LINE_AA,
     )
 
-    # Four small step dots on the left
-    n = 4
-    dx = 18
+    # Eight small step dots (far×4 then near×4)
+    n = 8
+    dx = 14
     cy = y0 + 16
     for i in range(n):
-        cx = x0 + 16 + i * dx
+        cx = x0 + 14 + i * dx
         done = done_flags[i]
         current = (i == step.index) and not step.done
         col = OK if done else (ACCENT if current else MUTED)
-        r = 6 if current else 4
+        r = 5 if current else 3
         cv2.circle(img, (cx, cy), r, col if done else (BG_SOFT if current else LINE), -1, cv2.LINE_AA)
         cv2.circle(img, (cx, cy), r, col, 1, cv2.LINE_AA)
 
-    title = step.title if not step.done else "Posts locked - drag, then Enter"
+    title = step.title if not step.done else "Looks good? Press Enter to finish"
     detail = toast or step.detail
     tx = x0 + 16 + n * dx + 10
     _text(img, title, (tx, y0 + 18), 0.40, TEXT, 1)
@@ -1190,6 +1243,8 @@ def dock_for_mode(
     event: str,
     snap_l: bool = False,
     snap_r: bool = False,
+    near_l: int = 0,
+    near_r: int = 0,
     play_phase: str = "WATCH",
     rec_frames: int = 0,
     processing: bool = False,
@@ -1208,10 +1263,13 @@ def dock_for_mode(
             ACCENT,
         )
     if mode_name == "ALIGN":
-        step = get_calib_step(far_l, far_r, snap_l, snap_r)
+        step = get_calib_step(
+            far_l, far_r, snap_l, snap_r,
+            near_l=near_l, near_r=near_r, plane_ready=aligned,
+        )
         if step.done or aligned:
             return (
-                "Posts locked - drag to nudge, Enter when the yellow posts look right",
+                "Plane locked from your posts — press Enter when yellow looks right",
                 ["Drag nudge", "Z undo", "Enter done", "H help"],
                 PLAY,
             )

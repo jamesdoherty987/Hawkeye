@@ -42,6 +42,8 @@ CLAIMED_NAME = "CLAIMED"    # laptop is working on it
 PREVIEW_LEFT = "preview_left.jpg"
 PREVIEW_RIGHT = "preview_right.jpg"
 PREVIEW_META = "preview.json"
+# Tiny status beside previews: motion / REC so the laptop UI can flash live
+PREVIEW_STATUS = "preview_status.json"
 
 # Laptop presses D → creates this file; Pi only motion/REC while it exists
 DETECT_ON_NAME = "DETECT_ON"
@@ -119,6 +121,50 @@ def resolve_pi_events_dir(
     return ensure_events_dir(DEFAULT_PI_EVENTS)
 
 
+def write_live_status(
+    events_dir: Path,
+    *,
+    detect: bool = False,
+    motion: bool = False,
+    recording: bool = False,
+    hits: int = 0,
+) -> None:
+    """Lightweight Pi→laptop live state (motion / REC) next to the preview JPEGs."""
+    path = Path(events_dir) / PREVIEW_STATUS
+    payload = {
+        "t": time.time(),
+        "detect": bool(detect),
+        "motion": bool(motion),
+        "recording": bool(recording),
+        "hits": int(hits),
+    }
+    try:
+        path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def read_live_status(
+    events_dir: Path,
+    *,
+    max_age_s: float = 2.0,
+) -> dict[str, Any] | None:
+    """Read Pi live status if fresh. Returns None when missing/stale."""
+    path = Path(events_dir) / PREVIEW_STATUS
+    if not path.is_file():
+        return None
+    try:
+        age = time.time() - path.stat().st_mtime
+        if age > max_age_s:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data
+
+
 def write_live_preview(
     events_dir: Path,
     frame_l: Any,
@@ -127,6 +173,7 @@ def write_live_preview(
     max_h: int = 480,
     quality: int = 70,
     write_meta: bool = False,
+    status: dict[str, Any] | None = None,
 ) -> None:
     """
     Atomically refresh preview JPEGs the laptop can show as a live feed.
@@ -192,6 +239,14 @@ def write_live_preview(
             )
         except OSError:
             pass
+    if status is not None:
+        write_live_status(
+            events_dir,
+            detect=bool(status.get("detect")),
+            motion=bool(status.get("motion")),
+            recording=bool(status.get("recording")),
+            hits=int(status.get("hits") or 0),
+        )
 
 
 def read_live_preview(

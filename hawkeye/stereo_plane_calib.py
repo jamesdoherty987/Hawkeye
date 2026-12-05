@@ -1032,15 +1032,56 @@ def draw_line_world(
         cv2.line(img, pts[i], pts[i + 1], color, thickness, cv2.LINE_AA)
 
 
+# Infinite uprights on Z=0 (metres). Grid may still use extend_up_m.
+POST_RAY_Y_LO = -2.0
+POST_RAY_Y_HI = 80.0
+
+
+def _clip_segment_to_image(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    w: int,
+    h: int,
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """Cohen–Sutherland-ish clip of an infinite-ish segment to the image."""
+    x0, y0 = float(p0[0]), float(p0[1])
+    x1, y1 = float(p1[0]), float(p1[1])
+    dx, dy = x1 - x0, y1 - y0
+    if abs(dx) < 1e-9 and abs(dy) < 1e-9:
+        return None
+    # Parametric clip against [0,w]×[0,h]
+    t0, t1 = 0.0, 1.0
+    for p, q in (
+        (-dx, x0),
+        (dx, w - 1 - x0),
+        (-dy, y0),
+        (dy, h - 1 - y0),
+    ):
+        if abs(p) < 1e-12:
+            if q < 0:
+                return None
+            continue
+        r = q / p
+        if p < 0:
+            t0 = max(t0, r)
+        else:
+            t1 = min(t1, r)
+        if t0 > t1:
+            return None
+    a = (int(round(x0 + t0 * dx)), int(round(y0 + t0 * dy)))
+    b = (int(round(x0 + t1 * dx)), int(round(y0 + t1 * dy)))
+    return a, b
+
+
 def draw_post_through_clicks(
     img: np.ndarray,
     bot: tuple[float, float] | tuple[int, int],
     top: tuple[float, float] | tuple[int, int],
     color: tuple[int, int, int] = COL_POST,
     thickness: int = 3,
-    extend: float = 0.45,
+    extend: float = 50.0,
 ) -> None:
-    """Draw the upright exactly on the BOT→TOP click line (extends past both ends)."""
+    """Draw the upright on the BOT→TOP line, extended to the image edges."""
     b = np.array(bot, dtype=np.float64)
     t = np.array(top, dtype=np.float64)
     d = t - b
@@ -1048,11 +1089,19 @@ def draw_post_through_clicks(
     if n < 2.0:
         return
     u = d / n
-    a = b - extend * n * u
-    c = t + extend * n * u
-    p0 = (int(round(a[0])), int(round(a[1])))
-    p1 = (int(round(c[0])), int(round(c[1])))
-    cv2.line(img, p0, p1, color, thickness, cv2.LINE_AA)
+    # Huge extend so clip-to-image yields a full infinite-looking ray
+    span = max(float(img.shape[0]), float(img.shape[1]), n) * max(extend, 8.0)
+    a = b - span * u
+    c = t + span * u
+    clipped = _clip_segment_to_image(
+        (float(a[0]), float(a[1])),
+        (float(c[0]), float(c[1])),
+        img.shape[1],
+        img.shape[0],
+    )
+    if clipped is None:
+        return
+    cv2.line(img, clipped[0], clipped[1], color, thickness, cv2.LINE_AA)
 
 
 def draw_goal_plane(
@@ -1078,13 +1127,15 @@ def draw_goal_plane(
     posts_only: bar + two posts only (fast path for WATCH / Pi).
     compact: light grid. full: denser grid + optional labels.
     pin_uv / pin_post_x: draw that upright exactly through BOT→TOP clicks.
+    Yellow posts are infinite rays on Z=0 (clipped to the image).
     """
     half = baseline_m / 2.0
-    y1 = max(0.4, float(extend_up_m))
+    y1 = max(0.4, float(extend_up_m))  # grid height only
     seg = 6 if posts_only else (8 if compact else 16)
     thick = 2 if (compact or posts_only) else 3
+    post_seg = 48 if posts_only else 64
 
-    # Orange = real crossbar (Y = 0). Yellow posts run from the bar upward.
+    # Orange = real crossbar (Y = 0).
     draw_line_world(
         img, P, np.array([-half, 0.0, 0.0]), np.array([half, 0.0, 0.0]),
         COL_BAR, thick, n_seg=seg, affine=affine,
@@ -1098,9 +1149,12 @@ def draw_goal_plane(
         ):
             draw_post_through_clicks(img, pin_uv[0], pin_uv[1], COL_POST, thick)
             return
+        # Infinite upright: long world ray → perspective vanishing point in image
         draw_line_world(
-            img, P, np.array([px, 0.0, 0.0]), np.array([px, y1, 0.0]),
-            COL_POST, thick, n_seg=seg, affine=affine,
+            img, P,
+            np.array([px, POST_RAY_Y_LO, 0.0]),
+            np.array([px, POST_RAY_Y_HI, 0.0]),
+            COL_POST, thick, n_seg=post_seg, affine=affine,
         )
 
     _draw_post(-half)
@@ -1292,6 +1346,14 @@ class ClickState:
         self.near_l: list[tuple[int, int]] = []
         self.near_r: list[tuple[int, int]] = []
 
+    def both_posts_ready(self) -> bool:
+        return (
+            len(self.far_l) >= 2
+            and len(self.far_r) >= 2
+            and len(self.near_l) >= 2
+            and len(self.near_r) >= 2
+        )
+
     def add(self, side: str, xy: tuple[int, int]) -> int:
         bucket = {
             ("far", "L"): self.far_l,
@@ -1300,14 +1362,10 @@ class ClickState:
             ("near", "R"): self.near_r,
         }[(self.mode, side)]
         bucket.append(xy)
-        if self.mode == "far" and len(bucket) > 2:
+        if len(bucket) > 2:
             del bucket[:-2]
-        if self.mode == "far":
-            tag = "BOTTOM of post" if len(bucket) == 1 else "TOP of post"
-            extra = "  → now click the TOP of the same post" if len(bucket) == 1 else "  → snapping yellow post"
-            print(f"  {side} {tag}: {xy}{extra}")
-        else:
-            print(f"  Marked {self.mode.upper()} post on {side}: {xy}  (n={len(bucket)})")
+        tag = "BOTTOM" if len(bucket) == 1 else "TOP"
+        print(f"  {side} {self.mode.upper()} {tag}: {xy}")
         return len(bucket)
 
     def clear(self) -> None:
@@ -1318,7 +1376,15 @@ class ClickState:
         print("  Cleared all click marks")
 
     def undo_far(self) -> str | None:
-        """Undo the last far-post click in wizard order (R then L)."""
+        """Undo last Align click in wizard order (near R→L, then far R→L)."""
+        if self.near_r:
+            self.near_r.pop()
+            print("  Undo RIGHT near-post click")
+            return "R"
+        if self.near_l:
+            self.near_l.pop()
+            print("  Undo LEFT near-post click")
+            return "L"
         if self.far_r:
             self.far_r.pop()
             print("  Undo RIGHT far-post click")
@@ -1687,6 +1753,55 @@ def _pick_post_x(
     return float(best_x)
 
 
+def estimate_posts_from_clicks(
+    clicks: ClickState,
+    P1: np.ndarray,
+    P2: np.ndarray,
+) -> tuple[float, float, float, str] | None:
+    """
+    Triangulate far + near post marks → (baseline_m, left_post_x, right_post_x, note).
+
+    World origin stays mid-goal: posts become ±baseline/2 after recentering.
+    Returns None if stereo is bad / baseline too small.
+    """
+    if not clicks.both_posts_ready():
+        return None
+
+    def _mean_x(pts_l: list[tuple[int, int]], pts_r: list[tuple[int, int]]) -> float | None:
+        xs: list[float] = []
+        n = min(len(pts_l), len(pts_r), 2)
+        for i in range(n):
+            xyz = triangulate_3d(P1, P2, pts_l[i], pts_r[i])
+            if xyz is None:
+                continue
+            # Soft plane gate — posts should sit near Z=0
+            if abs(float(xyz[2])) > 1.5:
+                continue
+            xs.append(float(xyz[0]))
+        if len(xs) < 1:
+            return None
+        return float(sum(xs) / len(xs))
+
+    x_far = _mean_x(clicks.far_l, clicks.far_r)
+    x_near = _mean_x(clicks.near_l, clicks.near_r)
+    if x_far is None or x_near is None:
+        return None
+    span = abs(x_far - x_near)
+    if span < 0.25:
+        return None
+    # Midpoint → origin; posts at ±half
+    mid = 0.5 * (x_far + x_near)
+    left_x = min(x_far, x_near) - mid
+    right_x = max(x_far, x_near) - mid
+    baseline = right_x - left_x
+    note = (
+        f"posts from clicks  baseline {baseline:.3f}m  "
+        f"L {left_x:+.3f}  R {right_x:+.3f}  "
+        f"(raw far {x_far:+.3f} near {x_near:+.3f})"
+    )
+    return baseline, left_x, right_x, note
+
+
 def overlay_snap_to_clicks(
     P: np.ndarray,
     pts: list[tuple[int, int]],
@@ -1715,12 +1830,13 @@ def overlay_snap_to_clicks(
     half = abs(float(post_x)) if abs(float(post_x)) > 1e-6 else 0.5
     post_x = _pick_post_x(P, bot, top, half, y0, y1, preferred=float(post_x))
 
-    # Top of the drawn post (Y = y1). Bottom: first projectable Y from y0 up
-    # (crossbar is often below the FOV — use the lowest visible post point).
-    sb = _project_post_uv(P, post_x, y1)
+    # Sample the infinite upright; prefer endpoints near the click segment height.
+    y_lo = min(float(y0), POST_RAY_Y_LO)
+    y_hi = max(float(y1), POST_RAY_Y_HI * 0.25, 8.0)
+    sb = _project_post_uv(P, post_x, y_hi)
     sa = None
-    for t in np.linspace(0.0, 0.85, 18):
-        y = float(y0 + t * (y1 - y0))
+    for t in np.linspace(0.0, 0.9, 24):
+        y = float(y_lo + t * (y_hi - y_lo))
         cand = _project_post_uv(P, post_x, y)
         if cand is not None:
             sa = cand
@@ -2045,7 +2161,12 @@ def save_plane(
             "left_post_x": -baseline_m / 2.0,
             "right_post_x": baseline_m / 2.0,
             "crossbar_y": 0.0,
-            "note": "Y > 0 is above the bar; Z > 0 is into the field; cameras at Z = −behind",
+            "posts_infinite": True,
+            "aligned_from_clicks": True,
+            "note": (
+                "Y > 0 is above the bar; Z > 0 is into the field; cameras at Z = −behind. "
+                "baseline_m / post X come from both-post Align triangulation when locked."
+            ),
         },
         "clicks": clicks.to_dict(),
         "camera": "B0332 + LN013 NOIR",

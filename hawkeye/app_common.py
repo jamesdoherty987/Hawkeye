@@ -147,8 +147,9 @@ def pin_from_clicks(
         return None, None
     bot, top = ordered
     half = baseline / 2.0
+    y_hi = max(float(extend_up), plane.POST_RAY_Y_HI * 0.25, 8.0)
     px = plane._pick_post_x(
-        P, bot, top, half, 0.0, extend_up, preferred=preferred_post_x,
+        P, bot, top, half, plane.POST_RAY_Y_LO, y_hi, preferred=preferred_post_x,
     )
     return ((float(bot[0]), float(bot[1])), (float(top[0]), float(top[1]))), px
 
@@ -163,11 +164,13 @@ def try_snap(
     snap_l: np.ndarray | None,
     snap_r: np.ndarray | None,
 ) -> tuple[np.ndarray | None, np.ndarray | None, bool]:
+    """Per-cam 2D overlay snap (residual fit after geometry lock)."""
     half = baseline / 2.0
+    y_hi = max(float(extend_up), plane.POST_RAY_Y_HI * 0.25, 8.0)
     changed = False
     if side == "L" and len(clicks.far_l) >= 2:
         aff, _m, note, _px = plane.overlay_snap_to_clicks(
-            P1, clicks.far_l, +half, 0.0, extend_up,
+            P1, clicks.far_l, +half, plane.POST_RAY_Y_LO, y_hi,
         )
         if aff is None:
             print(f"  Left snap skipped — {note}")
@@ -177,7 +180,7 @@ def try_snap(
             print(f"  Left overlay locked  {note}")
     if side == "R" and len(clicks.far_r) >= 2:
         aff, _m, note, _px = plane.overlay_snap_to_clicks(
-            P2, clicks.far_r, -half, 0.0, extend_up,
+            P2, clicks.far_r, -half, plane.POST_RAY_Y_LO, y_hi,
         )
         if aff is None:
             print(f"  Right snap skipped — {note}")
@@ -186,6 +189,54 @@ def try_snap(
             changed = True
             print(f"  Right overlay locked  {note}")
     return snap_l, snap_r, changed
+
+
+def lock_align_geometry(
+    clicks: plane.ClickState,
+    P1: np.ndarray,
+    P2: np.ndarray,
+    Po1: np.ndarray,
+    Po2: np.ndarray,
+    baseline: float,
+    extend_up: float,
+    snap_l: np.ndarray | None,
+    snap_r: np.ndarray | None,
+) -> tuple[
+    float | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    str,
+]:
+    """
+    Both-post Align → measured baseline + light overlay snaps.
+
+    Returns (new_baseline_or_None, snap_l, snap_r, note).
+    Caller rebuilds camera poses / P from new_baseline when not None.
+    """
+    est = plane.estimate_posts_from_clicks(clicks, P1, P2)
+    if est is None:
+        return None, snap_l, snap_r, "need far+near BOT/TOP on both cameras (stereo OK)"
+    new_baseline, _lx, _rx, note = est
+    half = new_baseline / 2.0
+    y_hi = max(float(extend_up), plane.POST_RAY_Y_HI * 0.25, 8.0)
+    # Residual pixel fit on overlay cams (behind=0)
+    sl, sr = snap_l, snap_r
+    if len(clicks.far_l) >= 2:
+        aff, _m, snote, _px = plane.overlay_snap_to_clicks(
+            Po1, clicks.far_l, +half, plane.POST_RAY_Y_LO, y_hi,
+        )
+        if aff is not None:
+            sl = aff
+            print(f"  Left overlay  {snote}")
+    if len(clicks.far_r) >= 2:
+        aff, _m, snote, _px = plane.overlay_snap_to_clicks(
+            Po2, clicks.far_r, -half, plane.POST_RAY_Y_LO, y_hi,
+        )
+        if aff is not None:
+            sr = aff
+            print(f"  Right overlay  {snote}")
+    print(f"  Plane locked from posts  {note}")
+    return float(new_baseline), sl, sr, note
 
 
 def print_mode_banner(mode: str, detail: str = "") -> None:

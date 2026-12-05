@@ -49,10 +49,10 @@ from hawkeye.ball_kalman import BallKalman
 from hawkeye.ball_physics import BallFlightModel
 from hawkeye.app_common import (
     Mode,
+    lock_align_geometry as _lock_align_geometry,
     nudge_click_pts as _nudge_click_pts,
     pin_from_clicks as _pin_from_clicks,
     print_mode_banner,
-    try_snap as _try_snap,
 )
 from hawkeye.qt_shell import HawkeyeShell
 from hawkeye.settings import apply_settings, get_settings, goal_label, resolve_goal_rig
@@ -537,7 +537,7 @@ def main() -> int:
         src_label_l, src_label_r = args.video_left, args.video_right
 
     clicks = plane.ClickState()
-    clicks.mode = "far"
+    clicks.mode = "far"  # wizard sets far/near per step
     snap_l: np.ndarray | None = None
     snap_r: np.ndarray | None = None
     # Start screen first (video/cams idle). --no-help jumps straight in.
@@ -638,7 +638,7 @@ def main() -> int:
 
     def persist_plane_if_ready() -> None:
         """Keep plane.json in sync after nudge / angle tweaks."""
-        if snap_l is None or snap_r is None:
+        if snap_l is None or snap_r is None or not clicks.both_posts_ready():
             return
         plane.save_plane(
             baseline, behind, abs(h_left), v_angle, extend_up,
@@ -809,6 +809,17 @@ def main() -> int:
         plane_overlay_l: np.ndarray | None = None
         plane_overlay_r: np.ndarray | None = None
 
+        def apply_baseline(new_baseline: float) -> None:
+            """Update post spacing + camera poses used by decide and overlay."""
+            nonlocal baseline, pos_l, pos_r, pos_ol, pos_or
+            baseline = float(new_baseline)
+            xyz_l2, xyz_r2 = cfg.camera_positions(baseline, behind)
+            pos_l = np.array(xyz_l2)
+            pos_r = np.array(xyz_r2)
+            xyz_ol2, xyz_or2 = cfg.camera_positions(baseline, 0.0)
+            pos_ol = np.array(xyz_ol2)
+            pos_or = np.array(xyz_or2)
+
         def invalidate_plane_cache() -> None:
             nonlocal plane_cache_key, plane_overlay_l, plane_overlay_r, P1, P2, Po1, Po2, y_vis
             plane_cache_key = None
@@ -819,6 +830,31 @@ def main() -> int:
                 0.0,
                 float(cfg.lowest_visible_on_far_post(baseline, behind, v_angle)[1]),
             )
+
+        def try_lock_plane_from_clicks() -> bool:
+            """Both-post Align → measured baseline + overlay snaps."""
+            nonlocal snap_l, snap_r, baseline, just_locked, goal_txt
+            if not clicks.both_posts_ready():
+                return False
+            cur_p1, cur_p2 = build_projs()
+            cur_po1, cur_po2 = build_overlay_projs()
+            new_b, sl, sr, note = _lock_align_geometry(
+                clicks, cur_p1, cur_p2, cur_po1, cur_po2,
+                baseline, extend_up, snap_l, snap_r,
+            )
+            if new_b is None:
+                _flash("Could not lock plane — check both posts in both cams", 2.5)
+                print(f"  Plane lock failed — {note}")
+                return False
+            apply_baseline(new_b)
+            snap_l, snap_r = sl, sr
+            goal_txt = goal_label(gaa_mode, baseline, behind)
+            invalidate_plane_cache()
+            just_locked = True
+            persist_plane_if_ready()
+            _flash(f"Plane locked  {baseline:.2f}m  — Enter when yellow looks right", 3.0)
+            print(f"  {note}")
+            return True
 
         def ensure_plane_overlays(
             shape_l: tuple[int, int],
@@ -842,10 +878,11 @@ def main() -> int:
                 shape_l, shape_r, posts_only, compact,
                 round(h_left, 3), round(h_right, 3), round(v_angle, 3),
                 round(extend_up, 3), round(float(focal_px), 2), round(float(focal_r), 2),
-                rotate_deg,
+                round(baseline, 4), rotate_deg,
                 None if snap_l is None else id(snap_l),
                 None if snap_r is None else id(snap_r),
                 tuple(clicks.far_l), tuple(clicks.far_r),
+                tuple(clicks.near_l), tuple(clicks.near_r),
                 pin_xl, pin_xr,
             )
             if (
@@ -882,6 +919,9 @@ def main() -> int:
             h_right = float(data.get("h_right_deg", -abs(h_left)))
             v_angle = float(data.get("v_angle_deg", v_angle))
             extend_up = float(data.get("extend_up_m", extend_up))
+            if data.get("baseline_m") is not None:
+                apply_baseline(float(data["baseline_m"]))
+                goal_txt = goal_label(gaa_mode, baseline, behind)
             # behind_m stays from hawkeye.toml / --behind — Align never moves it
             rd = int(data.get("rotate_deg", rotate_deg))
             if rd in (0, 90, 270):
@@ -1107,12 +1147,19 @@ def main() -> int:
                 plane.stamp_plane_overlay(disp_l, ov_l)
                 plane.stamp_plane_overlay(disp_r, ov_r)
 
-            aligned = snap_l is not None and snap_r is not None
+            aligned = (
+                snap_l is not None
+                and snap_r is not None
+                and clicks.both_posts_ready()
+            )
             calib = ui.get_calib_step(
                 len(clicks.far_l), len(clicks.far_r),
                 snap_l is not None, snap_r is not None,
+                near_l=len(clicks.near_l), near_r=len(clicks.near_r),
+                plane_ready=aligned,
             )
             if mode == Mode.ALIGN:
+                clicks.mode = calib.post or clicks.mode or "far"
                 clicks.draw_on(disp_l, disp_r)
                 # Compact per-cam cues; full instructions on chrome Align strip
                 ui.draw_calib_coach(disp_l, disp_r, calib, now, toast="")
@@ -1123,6 +1170,7 @@ def main() -> int:
             det_l = det_r = None
             phase_name = "PLAY"
             rec_frames_ui = None
+            has_motion = False
 
             if mode == Mode.PLAY and aligned:
                 # WATCH: optional frame skip for motion (display still updates every frame).
@@ -1335,6 +1383,17 @@ def main() -> int:
                 plane.draw_camera_hud(disp_l, "L", rotate_deg, show_north=False)
                 plane.draw_camera_hud(disp_r, "R", rotate_deg, show_north=False)
 
+            if mode == Mode.PLAY and aligned:
+                pulse = 0.55 + 0.45 * abs((now * 2.0) % 2.0 - 1.0)
+                if play_phase == ev.PlayPhase.RECORD:
+                    ui.draw_live_badge(disp_l, "REC", ui.WIDE, pulse=pulse)
+                    ui.draw_live_badge(disp_r, "REC", ui.WIDE, pulse=pulse)
+                elif has_motion and play_phase in (
+                    ev.PlayPhase.WATCH, ev.PlayPhase.CONFIRM,
+                ):
+                    ui.draw_live_badge(disp_l, "MOTION", ui.WARN, pulse=pulse)
+                    ui.draw_live_badge(disp_r, "MOTION", ui.WARN, pulse=pulse)
+
             if banner and mode in (Mode.RESULT, Mode.REPLAY):
                 ui.draw_call_banner(disp_l, ball_call, banner, color)
                 ui.draw_call_banner(disp_r, ball_call, banner, color)
@@ -1352,6 +1411,8 @@ def main() -> int:
                 aligned=aligned,
                 far_l=len(clicks.far_l),
                 far_r=len(clicks.far_r),
+                near_l=len(clicks.near_l),
+                near_r=len(clicks.near_r),
                 ball_status=ev.phase_label(play_phase) if mode == Mode.PLAY else "",
                 ae_on=ae_enabled,
                 replay_idx=replay_idx,
@@ -1366,9 +1427,15 @@ def main() -> int:
             )
 
             align_title = align_detail = ""
+            align_ready = False
+            align_side = ""
+            align_step = 0
             if mode == Mode.ALIGN:
                 align_title = calib.title
                 align_detail = toast if now < toast_until and toast else calib.detail
+                align_ready = bool(calib.done)
+                align_side = calib.side or ""
+                align_step = int(calib.index)
 
             frame_note = ""
             if want_video and video_n > 0 and cap_l is not None:
@@ -1386,7 +1453,19 @@ def main() -> int:
                 toast=toast if now < toast_until else "",
                 align_title=align_title,
                 align_detail=align_detail,
+                align_ready=align_ready,
+                align_side=align_side,
+                align_step=align_step,
                 detect_on=True,
+                motion_on=bool(
+                    mode == Mode.PLAY
+                    and aligned
+                    and has_motion
+                    and play_phase in (ev.PlayPhase.WATCH, ev.PlayPhase.CONFIRM)
+                ),
+                recording=bool(
+                    mode == Mode.PLAY and play_phase == ev.PlayPhase.RECORD
+                ),
                 goal_txt=goal_txt,
                 extra=frame_note or str(src_label_l),
             )
@@ -1401,7 +1480,7 @@ def main() -> int:
             if mode == Mode.ALIGN and not show_help and view_l is not None:
                 for mev in mouse_events:
                     side, xy = mev.side, (mev.x, mev.y)
-                    if mev.kind == "drag" and (snap_l is not None or snap_r is not None):
+                    if mev.kind == "drag" and aligned:
                         prev = drag_last.get(side)
                         if prev is not None:
                             idx = float(xy[0] - prev[0])
@@ -1410,9 +1489,11 @@ def main() -> int:
                                 if side == "L":
                                     snap_l = plane.nudge_affine(snap_l, idx, idy)
                                     clicks.far_l = _nudge_click_pts(clicks.far_l, idx, idy)
+                                    clicks.near_l = _nudge_click_pts(clicks.near_l, idx, idy)
                                 else:
                                     snap_r = plane.nudge_affine(snap_r, idx, idy)
                                     clicks.far_r = _nudge_click_pts(clicks.far_r, idx, idy)
+                                    clicks.near_r = _nudge_click_pts(clicks.near_r, idx, idy)
                                 invalidate_plane_cache()
                                 just_locked = False
                         drag_last[side] = xy
@@ -1420,29 +1501,15 @@ def main() -> int:
                         drag_last[side] = xy
                     elif mev.kind == "up":
                         if mev.dragging:
-                            if snap_l is not None or snap_r is not None:
-                                plane.save_plane(
-                                    baseline, behind, abs(h_left), v_angle, extend_up,
-                                    focal_px, img_w, img_h, clicks, rotate_deg,
-                                    h_left=h_left, h_right=h_right,
-                                    v_left=v_angle, v_right=v_angle,
-                                    snap_l=snap_l, snap_r=snap_r,
-                                    left_index=cam_left, right_index=cam_right,
-                                )
-                                _flash("Posts nudged - saved", 1.2)
+                            if aligned:
+                                try_lock_plane_from_clicks()
+                                _flash("Posts nudged — plane updated", 1.2)
                         else:
-                            if calib.done:
-                                if side == "L":
-                                    clicks.far_l.clear()
-                                    snap_l = None
-                                else:
-                                    clicks.far_r.clear()
-                                    snap_r = None
-                                just_locked = False
-                                invalidate_plane_cache()
                             calib_now = ui.get_calib_step(
                                 len(clicks.far_l), len(clicks.far_r),
                                 snap_l is not None, snap_r is not None,
+                                near_l=len(clicks.near_l), near_r=len(clicks.near_r),
+                                plane_ready=aligned,
                             )
                             if calib_now.done:
                                 pass
@@ -1450,29 +1517,17 @@ def main() -> int:
                                 want = "LEFT" if calib_now.side == "L" else "RIGHT"
                                 _flash(f"Use the {want} camera for this step")
                             else:
+                                clicks.mode = calib_now.post or "far"
                                 n = clicks.add(side, xy)
                                 point = calib_now.point or ("BOTTOM" if n == 1 else "TOP")
-                                _flash(f"{side} {point} marked", 1.2)
-                                if n >= 2:
-                                    snap_l, snap_r, _ = _try_snap(
-                                        side, clicks, Po1, Po2, baseline, extend_up,
-                                        snap_l, snap_r,
-                                    )
-                                    invalidate_plane_cache()
-                                    if side == "L" and snap_l is not None and snap_r is None:
-                                        _flash("Left locked - now the RIGHT camera", 2.0)
-                                    if snap_l is not None and snap_r is not None and not just_locked:
-                                        just_locked = True
-                                        plane.save_plane(
-                                            baseline, behind, abs(h_left), v_angle, extend_up,
-                                            focal_px, img_w, img_h, clicks, rotate_deg,
-                                            h_left=h_left, h_right=h_right,
-                                            v_left=v_angle, v_right=v_angle,
-                                            snap_l=snap_l, snap_r=snap_r,
-                                            left_index=cam_left, right_index=cam_right,
-                                        )
-                                        _flash("Saved - drag to fine-tune or Enter to Play", 3.0)
-                                        print("  Both cams locked + auto-saved - press Enter for PLAY")
+                                which = (calib_now.post or "far").upper()
+                                _flash(f"{side} {which} {point} marked", 1.2)
+                                if clicks.both_posts_ready() and not just_locked:
+                                    try_lock_plane_from_clicks()
+                                elif n >= 2 and calib_now.post == "far":
+                                    _flash("Far post done on this cam — keep going", 1.5)
+                                elif n >= 2 and calib_now.post == "near" and side == "L":
+                                    _flash("Left near done — now RIGHT near post", 2.0)
                         drag_last.pop(side, None)
 
             shell.render()
@@ -1598,13 +1653,10 @@ def main() -> int:
                 _flash(f"Extend {extend_up:.2f}m", 1.0)
             elif key in (ord("z"), ord("Z"), 8) and mode == Mode.ALIGN:
                 undone = clicks.undo_far()
-                if undone == "L":
-                    snap_l = None
-                    just_locked = False
-                elif undone == "R":
-                    snap_r = None
-                    just_locked = False
                 if undone:
+                    if not clicks.both_posts_ready():
+                        snap_l = snap_r = None
+                        just_locked = False
                     invalidate_plane_cache()
                 _flash(f"Undid {undone} click" if undone else "Nothing to undo", 1.5)
             elif key in (ord("c"), ord("C")) and mode == Mode.ALIGN:
@@ -1614,18 +1666,11 @@ def main() -> int:
                 invalidate_plane_cache()
                 _flash("Calibration restarted", 1.5)
             elif key in (ord("k"), ord("K")) and mode == Mode.ALIGN:
-                if len(clicks.far_l) >= 2:
-                    snap_l, snap_r, _ = _try_snap(
-                        "L", clicks, Po1, Po2, baseline, extend_up, snap_l, snap_r,
-                    )
-                if len(clicks.far_r) >= 2:
-                    snap_l, snap_r, _ = _try_snap(
-                        "R", clicks, Po1, Po2, baseline, extend_up, snap_l, snap_r,
-                    )
-                invalidate_plane_cache()
-                if snap_l is not None and snap_r is not None:
-                    just_locked = True
-                    _flash("Re-snapped — press Enter to Play", 2.0)
+                if clicks.both_posts_ready():
+                    if try_lock_plane_from_clicks():
+                        _flash("Re-locked plane — press Enter to Play", 2.0)
+                else:
+                    _flash("Mark far + near on both cameras first", 2.0)
             elif key in (ord("o"), ord("O")):
                 rotate_deg = {90: 270, 270: 0, 0: 90}.get(rotate_deg, 90)
                 clicks.clear()
@@ -1666,7 +1711,10 @@ def main() -> int:
                     h_right = float(data.get("h_right_deg", -abs(h_left)))
                     v_angle = float(data.get("v_angle_deg", v_angle))
                     extend_up = float(data.get("extend_up_m", extend_up))
-                    # Keep toml/--behind — Align loads post snaps only
+                    if data.get("baseline_m") is not None:
+                        apply_baseline(float(data["baseline_m"]))
+                        goal_txt = goal_label(gaa_mode, baseline, behind)
+                    # Keep toml/--behind — Align loads measured baseline + snaps
                     rd = int(data.get("rotate_deg", rotate_deg))
                     if rd in (0, 90, 270):
                         rotate_deg = rd
@@ -1676,7 +1724,10 @@ def main() -> int:
                     snap_l = None if sl is None else np.array(sl, dtype=np.float64)
                     snap_r = None if sr is None else np.array(sr, dtype=np.float64)
                     invalidate_plane_cache()
-                    print(f"  Loaded {plane.PLANE_PATH.name} (posts/snaps; behind={behind:.3f}m from config)")
+                    print(
+                        f"  Loaded {plane.PLANE_PATH.name} "
+                        f"(baseline={baseline:.3f}m; behind={behind:.3f}m from config)"
+                    )
 
     except RuntimeError as e:
         print(f"ERROR: {e}", file=sys.stderr)

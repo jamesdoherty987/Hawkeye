@@ -223,6 +223,7 @@ def main(argv: list[str] | None = None) -> int:
     rec_r: list[np.ndarray] = []
     rec_started = 0.0
     last_motion_t = -1e9
+    motion_hold_until = 0.0
     cooldown_until = 0.0
     frame_i = 0
     fps_ema = 25.0
@@ -345,6 +346,36 @@ def main(argv: list[str] | None = None) -> int:
                     motion_l.reset()
                     motion_r.reset()
 
+            # Motion before preview so LIVE status can flash on the laptop while it happens
+            motion = False
+            motion_seen = False
+            if detect_armed and frame_i % process_every == 0:
+                scale = float(settings.motion_scale)
+                if scale < 0.99:
+                    small_l = cv2.resize(view_l, None, fx=scale, fy=scale)
+                    small_r = cv2.resize(view_r, None, fx=scale, fy=scale)
+                else:
+                    small_l, small_r = view_l, view_r
+                res_l = motion_l.process(small_l)
+                res_r = motion_r.process(small_r)
+                # Ignore whole-frame shake (camera nudge) and tiny speckles
+                hit_l = res_l.ready and is_significant_motion(res_l)
+                hit_r = res_r.ready and is_significant_motion(res_r)
+                if res_l.shake or res_r.shake:
+                    motion_hits = 0
+                    motion = False
+                elif hit_l or hit_r:
+                    motion_hits += 1
+                    motion_seen = True
+                    motion = motion_hits >= hit_need
+                else:
+                    motion_hits = 0
+                    motion = False
+            if motion_seen or motion:
+                motion_hold_until = now + 0.45
+            live_motion = bool(detect_armed and (now < motion_hold_until or recording))
+            frame_i += 1
+
             # LIVE JPEG stream (rate from --preview-fps). Same on/off detect.
             # Keep preview tall enough that the laptop UI stays sharp (avoid 240→upscale mush).
             if recording:
@@ -353,11 +384,18 @@ def main(argv: list[str] | None = None) -> int:
                 preview_h, preview_q = 420, 60
             else:
                 preview_h, preview_q = 480, 70
+            live_status = {
+                "detect": detect_armed,
+                "motion": live_motion,
+                "recording": bool(recording),
+                "hits": int(motion_hits),
+            }
             if now - last_preview_t >= preview_every_s:
                 try:
                     pkg.write_live_preview(
                         events_dir, view_l, view_r,
                         max_h=preview_h, quality=preview_q, write_meta=False,
+                        status=live_status,
                     )
                     last_preview_t = now
                     if not preview_logged:
@@ -378,30 +416,15 @@ def main(argv: list[str] | None = None) -> int:
                             f"echo test > {events_dir}/write_test.txt",
                             file=sys.stderr,
                         )
-
-            motion = False
-            if detect_armed and frame_i % process_every == 0:
-                scale = float(settings.motion_scale)
-                if scale < 0.99:
-                    small_l = cv2.resize(view_l, None, fx=scale, fy=scale)
-                    small_r = cv2.resize(view_r, None, fx=scale, fy=scale)
-                else:
-                    small_l, small_r = view_l, view_r
-                res_l = motion_l.process(small_l)
-                res_r = motion_r.process(small_r)
-                # Ignore whole-frame shake (camera nudge) and tiny speckles
-                hit_l = res_l.ready and is_significant_motion(res_l)
-                hit_r = res_r.ready and is_significant_motion(res_r)
-                if res_l.shake or res_r.shake:
-                    motion_hits = 0
-                    motion = False
-                elif hit_l or hit_r:
-                    motion_hits += 1
-                    motion = motion_hits >= hit_need
-                else:
-                    motion_hits = 0
-                    motion = False
-            frame_i += 1
+            elif live_motion or recording:
+                # Keep MOTION/REC flag fresh even between JPEG ticks
+                pkg.write_live_status(
+                    events_dir,
+                    detect=detect_armed,
+                    motion=live_motion,
+                    recording=bool(recording),
+                    hits=int(motion_hits),
+                )
 
             if detect_armed and recording:
                 rec_l.append(raw_l.copy())
