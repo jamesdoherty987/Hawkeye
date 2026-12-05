@@ -507,18 +507,18 @@ def main() -> int:
             None if from_pi_arg in (None, "", "DEFAULT") else from_pi_arg,
             configured=configured,
         )
-        preview_probe = pkg.read_live_preview(events_dir, max_age_s=10.0)
+        from hawkeye import preview_stream as pstream
+        ep = pstream.read_endpoint(events_dir, max_age_s=180.0)
         print_mode_banner("FROM PI", f"{goal_txt}  ·  {events_dir}")
-        if preview_probe is None:
+        if ep is None:
             print(
-                f"  ! No live preview yet in {events_dir}\n"
-                f"     Pi must write here (usually C:\\HawkeyeShare\\pi_events).\n"
-                f"     Check: preview_left.jpg / preview_right.jpg updating,\n"
-                f"     or set [share].pi_events_dir in hawkeye.toml / pass --from-pi PATH",
+                f"  ! No LIVE stream endpoint yet in {events_dir}\n"
+                f"     Start Pi edge — it writes preview_stream.json here,\n"
+                f"     then streams LIVE over TCP (Ethernet port 8765).",
                 file=sys.stderr,
             )
         else:
-            print(f"  ✓ Live preview readable from {events_dir}")
+            print(f"  ✓ Pi stream endpoint {ep['host']}:{ep['port']}")
         print(
             f"  From-Pi YOLO  imgsz={yolo_imgsz}  conf={from_pi_conf:.2f}  "
             f"device={plane.resolve_yolo_device()}  "

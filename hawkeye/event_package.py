@@ -38,15 +38,10 @@ DONE_NAME = "DONE"          # laptop finished processing
 FAILED_NAME = "FAILED"      # laptop failed (kept for debug)
 CLAIMED_NAME = "CLAIMED"    # laptop is working on it
 
-# Near-live dual preview written by Pi edge for the laptop WAIT screen
-PREVIEW_LEFT = "preview_left.jpg"
-PREVIEW_RIGHT = "preview_right.jpg"
-PREVIEW_META = "preview.json"
-# Tiny status beside previews: motion / REC so the laptop UI can flash live
-PREVIEW_STATUS = "preview_status.json"
-
 # Laptop presses D → creates this file; Pi only motion/REC while it exists
 DETECT_ON_NAME = "DETECT_ON"
+# Pi writes this so the laptop can dial the LIVE TCP stream (not video itself)
+STREAM_ENDPOINT_NAME = "preview_stream.json"
 
 
 def detect_is_armed(events_dir: Path) -> bool:
@@ -75,15 +70,13 @@ _SHARE_CANDIDATES = (
 
 
 def _looks_like_live_share(folder: Path) -> bool:
-    """True if this folder has a fresh preview or recent event packages."""
+    """True if this folder has a fresh stream endpoint or recent event packages."""
     if not folder.is_dir():
         return False
-    pl = folder / PREVIEW_LEFT
-    pr = folder / PREVIEW_RIGHT
-    if pl.is_file() and pr.is_file():
+    ep = folder / STREAM_ENDPOINT_NAME
+    if ep.is_file():
         try:
-            age = time.time() - max(pl.stat().st_mtime, pr.stat().st_mtime)
-            if age <= 30.0:
+            if (time.time() - ep.stat().st_mtime) <= 120.0:
                 return True
         except OSError:
             pass
@@ -119,238 +112,6 @@ def resolve_pi_events_dir(
             return ensure_events_dir(cand)
 
     return ensure_events_dir(DEFAULT_PI_EVENTS)
-
-
-def write_live_status(
-    events_dir: Path,
-    *,
-    detect: bool = False,
-    motion: bool = False,
-    recording: bool = False,
-    hits: int = 0,
-    need: int = 0,
-    hit_l: bool = False,
-    hit_r: bool = False,
-    reason: str = "",
-    note: str = "",
-) -> None:
-    """Lightweight Pi→laptop live state (motion / REC) next to the preview JPEGs."""
-    path = Path(events_dir) / PREVIEW_STATUS
-    payload = {
-        "t": time.time(),
-        "detect": bool(detect),
-        "motion": bool(motion),
-        "recording": bool(recording),
-        "hits": int(hits),
-        "need": int(need),
-        "hit_l": bool(hit_l),
-        "hit_r": bool(hit_r),
-        "reason": str(reason or ""),
-        "note": str(note or ""),
-    }
-    try:
-        path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-    except OSError:
-        pass
-
-
-def read_live_status(
-    events_dir: Path,
-    *,
-    max_age_s: float = 2.0,
-) -> dict[str, Any] | None:
-    """Read Pi live status if fresh. Returns None when missing/stale."""
-    path = Path(events_dir) / PREVIEW_STATUS
-    if not path.is_file():
-        return None
-    try:
-        age = time.time() - path.stat().st_mtime
-        if age > max_age_s:
-            return None
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    return data
-
-
-def write_live_preview(
-    events_dir: Path,
-    frame_l: Any,
-    frame_r: Any,
-    *,
-    max_h: int = 480,
-    quality: int = 70,
-    write_meta: bool = False,
-    status: dict[str, Any] | None = None,
-    fast: bool = False,
-) -> None:
-    """
-    Atomically refresh preview JPEGs the laptop can show as a live feed.
-
-    Encodes in-memory then writes bytes — cv2.imwrite() to CIFS often fails with
-    "permission denied" even when the share is writable.
-
-    ``fast=True``: one direct overwrite per JPEG (no tmp+rename). Slightly more
-    tear risk on the laptop; much less CIFS chatter — needed for higher LIVE Hz.
-    """
-    import os
-    import cv2  # local: keep event_package import light for non-cv callers
-
-    def _scale(img: Any) -> Any:
-        h, w = img.shape[:2]
-        if h <= max_h:
-            return img
-        scale = max_h / float(h)
-        return cv2.resize(img, (max(1, int(w * scale)), max_h), interpolation=cv2.INTER_AREA)
-
-    def _atomic_jpg(path: Path, img: Any) -> None:
-        ok, buf = cv2.imencode(
-            ".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)],
-        )
-        if not ok:
-            return
-        data = buf.tobytes()
-        if fast:
-            # One CIFS write — preview can tear for a frame; rate matters more
-            path.write_bytes(data)
-            return
-        tmp = path.with_name(f".{path.stem}.{os.getpid()}.tmp")
-        try:
-            tmp.write_bytes(data)
-            try:
-                tmp.replace(path)
-            except OSError:
-                # CIFS sometimes blocks rename-over; overwrite in place
-                path.write_bytes(data)
-                tmp.unlink(missing_ok=True)
-        except OSError as exc:
-            try:
-                # Last resort: direct overwrite (may tear briefly on laptop)
-                path.write_bytes(data)
-            except OSError as exc2:
-                raise OSError(
-                    f"preview write failed for {path.name}: {exc2} "
-                    f"(tmp also failed: {exc})"
-                ) from exc2
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-    events_dir.mkdir(parents=True, exist_ok=True)
-    _atomic_jpg(events_dir / PREVIEW_LEFT, _scale(frame_l))
-    _atomic_jpg(events_dir / PREVIEW_RIGHT, _scale(frame_r))
-    # Confirm bytes landed — CIFS can "succeed" poorly; missing files break LIVE
-    if not (events_dir / PREVIEW_LEFT).is_file() or not (events_dir / PREVIEW_RIGHT).is_file():
-        raise OSError(
-            f"preview files missing after write in {events_dir} "
-            "(check CIFS mount permissions / remount)"
-        )
-    # Meta is optional — skipping it avoids an extra CIFS write every frame
-    if write_meta:
-        try:
-            (events_dir / PREVIEW_META).write_text(
-                json.dumps({"t": time.time(), "source": "edge_preview"}),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
-    if status is not None:
-        write_live_status(
-            events_dir,
-            detect=bool(status.get("detect")),
-            motion=bool(status.get("motion")),
-            recording=bool(status.get("recording")),
-            hits=int(status.get("hits") or 0),
-            need=int(status.get("need") or 0),
-            hit_l=bool(status.get("hit_l")),
-            hit_r=bool(status.get("hit_r")),
-            reason=str(status.get("reason") or ""),
-            note=str(status.get("note") or ""),
-        )
-
-
-def _decode_jpeg_file(path: Path) -> Any | None:
-    """
-    Read a JPEG without cv2.imread (ultralytics patches that and crashes on
-    empty/partial CIFS files mid-write). Returns None if unreadable.
-    """
-    import cv2
-    import numpy as np
-
-    try:
-        if path.stat().st_size < 64:
-            return None
-        data = path.read_bytes()
-    except OSError:
-        return None
-    if not data or len(data) < 64:
-        return None
-    try:
-        arr = np.frombuffer(data, dtype=np.uint8)
-        if arr.size == 0:
-            return None
-        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    except Exception:  # noqa: BLE001 — torn JPEG / OpenCV assert
-        return None
-    return img
-
-
-def read_live_preview(
-    events_dir: Path,
-    *,
-    max_age_s: float = 2.5,
-    cache: dict[str, Any] | None = None,
-) -> tuple[Any, Any] | None:
-    """
-    Load Pi preview pair if fresh enough. Returns None if stale/missing.
-
-    Pass a reusable ``cache`` dict to skip re-decoding when mtimes are unchanged
-    (avoids thrashing CIFS / JPEG decode every UI tick).
-
-    Mid-write empty/torn JPEGs (async Pi preview) return the last good cache
-    pair when available — never raise.
-    """
-    pl = events_dir / PREVIEW_LEFT
-    pr = events_dir / PREVIEW_RIGHT
-    if not pl.is_file() or not pr.is_file():
-        return None
-    try:
-        mt_l = pl.stat().st_mtime
-        mt_r = pr.stat().st_mtime
-        age = time.time() - max(mt_l, mt_r)
-        if age > max_age_s:
-            return None
-        if (
-            cache is not None
-            and cache.get("mt_l") == mt_l
-            and cache.get("mt_r") == mt_r
-            and cache.get("img_l") is not None
-            and cache.get("img_r") is not None
-        ):
-            return cache["img_l"], cache["img_r"]
-        img_l = _decode_jpeg_file(pl)
-        img_r = _decode_jpeg_file(pr)
-    except OSError:
-        return None
-    if img_l is None or img_r is None:
-        # Tear during Pi write — keep last good frames if we have them
-        if (
-            cache is not None
-            and cache.get("img_l") is not None
-            and cache.get("img_r") is not None
-        ):
-            return cache["img_l"], cache["img_r"]
-        return None
-    if cache is not None:
-        cache["mt_l"] = mt_l
-        cache["mt_r"] = mt_r
-        cache["img_l"] = img_l
-        cache["img_r"] = img_r
-        cache["updated_t"] = time.time()
-    return img_l, img_r
 
 
 @dataclass

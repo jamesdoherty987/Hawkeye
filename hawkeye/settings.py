@@ -87,6 +87,9 @@ class AppSettings:
 
     # Pi → laptop shared folder (Ethernet / CIFS). Empty → auto-detect.
     pi_events_dir: str = ""
+    # LIVE TCP preview (Pi advertises host via preview_stream.json on the share)
+    preview_port: int = 8765
+    preview_host: str = ""  # empty → read endpoint file from share
 
     source_path: Path | None = None
     raw: dict[str, Any] = field(default_factory=dict)
@@ -184,6 +187,8 @@ def load_settings(path: Path | None = None) -> AppSettings:
 
     share = data.get("share", {})
     s.pi_events_dir = str(share.get("pi_events_dir", s.pi_events_dir) or "").strip()
+    s.preview_port = max(1, int(_g(share, "preview_port", s.preview_port)))
+    s.preview_host = str(share.get("preview_host", s.preview_host) or "").strip()
     return s
 
 

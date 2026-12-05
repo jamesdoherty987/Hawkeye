@@ -1,15 +1,11 @@
 """
-Pi capture — live JPEG preview to the share; motion clips only while DETECT_ON.
+Pi capture — LIVE TCP preview + motion clips while DETECT_ON.
 
-No YOLO here. Laptop runs YOLO with --from-pi on the same shared folder.
+No YOLO here. Laptop runs YOLO with --from-pi.
 
-Usage
-─────
-  Pi:     python -m hawkeye.edge --out /mnt/share/pi_events --left 0 --right 2
-  Laptop: python hawkeye.py --from-pi
-
-  Laptop D arms DETECT_ON on the share → Pi starts motion→REC.
-  Without DETECT_ON the Pi is LIVE-only (fast preview, no clips).
+  LIVE:   TCP stream over Ethernet (port 8765)
+  Clips:  written to the shared folder when motion fires
+  Detect: laptop D creates DETECT_ON on the share
 """
 
 from __future__ import annotations
@@ -25,6 +21,7 @@ import cv2
 import numpy as np
 
 from hawkeye import event_package as pkg
+from hawkeye import preview_stream as pstream
 from hawkeye import stereo_config as cfg
 from hawkeye import stereo_plane_calib as plane
 from hawkeye.settings import apply_settings, get_settings
@@ -106,12 +103,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--preview-fps",
         type=float,
-        default=15.0,
-        help="Target LIVE JPEG rate over the share (default 15). "
-             "Actual rate is usually lower — limited by CIFS write time "
-             "(~10 fps is common)",
+        default=20.0,
+        help="Target LIVE TCP stream rate (default 20). Not used for detection.",
     )
-    parser.add_argument("--preview", action="store_true", help="Show OpenCV preview")
+    parser.add_argument(
+        "--preview-port",
+        type=int,
+        default=int(getattr(settings, "preview_port", pstream.DEFAULT_PORT) or pstream.DEFAULT_PORT),
+        help=f"TCP port for LIVE stream (default {pstream.DEFAULT_PORT})",
+    )
+    parser.add_argument("--preview", action="store_true", help="Show OpenCV preview on the Pi")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--config", type=str, default=None)
     args = parser.parse_args(argv)
@@ -246,7 +247,6 @@ def main(argv: list[str] | None = None) -> int:
     last_detect_check_t = 0.0
     last_status_reason = ""
     last_reason_log_t = 0.0
-    last_status_write_t = 0.0
     preview_write_n = 0
     preview_hz_t0 = time.time()
     publish_lock = threading.Lock()
@@ -255,13 +255,19 @@ def main(argv: list[str] | None = None) -> int:
     preview_busy = False
     preview_fps = float(np.clip(args.preview_fps, 1.0, 30.0))
     preview_every_s = 1.0 / preview_fps
+    last_endpoint_t = 0.0
+
+    stream = pstream.PreviewServer(port=int(args.preview_port))
+    stream.start()
+    pstream.write_endpoint(events_dir, host=stream.advertised_ip, port=stream.port)
+    last_endpoint_t = time.time()
 
     print(
         f"\n  Hawkeye Pi capture\n"
         f"  Cams     L={cam_l}  R={cam_r}  rotate={rotate_deg}\n"
-        f"  Saving to {events_dir}\n"
-        f"  LIVE     JPEG preview target {preview_fps:.0f} fps over share "
-        f"(actual ≈ min(target, CIFS write speed); 10 is normal on Wi‑Fi/CIFS)\n"
+        f"  Clips    {events_dir}\n"
+        f"  LIVE     TCP {stream.advertised_ip}:{stream.port}  "
+        f"target {preview_fps:.0f} fps (Ethernet, not the share)\n"
         f"  Detect   OFF until laptop presses D (writes {pkg.DETECT_ON_NAME})\n"
         f"  Motion every {process_every} frame(s)  "
         f"need both-cams×{hit_need} or one-cam×{hit_need_one}  "
@@ -580,14 +586,13 @@ def main(argv: list[str] | None = None) -> int:
             elif status_reason != last_status_reason:
                 last_status_reason = status_reason
 
-            # LIVE JPEG stream. --preview-fps is a target; CIFS write time caps actual Hz.
-            # Higher targets use smaller/cheaper JPEGs so more frames fit per second.
-            if recording:
-                preview_h, preview_q = 320, 40
-            elif preview_fps >= 18:
-                preview_h, preview_q = 360, 45
-            else:
-                preview_h, preview_q = 480, 70
+            # LIVE HUD only (TCP). Detection uses recorded clips on the share.
+            preview_h, preview_q = (200, 28) if recording else (280, 40)
+            if (now - last_endpoint_t) >= 5.0:
+                last_endpoint_t = now
+                pstream.write_endpoint(
+                    events_dir, host=stream.advertised_ip, port=stream.port,
+                )
             if not ok_l and ok_r:
                 status_reason = "cam_l_stale"
                 status_note = "LEFT camera stalled — reopening (right still live)"
@@ -610,35 +615,10 @@ def main(argv: list[str] | None = None) -> int:
                 "ok_l": bool(ok_l),
                 "ok_r": bool(ok_r),
             }
-            # Capture first: LIVE JPEG is async + throttled during motion/REC.
-            # Stopping JPEG entirely during REC made the laptop look frozen.
+            # LIVE TCP push (async encode so capture stays free)
             preview_gap = preview_every_s
             if recording:
-                preview_gap = max(preview_every_s, 0.35)  # ~3 Hz LIVE while REC
-            elif live_motion:
-                preview_gap = max(preview_every_s, 0.2)
-            status_gap = 1.0 if (recording or live_motion) else 0.25
-            want_status = (now - last_status_write_t) >= status_gap
-
-            def _status_async(payload: dict) -> None:
-                nonlocal last_status_write_t
-                try:
-                    pkg.write_live_status(
-                        events_dir,
-                        detect=bool(payload.get("detect")),
-                        motion=bool(payload.get("motion")),
-                        recording=bool(payload.get("recording")),
-                        hits=int(payload.get("hits") or 0),
-                        need=int(payload.get("need") or 0),
-                        hit_l=bool(payload.get("hit_l")),
-                        hit_r=bool(payload.get("hit_r")),
-                        reason=str(payload.get("reason") or ""),
-                        note=str(payload.get("note") or ""),
-                    )
-                    last_status_write_t = time.time()
-                except Exception:
-                    pass
-
+                preview_gap = max(preview_every_s, 0.12)
             if now - last_preview_t >= preview_gap:
                 last_preview_t = now
                 with preview_lock:
@@ -646,52 +626,42 @@ def main(argv: list[str] | None = None) -> int:
                     if not busy:
                         preview_busy = True
                 if not busy:
-                    # Orient off the capture thread during REC
                     if view_l is not None and view_r is not None:
                         fl, fr = view_l, view_r
                         need_orient = False
                     else:
                         fl, fr = raw_l, raw_r
                         need_orient = True
-                    st = dict(live_status) if want_status else None
+                    st = dict(live_status)
                     ph, pq = preview_h, preview_q
                     rot = rotate_deg
 
                     def _preview_async(
                         a: np.ndarray = fl,
                         b: np.ndarray = fr,
-                        status: dict | None = st,
+                        status: dict = st,
                         max_h: int = ph,
                         quality: int = pq,
                         do_orient: bool = need_orient,
                         rot_deg: int = rot,
                     ) -> None:
                         nonlocal preview_busy, preview_logged
-                        nonlocal preview_write_n, preview_hz_t0, last_status_write_t
+                        nonlocal preview_write_n, preview_hz_t0
                         try:
                             if do_orient:
                                 a = plane.orient_frame(a, rot_deg)
                                 b = plane.orient_frame(b, rot_deg)
                             t_w0 = time.time()
-                            pkg.write_live_preview(
-                                events_dir, a, b,
-                                max_h=max_h, quality=quality, write_meta=False,
-                                status=status,
-                                fast=True,
+                            stream.publish_frames(
+                                a, b, max_h=max_h, quality=quality, status=status,
                             )
                             write_ms = (time.time() - t_w0) * 1000.0
-                            if status is not None:
-                                last_status_write_t = time.time()
                             preview_write_n += 1
                             if not preview_logged:
-                                pl = events_dir / pkg.PREVIEW_LEFT
-                                pr = events_dir / pkg.PREVIEW_RIGHT
                                 print(
-                                    "  ✓ Live preview writing → shared folder "
+                                    f"  ✓ LIVE TCP publishing "
                                     f"(target {preview_fps:.0f} fps, "
-                                    f"first write {write_ms:.0f}ms, async)  "
-                                    f"{pl.name}={pl.stat().st_size}B  "
-                                    f"{pr.name}={pr.stat().st_size}B"
+                                    f"first encode {write_ms:.0f}ms)"
                                 )
                                 preview_logged = True
                                 preview_hz_t0 = time.time()
@@ -699,17 +669,18 @@ def main(argv: list[str] | None = None) -> int:
                             elif time.time() - preview_hz_t0 >= 5.0:
                                 dt = max(1e-3, time.time() - preview_hz_t0)
                                 print(
-                                    f"  · LIVE preview actual "
+                                    f"  · LIVE TCP "
                                     f"{preview_write_n / dt:.1f} fps  "
                                     f"(target {preview_fps:.0f}, "
-                                    f"last write {write_ms:.0f}ms)"
+                                    f"clients={stream.client_count}, "
+                                    f"encode {write_ms:.0f}ms)"
                                 )
                                 preview_hz_t0 = time.time()
                                 preview_write_n = 0
                         except Exception as exc:  # noqa: BLE001
                             if (not preview_logged) or frame_i % 60 == 0:
                                 print(
-                                    f"  ✗ preview write failed: {exc}",
+                                    f"  ✗ LIVE publish failed: {exc}",
                                     file=sys.stderr,
                                 )
                         finally:
@@ -719,12 +690,6 @@ def main(argv: list[str] | None = None) -> int:
                     threading.Thread(
                         target=_preview_async, daemon=True,
                     ).start()
-            elif want_status:
-                threading.Thread(
-                    target=_status_async, args=(dict(live_status),),
-                    daemon=True,
-                ).start()
-                last_status_write_t = now
 
             if detect_armed and recording:
                 rec_l.append(raw_l)
@@ -751,7 +716,7 @@ def main(argv: list[str] | None = None) -> int:
                         if busy:
                             print(f"  Discarded clip ({n} frames) — still publishing prior")
                         else:
-                            # Don't block LIVE preview on CIFS mp4 write
+                            # Don't block LIVE TCP on share mp4 write
                             threading.Thread(
                                 target=_publish_async,
                                 args=(frames_l, frames_r, fps_ema, elapsed),
@@ -827,6 +792,10 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\n  Stopped.")
     finally:
+        try:
+            stream.stop()
+        except Exception:
+            pass
         try:
             reader_l.release()
         except Exception:

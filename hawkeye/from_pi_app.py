@@ -1,13 +1,12 @@
 """
-Laptop “from Pi” mode — receive clips the Pi recorded, YOLO + decide + replay.
+Laptop “from Pi” mode — LIVE TCP stream + clips from the shared folder.
 
-  # Same shared folder on both machines (default: exports/stereo/pi_events)
-  Pi:     python -m hawkeye.edge
-  Laptop: python hawkeye.py --from-pi
+  LIVE:   Ethernet TCP from Pi (:8765) — dual-cam HUD
+  Clips:  shared folder (C:\\HawkeyeShare\\pi_events) when motion fires
+  Decide: YOLO on this laptop GPU
 
-  # Custom shared path (Ethernet mount):
   Pi:     python -m hawkeye.edge --out /mnt/share/pi_events
-  Laptop: python hawkeye.py --from-pi /mnt/share/pi_events
+  Laptop: python hawkeye.py --from-pi
 """
 
 from __future__ import annotations
@@ -36,6 +35,7 @@ from hawkeye.app_common import (
     bake_replay_planes,
     stamp_replay_planes,
 )
+from hawkeye import preview_stream as pstream
 from hawkeye.qt_shell import HawkeyeShell
 from hawkeye.settings import AppSettings, goal_label
 from hawkeye.stereo_calibrate import make_proj_matrix
@@ -513,17 +513,47 @@ def run_from_pi(
         last_poll_t = 0.0  # claim next queued clip on the next loop
         print("  -> LIVE watch  (waiting for next Pi clip)")
 
-    # Last good preview (keeps UI stable if one JPEG read fails)
+    # LIVE = TCP stream from Pi. Last good frames kept if a packet blips.
     preview_cache_l: np.ndarray | None = None
     preview_cache_r: np.ndarray | None = None
-    preview_decode: dict = {}
     preview_ok = False
     preview_lost_logged = False
     preview_miss_since = 0.0
     preview_hz = 0.0
     preview_last_mt = 0.0
-    last_status_read_t = 0.0
-    # LIVE plane overlays — rebuild only when size/align changes (was every frame)
+    stream_client: pstream.PreviewClient | None = None
+    stream_host = str(getattr(settings, "preview_host", "") or "").strip()
+    stream_port = int(getattr(settings, "preview_port", pstream.DEFAULT_PORT) or pstream.DEFAULT_PORT)
+    last_endpoint_poll_t = 0.0
+    stream_frames_seen = 0
+
+    def _ensure_stream_client() -> None:
+        nonlocal stream_client, stream_host, stream_port, last_endpoint_poll_t
+        if stream_client is not None and stream_client.connected:
+            return
+        now_e = time.time()
+        host = stream_host
+        port = stream_port
+        if not host and (now_e - last_endpoint_poll_t) >= 1.0:
+            last_endpoint_poll_t = now_e
+            ep = pstream.read_endpoint(events_dir, max_age_s=180.0)
+            if ep is not None:
+                host = str(ep["host"])
+                port = int(ep["port"])
+                stream_host = host
+                stream_port = port
+        if not host:
+            return
+        if stream_client is not None and (
+            stream_client.host != host or stream_client.port != port
+        ):
+            stream_client.stop()
+            stream_client = None
+        if stream_client is None:
+            stream_client = pstream.PreviewClient(host, port)
+            stream_client.start()
+            print(f"  · LIVE TCP dialing {host}:{port}")
+
     live_ov_cache: dict = {"key": None, "l": None, "r": None}
     # Detect starts OFF — LIVE only until D arms Pi motion + laptop YOLO
     detect_armed = False
@@ -549,14 +579,15 @@ def run_from_pi(
     print(
         f"  Goal      {goal_txt}\n"
         f"  Plane     {'ready' if aligned else 'Align on LIVE feed (no D needed)'}\n"
-        f"  Live      main window = LIVE dual feed (preview JPEGs from Pi)\n"
-        f"  Detect    OFF until you press D  (writes DETECT_ON -> Pi motion/REC)\n"
+        f"  Live      TCP Ethernet stream from Pi  port={stream_port}\n"
+        f"  Clips     shared folder (DETECT_ON / event_*)\n"
+        f"  Detect    OFF until you press D\n"
         f"  Call      Hawkeye Call window for analyze / replay (Enter closes)\n"
         f"  Keys      A align  ·  D detect  ·  I replay  ·  Q quit\n"
         f"  Pi runs:  python -m hawkeye.edge --out /mnt/share/pi_events\n"
         f"  Folder    {events_dir}\n"
-        f"  Stuck?    Delete CLAIMED/FAILED inside an event folder to retry\n"
     )
+    _ensure_stream_client()
     if Path(model_path).exists():
         print(f"  Preloading {Path(model_path).name}…")
         ensure_model()
@@ -750,31 +781,30 @@ def run_from_pi(
             call_l = call_r = None  # optional second-window content
             pulse = 0.55 + 0.45 * abs((now * 2.0) % 2.0 - 1.0)
 
-            # During Call replay, don't thrash CIFS — that made replay ~3 fps
+            # LIVE frames + status come only from the TCP stream
             call_focus = phase in (
                 FromPiPhase.REPLAY, FromPiPhase.RESULT, FromPiPhase.PROCESS,
             )
-            prev_mt = preview_decode.get("mt_l")
+            if not call_focus:
+                _ensure_stream_client()
             preview = None
-            if (not call_focus) or (now - preview_last_mt >= 0.5) or not preview_ok:
-                preview = pkg.read_live_preview(
-                    events_dir, max_age_s=8.0, cache=preview_decode,
-                )
+            if stream_client is not None:
+                preview = stream_client.latest(max_age_s=2.0)
             if preview is not None:
                 preview_cache_l, preview_cache_r = preview[0], preview[1]
-                mt_now = float(preview_decode.get("mt_l") or 0.0)
-                if mt_now and mt_now != prev_mt:
-                    # Real new JPEG from Pi — track preview Hz (not UI redraw Hz)
-                    if preview_last_mt > 0:
-                        dt_prev = max(1e-3, now - preview_last_mt)
-                        preview_hz = 0.7 * preview_hz + 0.3 * (1.0 / dt_prev)
-                    preview_last_mt = now
+                if stream_client is not None:
+                    nfr = int(stream_client.frames)
+                    if nfr != stream_frames_seen:
+                        if preview_last_mt > 0:
+                            dt_prev = max(1e-3, now - preview_last_mt)
+                            preview_hz = 0.7 * preview_hz + 0.3 * (1.0 / dt_prev)
+                        preview_last_mt = now
+                        stream_frames_seen = nfr
                 preview_miss_since = 0.0
                 if not preview_ok:
-                    print("  OK Live preview connected  (main window = LIVE 24/7)")
+                    print("  OK LIVE TCP connected")
                     preview_ok = True
                     preview_lost_logged = False
-                    # Stale plane.json at a different resolution → force re-Align
                     if (
                         aligned
                         and preview_cache_l is not None
@@ -801,35 +831,31 @@ def run_from_pi(
                     elif aligned:
                         _flash("Live cameras on - press D when ready to watch for shots", 2.5)
             else:
-                # Debounce: Pi JPEGs can miss a few frames during analyze without being dead
                 if preview_miss_since <= 0.0:
                     preview_miss_since = now
                 elif preview_ok and (now - preview_miss_since) >= 2.5:
                     if not preview_lost_logged:
-                        print("  ! Live preview stale - is Pi edge still running / mounted?")
+                        print("  ! LIVE TCP stale — is Pi edge running on :8765?")
                         preview_lost_logged = True
                     preview_ok = False
 
-            # Pi motion/REC flag — throttle CIFS reads (every-frame was a hitch)
             live_note = ""
             live_reason = ""
-            if now - last_status_read_t >= 0.2:
-                last_status_read_t = now
-                live_st = pkg.read_live_status(events_dir, max_age_s=2.5)
-                if live_st is not None:
-                    live_recording = bool(live_st.get("recording"))
-                    live_note = str(live_st.get("note") or "").strip()
-                    live_reason = str(live_st.get("reason") or "").strip()
-                    if live_st.get("motion") or live_recording or live_reason in (
-                        "one_cam", "shake", "cooldown", "both",
-                    ):
-                        motion_hold_until = now + 0.55
-                    live_motion_on = bool(
-                        detect_armed and (now < motion_hold_until or live_recording)
-                    )
-                else:
-                    live_recording = False
-                    live_motion_on = bool(detect_armed and now < motion_hold_until)
+            live_st = (
+                stream_client.latest_status(max_age_s=2.5)
+                if stream_client is not None else None
+            )
+            if live_st is not None:
+                live_recording = bool(live_st.get("recording"))
+                live_note = str(live_st.get("note") or "").strip()
+                live_reason = str(live_st.get("reason") or "").strip()
+                if live_st.get("motion") or live_recording or live_reason in (
+                    "one_cam", "shake", "cooldown", "both",
+                ):
+                    motion_hold_until = now + 0.55
+                live_motion_on = bool(
+                    detect_armed and (now < motion_hold_until or live_recording)
+                )
             else:
                 live_motion_on = bool(
                     detect_armed and (now < motion_hold_until or live_recording)
@@ -1700,6 +1726,11 @@ def run_from_pi(
                 _flash("Instant replay — Space pause · S slow · Enter close", 3.0)
 
     finally:
+        if stream_client is not None:
+            try:
+                stream_client.stop()
+            except Exception:
+                pass
         if current_pkg is not None and not (current_pkg.path / pkg.DONE_NAME).is_file():
             if not (current_pkg.path / pkg.FAILED_NAME).is_file():
                 pkg.mark_failed(current_pkg.path, "laptop quit before finish")

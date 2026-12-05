@@ -12,8 +12,12 @@
 # Must be the SAME folder the Pi mounts (Windows share → C:\HawkeyeShare\pi_events).
 
 [share]
-# Shared events + live preview JPEGs. Leave empty to auto-pick HawkeyeShare if live.
+# Shared folder for clips + DETECT_ON (not LIVE video).
+# LIVE preview is a TCP stream over Ethernet (port below).
 pi_events_dir = "C:/HawkeyeShare/pi_events"
+preview_port = 8765
+# Empty = read host from preview_stream.json the Pi writes into pi_events_dir
+preview_host = ""
 
 # ── Physical rig ─────────────────────────────────────────────────────────────
 [rig]
