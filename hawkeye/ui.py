@@ -176,6 +176,27 @@ class StartInfo:
     goal_txt: str = ""
     mode_label: str = ""   # overrides MODE row when set (e.g. "From Pi")
     hint: str = ""         # overrides bottom hint when set
+    # Rig / geometry (shown so setup is obvious before Enter)
+    baseline_m: float | None = None
+    behind_m: float | None = None
+    h_angle_deg: float | None = None
+    v_angle_deg: float | None = None
+    rotate_deg: int | None = None
+    gaa_mode: bool = False
+
+
+@dataclass
+class AlignContext:
+    """Numbers shown during Align so the operator trusts the geometry."""
+
+    baseline_m: float
+    behind_m: float
+    h_left_deg: float
+    h_right_deg: float
+    v_angle_deg: float
+    rotate_deg: int = 90
+    goal_txt: str = ""
+    gaa_mode: bool = False
 
 
 def draw_start_screen(
@@ -184,87 +205,141 @@ def draw_start_screen(
     info: StartInfo,
     now: float,
 ) -> np.ndarray:
-    """Full-window branded start page — no live/video feed."""
-    w = max(960, int(width))
-    h = max(640, int(height))
+    """Full-window start page: what to do next + rig numbers at a glance."""
+    w = max(1100, int(width))
+    h = max(720, int(height))
     img = np.zeros((h, w, 3), dtype=np.uint8)
     img[:] = BG
 
-    # Soft vertical gradient wash
     for y in range(h):
         t = y / max(h - 1, 1)
-        tone = int(18 + 10 * (1.0 - abs(t - 0.35) * 1.4))
-        img[y, :] = (tone, tone, min(tone + 4, 36))
+        tone = int(16 + 12 * (1.0 - abs(t - 0.28) * 1.2))
+        img[y, :] = (tone, tone, min(tone + 5, 34))
 
-    # Subtle diagonal accent plane
     pulse = 0.55 + 0.45 * abs((now * 0.7) % 2.0 - 1.0)
-    accent_soft = tuple(int(c * (0.35 + 0.25 * pulse)) for c in ACCENT)
-    cv2.line(img, (0, int(h * 0.22)), (w, int(h * 0.08)), accent_soft, 2, cv2.LINE_AA)
-    cv2.line(img, (0, int(h * 0.78)), (w, int(h * 0.92)), LINE_SOFT, 1, cv2.LINE_AA)
+    accent_soft = tuple(int(c * (0.30 + 0.22 * pulse)) for c in ACCENT)
+    cv2.line(img, (0, int(h * 0.18)), (w, int(h * 0.06)), accent_soft, 2, cv2.LINE_AA)
 
-    # Brand block
+    # Brand
     brand = "HAWKEYE"
-    bw, bh = _text_size(brand, 1.85, 3)
-    bx = (w - bw) // 2
-    by = int(h * 0.26)
-    _text(img, brand, (bx, by), 1.85, TEXT, 3)
+    bw, _ = _text_size(brand, 1.55, 3)
+    _text(img, brand, ((w - bw) // 2, int(h * 0.11)), 1.55, TEXT, 3)
+    tag = "Goal-line stereo  -  Align posts, then watch for the ball"
+    tw, _ = _text_size(tag, 0.48, 1)
+    _text(img, tag, ((w - tw) // 2, int(h * 0.11) + 32), 0.48, MUTED, 1)
 
-    tag = "Stereo goal-line  ·  both cams must see the ball"
-    tw, _ = _text_size(tag, 0.55, 1)
-    _text(img, tag, ((w - tw) // 2, by + 36), 0.55, MUTED, 1)
+    # Two-column layout: checklist | rig numbers
+    gap = 20
+    col_w = min(460, (w - 80 - gap) // 2)
+    left_x = (w - (col_w * 2 + gap)) // 2
+    right_x = left_x + col_w + gap
+    top_y = int(h * 0.18)
 
-    # Status card
-    card_w = min(560, w - 80)
-    card_h = 196 if info.goal_txt else 168
-    cx0 = (w - card_w) // 2
-    cy0 = by + 70
-    _fill_round(img, cx0, cy0, cx0 + card_w, cy0 + card_h, BG_ELEV, 16, 0.94)
-    cv2.rectangle(img, (cx0, cy0), (cx0 + card_w, cy0 + card_h), LINE, 1, cv2.LINE_AA)
-
-    mode_txt = info.mode_label or (
-        "Offline video" if info.video_mode else "Live cameras"
+    # Left: what happens next
+    mode_txt = info.mode_label or ("Offline video" if info.video_mode else "Live cameras")
+    next_title = "READY TO WATCH" if info.plane_ready else "NEXT: ALIGN THE POSTS"
+    next_body = (
+        [
+            "1. Enter starts LIVE dual feed",
+            "2. Press D when you want detect / calls",
+            "3. A = re-Align posts anytime",
+            "4. Q quits",
+        ]
+        if info.plane_ready
+        else [
+            "1. Enter starts LIVE (Align opens on first clip)",
+            "2. Mark FAR post BOTTOM then TOP on LEFT cam",
+            "3. Same FAR post BOTTOM then TOP on RIGHT cam",
+            "4. Drag to fine-tune, Enter to lock",
+        ]
     )
-    rows = [
-        ("SOURCE", f"L  {info.source_l}"),
-        ("", f"R  {info.source_r}"),
-        ("GOAL", info.goal_txt or "Custom"),
+    card_h = 52 + 28 + len(next_body) * 26 + 20
+    _fill_round(img, left_x, top_y, left_x + col_w, top_y + card_h, BG_ELEV, 14, 0.94)
+    cv2.rectangle(
+        img, (left_x, top_y), (left_x + col_w, top_y + card_h),
+        OK if info.plane_ready else ACCENT, 1, cv2.LINE_AA,
+    )
+    _text(img, "SESSION", (left_x + 20, top_y + 28), 0.38, FAINT, 1)
+    _text(
+        img, next_title, (left_x + 20, top_y + 54), 0.58,
+        OK if info.plane_ready else ACCENT, 2,
+    )
+    y = top_y + 84
+    for line in next_body:
+        _text(img, line, (left_x + 20, y), 0.42, TEXT, 1)
+        y += 26
+    _text(img, f"Mode  {mode_txt}", (left_x + 20, top_y + card_h - 18), 0.36, MUTED, 1)
+
+    # Right: rig / angles
+    bas = info.baseline_m
+    beh = info.behind_m
+    ha = info.h_angle_deg
+    va = info.v_angle_deg
+    rot = info.rotate_deg
+    rig_rows = [
+        ("GOAL", info.goal_txt or ("GAA 6.5m" if info.gaa_mode else "Custom")),
+        (
+            "BASELINE",
+            f"{bas:.2f} m lens-to-lens" if bas is not None else "from toml / CLI",
+        ),
+        (
+            "BEHIND",
+            f"{beh * 100:.0f} cm behind post face" if beh is not None else "-",
+        ),
+        (
+            "H ANGLE",
+            (
+                f"L {ha:+.0f} deg   R {-abs(ha):+.0f} deg  (across goal)"
+                if ha is not None else "-"
+            ),
+        ),
+        (
+            "V ANGLE",
+            f"{va:.0f} deg up from horizontal" if va is not None else "-",
+        ),
+        (
+            "ROTATE",
+            f"{rot} deg sideways mount" if rot is not None else "-",
+        ),
+        ("PLANE", "Locked (plane.json)" if info.plane_ready else "Not set - Align needed"),
         ("MODEL", info.model_name),
-        ("PLANE", "Ready" if info.plane_ready else "Needs Align"),
-        ("MODE", mode_txt),
+        ("CAMS", f"L {info.source_l}   R {info.source_r}"),
     ]
-    y = cy0 + 28
-    for label, value in rows:
-        if label:
-            _text(img, label, (cx0 + 24, y), 0.38, FAINT, 1)
-            _text(img, value, (cx0 + 110, y), 0.42, TEXT, 1)
-        else:
-            _text(img, value, (cx0 + 110, y), 0.42, MUTED, 1)
-        y += 24
+    rig_h = 36 + len(rig_rows) * 26 + 16
+    _fill_round(img, right_x, top_y, right_x + col_w, top_y + rig_h, BG_ELEV, 14, 0.94)
+    cv2.rectangle(
+        img, (right_x, top_y), (right_x + col_w, top_y + rig_h), LINE, 1, cv2.LINE_AA,
+    )
+    _text(img, "RIG  /  ANGLES", (right_x + 20, top_y + 28), 0.38, FAINT, 1)
+    y = top_y + 54
+    for label, value in rig_rows:
+        _text(img, label, (right_x + 20, y), 0.36, FAINT, 1)
+        _text(img, value, (right_x + 118, y), 0.40, TEXT, 1)
+        y += 26
 
     # CTA
-    cta = "Press  Enter  to  Start"
-    cw, ch = _text_size(cta, 0.70, 2)
+    cta = "Press  Enter  to  Start" if info.plane_ready else "Press  Enter  -  then Align posts"
+    cw, ch = _text_size(cta, 0.68, 2)
     btn_w, btn_h = cw + 56, ch + 28
     bx0 = (w - btn_w) // 2
-    by0 = cy0 + card_h + 36
+    by0 = max(top_y + card_h, top_y + rig_h) + 28
     border = tuple(int(c * (0.65 + 0.35 * pulse)) for c in ACCENT)
     _fill_round(img, bx0, by0, bx0 + btn_w, by0 + btn_h, BG_SOFT, 14, 0.98)
     cv2.rectangle(img, (bx0, by0), (bx0 + btn_w, by0 + btn_h), border, 2, cv2.LINE_AA)
-    _text(img, cta, (bx0 + 28, by0 + btn_h - 14), 0.70, TEXT, 2)
+    _text(img, cta, (bx0 + 28, by0 + btn_h - 14), 0.68, TEXT, 2)
 
     if info.hint:
         hint = info.hint
     elif info.plane_ready:
-        hint = "Enter starts Watch   ·   A later = re-align posts   ·   Q quit   ·   H help"
+        hint = "Enter = LIVE   |   D later = detect   |   A = re-Align   |   Q quit"
     else:
-        hint = "Enter opens Align (4 clicks on far post)   ·   Q quit   ·   H help"
-    hw, _ = _text_size(hint, 0.42, 1)
-    _text(img, hint, ((w - hw) // 2, by0 + btn_h + 32), 0.42, FAINT, 1)
+        hint = "Far post = across the goal mouth   |   BOT then TOP on each camera   |   Q quit"
+    hw, _ = _text_size(hint, 0.40, 1)
+    _text(img, hint, ((w - hw) // 2, by0 + btn_h + 28), 0.40, FAINT, 1)
 
-    # Tiny footer meta
     meta = f"imgsz {info.imgsz}   AE {'on' if info.ae_on else 'off'}"
-    mw, _ = _text_size(meta, 0.36, 1)
-    _text(img, meta, ((w - mw) // 2, h - 28), 0.36, FAINT, 1)
+    mw, _ = _text_size(meta, 0.34, 1)
+    _text(img, meta, ((w - mw) // 2, h - 24), 0.34, FAINT, 1)
     return img
 
 
@@ -405,36 +480,36 @@ def get_calib_step(
     if far_l < 1:
         return CalibStep(
             0, "L", "BOTTOM",
-            "Mark BOTTOM of far post",
-            "Use the LEFT view  ·  far post = across the goal mouth",
+            "Click BOTTOM of the FAR post",
+            "LEFT camera only  -  far post = across the mouth, not the near upright",
             False,
         )
     if far_l < 2:
         return CalibStep(
             1, "L", "TOP",
-            "Mark TOP of the same post",
-            "Same upright on LEFT  ·  crossbar can be out of frame",
+            "Click TOP of that same post",
+            "Still LEFT  -  highest visible point on the same yellow upright",
             False,
         )
     if far_r < 1:
         return CalibStep(
             2, "R", "BOTTOM",
-            "Mark BOTTOM of far post",
-            "Now the RIGHT view  ·  far post across the goal",
+            "Click BOTTOM of the FAR post",
+            "RIGHT camera now  -  same physical post as on the left view",
             False,
         )
     if far_r < 2:
         return CalibStep(
             3, "R", "TOP",
-            "Mark TOP of the same post",
-            "Same upright on RIGHT  ·  last click locks both cams",
+            "Click TOP of that same post",
+            "Last mark  -  locks yellow posts on both cameras",
             False,
         )
     if snap_l and snap_r:
         return CalibStep(
             4, "", "",
             "Posts locked on both cameras",
-            "Drag to fine-tune  ·  Enter when ready  ·  auto-saved",
+            "Drag either view to nudge  -  Enter saves and continues  -  Z undo / C restart",
             True,
         )
     return CalibStep(
@@ -559,6 +634,7 @@ def draw_calib_coach(
     step: CalibStep,
     now: float,
     toast: str = "",
+    ctx: AlignContext | None = None,
 ) -> None:
     pulse = 0.55 + 0.45 * abs((now * 2.0) % 2.0 - 1.0)
 
@@ -567,53 +643,82 @@ def draw_calib_coach(
         cv2.addWeighted(overlay, amount, img, 1.0 - amount, 0, img)
 
     def _active_border(img: np.ndarray, color: tuple[int, int, int]) -> None:
-        h, w = img.shape[:2]
-        cv2.rectangle(img, (2, 2), (w - 3, h - 3), color, 6, cv2.LINE_AA)
-        cv2.rectangle(img, (9, 9), (w - 10, h - 10), color, 1, cv2.LINE_AA)
+        hh, ww = img.shape[:2]
+        cv2.rectangle(img, (2, 2), (ww - 3, hh - 3), color, 6, cv2.LINE_AA)
+        cv2.rectangle(img, (9, 9), (ww - 10, hh - 10), color, 1, cv2.LINE_AA)
 
     def _idle_badge(img: np.ndarray, label: str) -> None:
-        h, w = img.shape[:2]
+        hh, ww = img.shape[:2]
         tw, th = _text_size(label, 0.50, 1)
-        x0 = (w - tw) // 2 - 14
+        x0 = (ww - tw) // 2 - 14
         y0 = 20
         _fill_round(img, x0, y0, x0 + tw + 28, y0 + th + 16, BG, 10, 0.75)
         _text(img, label, (x0 + 14, y0 + th + 6), 0.50, FAINT, 1)
 
+    def _rig_panel(img: np.ndarray) -> None:
+        if ctx is None:
+            return
+        hh, ww = img.shape[:2]
+        lines = [
+            ctx.goal_txt or ("GAA goal" if ctx.gaa_mode else "Custom goal"),
+            f"Baseline {ctx.baseline_m:.2f}m   behind {ctx.behind_m * 100:.0f}cm",
+            f"H L {ctx.h_left_deg:+.0f}  R {ctx.h_right_deg:+.0f} deg",
+            f"V {ctx.v_angle_deg:.0f} deg up   rotate {ctx.rotate_deg}",
+        ]
+        pad_x, pad_y = 12, 10
+        widths = [_text_size(ln, 0.36, 1)[0] for ln in lines]
+        box_w = min(ww - 16, max(widths) + pad_x * 2)
+        box_h = pad_y * 2 + len(lines) * 18
+        x0, y0 = 10, hh - box_h - 10
+        _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG, 10, 0.82)
+        cv2.rectangle(img, (x0, y0), (x0 + box_w, y0 + box_h), LINE_SOFT, 1, cv2.LINE_AA)
+        y = y0 + pad_y + 12
+        for i, ln in enumerate(lines):
+            _text(img, ln, (x0 + pad_x, y), 0.36, TEXT if i == 0 else MUTED, 1)
+            y += 18
+
     def _prompt(img: np.ndarray, side_label: str) -> None:
-        h, w = img.shape[:2]
+        hh, ww = img.shape[:2]
         step_lbl = f"STEP  {step.index + 1}  /  4"
-        lines = [step_lbl, side_label, step.title, step.detail]
-        scales = (0.40, 0.52, 0.78, 0.40)
-        thicks = (1, 1, 2, 1)
-        colors = (ACCENT, MUTED, TEXT, MUTED)
-        pad_x, pad_y = 20, 16
+        lines = [
+            step_lbl,
+            side_label,
+            step.title,
+            step.detail,
+            "Far post across the goal - yellow snaps to BOT-TOP clicks",
+        ]
+        scales = (0.40, 0.52, 0.72, 0.40, 0.34)
+        thicks = (1, 1, 2, 1, 1)
+        colors = (ACCENT, MUTED, TEXT, MUTED, FAINT)
+        pad_x, pad_y = 20, 14
         widths, heights = [], []
         for line, sc, th in zip(lines, scales, thicks):
             tw, thh = _text_size(line, sc, th)
             widths.append(tw)
             heights.append(thh)
-        box_w = min(w - 20, max(widths) + pad_x * 2)
-        box_h = sum(heights) + pad_y * 2 + 22
-        x0 = (w - box_w) // 2
-        y0 = 64
+        box_w = min(ww - 20, max(widths) + pad_x * 2)
+        box_h = sum(heights) + pad_y * 2 + 18
+        x0 = (ww - box_w) // 2
+        y0 = 58
         _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG, 16, 0.90)
         border = tuple(int(c * pulse + 50 * (1 - pulse)) for c in ACCENT)
         cv2.rectangle(img, (x0, y0), (x0 + box_w, y0 + box_h), border, 2, cv2.LINE_AA)
         y = y0 + pad_y + heights[0]
-        for line, sc, th, col, hh in zip(lines, scales, thicks, colors, heights):
+        for line, sc, th, col, hhgt in zip(lines, scales, thicks, colors, heights):
             tw, _ = _text_size(line, sc, th)
             _text(img, line, (x0 + (box_w - tw) // 2, y), sc, col, th)
-            y += hh + 7
+            y += hhgt + 6
 
         _draw_post_guide(img, step.point, pulse)
 
         if step.point == "BOTTOM":
-            ty = int(h * 0.70)
+            ty = int(hh * 0.70)
         elif step.point == "TOP":
-            ty = int(h * 0.30)
+            ty = int(hh * 0.30)
         else:
+            _rig_panel(img)
             return
-        tx = w // 2
+        tx = ww // 2
         r = int(32 + 10 * pulse)
         cv2.circle(img, (tx, ty), r, ACCENT, 2, cv2.LINE_AA)
         cv2.drawMarker(img, (tx, ty), ACCENT, cv2.MARKER_CROSS, 22, 2, cv2.LINE_AA)
@@ -624,42 +729,57 @@ def draw_calib_coach(
         )
         _text(img, tip, (tx - tw // 2, ty + r + 26), 0.42, ACCENT, 1)
 
-        help_l = "Z undo   ·   C restart"
+        help_l = "Z undo  |  C restart  |  click only on the bright camera"
         tw, _ = _text_size(help_l, 0.36, 1)
-        _text(img, help_l, ((w - tw) // 2, h - 18), 0.36, FAINT, 1)
+        _text(img, help_l, ((ww - tw) // 2, hh - 18), 0.36, FAINT, 1)
+        _rig_panel(img)
 
     def _ready(img: np.ndarray) -> None:
-        h, w = img.shape[:2]
+        hh, ww = img.shape[:2]
         _active_border(img, OK)
-        lines = ("POSTS LOCKED", "Drag to fine-tune  ·  Enter when ready")
-        scales = (0.72, 0.42)
-        heights = [_text_size(l, sc, 2 if i == 0 else 1)[1] for i, (l, sc) in enumerate(zip(lines, scales))]
-        widths = [_text_size(l, sc, 2 if i == 0 else 1)[0] for i, (l, sc) in enumerate(zip(lines, scales))]
+        lines = (
+            "POSTS LOCKED",
+            "Yellow posts should sit on your BOT-TOP marks",
+            "Drag to fine-tune  |  Enter when ready  |  A later to re-Align",
+        )
+        scales = (0.70, 0.40, 0.38)
+        heights = [
+            _text_size(l, sc, 2 if i == 0 else 1)[1]
+            for i, (l, sc) in enumerate(zip(lines, scales))
+        ]
+        widths = [
+            _text_size(l, sc, 2 if i == 0 else 1)[0]
+            for i, (l, sc) in enumerate(zip(lines, scales))
+        ]
         box_w = max(widths) + 40
-        box_h = sum(heights) + 36
-        x0 = (w - box_w) // 2
+        box_h = sum(heights) + 40
+        x0 = (ww - box_w) // 2
         y0 = 58
         _fill_round(img, x0, y0, x0 + box_w, y0 + box_h, BG, 14, 0.88)
         cv2.rectangle(img, (x0, y0), (x0 + box_w, y0 + box_h), OK, 2, cv2.LINE_AA)
         y = y0 + 22 + heights[0]
         for i, (line, sc) in enumerate(zip(lines, scales)):
             tw, _ = _text_size(line, sc, 2 if i == 0 else 1)
-            _text(img, line, (x0 + (box_w - tw) // 2, y), sc, OK if i == 0 else MUTED, 2 if i == 0 else 1)
+            _text(
+                img, line, (x0 + (box_w - tw) // 2, y), sc,
+                OK if i == 0 else MUTED, 2 if i == 0 else 1,
+            )
             y += heights[i] + 10
+        _rig_panel(img)
 
     if step.done:
         _ready(img_l)
         _ready(img_r)
     elif step.side == "L":
         _dim(img_r, 0.58)
-        _idle_badge(img_r, "RIGHT  ·  waiting")
+        _idle_badge(img_r, "RIGHT  -  waiting")
         _active_border(img_l, ACCENT)
-        _prompt(img_l, "LEFT CAMERA")
+        _prompt(img_l, "LEFT CAMERA  -  click here")
     elif step.side == "R":
         _dim(img_l, 0.58)
-        _idle_badge(img_l, "LEFT  ·  done")
+        _idle_badge(img_l, "LEFT  -  done")
         _active_border(img_r, ACCENT)
-        _prompt(img_r, "RIGHT CAMERA")
+        _prompt(img_r, "RIGHT CAMERA  -  click here")
 
     if toast:
         draw_toast(img_l, toast)

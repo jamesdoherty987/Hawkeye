@@ -957,6 +957,12 @@ def main() -> int:
                         ae_on=ae_enabled,
                         imgsz=yolo_imgsz,
                         goal_txt=goal_txt,
+                        baseline_m=baseline,
+                        behind_m=behind,
+                        h_angle_deg=h_left,
+                        v_angle_deg=v_angle,
+                        rotate_deg=rotate_deg,
+                        gaa_mode=gaa_mode,
                     ),
                     time.time(),
                 )
@@ -1149,7 +1155,19 @@ def main() -> int:
             if mode == Mode.ALIGN:
                 clicks.draw_on(disp_l, disp_r)
                 live_toast = toast if now < toast_until else ""
-                ui.draw_calib_coach(disp_l, disp_r, calib, now, live_toast)
+                ui.draw_calib_coach(
+                    disp_l, disp_r, calib, now, live_toast,
+                    ctx=ui.AlignContext(
+                        baseline_m=baseline,
+                        behind_m=behind,
+                        h_left_deg=h_left,
+                        h_right_deg=h_right,
+                        v_angle_deg=v_angle,
+                        rotate_deg=rotate_deg,
+                        goal_txt=goal_txt,
+                        gaa_mode=gaa_mode,
+                    ),
+                )
 
             ball_call = "none"
             banner = ""

@@ -392,10 +392,16 @@ def run_from_pi(
                         goal_txt=goal_txt,
                         mode_label="From Pi",
                         hint=(
-                            "Enter → live dual feed from Pi  ·  Q quit"
+                            "Enter = LIVE dual feed  |  D later = detect  |  Q quit"
                             if aligned
-                            else "Enter → live feed  ·  first clip opens Align  ·  Q quit"
+                            else "Enter = LIVE  |  first clip opens Align (4 clicks)  |  Q quit"
                         ),
+                        baseline_m=baseline,
+                        behind_m=behind,
+                        h_angle_deg=h_left,
+                        v_angle_deg=v_ang,
+                        rotate_deg=event_rotate,
+                        gaa_mode=gaa_mode,
                     ),
                     now,
                 )
@@ -648,6 +654,16 @@ def run_from_pi(
                     ui.draw_calib_coach(
                         disp_l, disp_r, calib, now,
                         toast if now < toast_until else "",
+                        ctx=ui.AlignContext(
+                            baseline_m=baseline,
+                            behind_m=behind,
+                            h_left_deg=h_left,
+                            h_right_deg=h_right,
+                            v_angle_deg=v_ang,
+                            rotate_deg=event_rotate,
+                            goal_txt=goal_txt,
+                            gaa_mode=gaa_mode,
+                        ),
                     )
                     aligned = snap_l is not None and snap_r is not None
                 else:
