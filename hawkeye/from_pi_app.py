@@ -1078,12 +1078,12 @@ def run_from_pi(
                     primary = (
                         "Plane locked — press Enter to check the clip"
                         if current_pkg is not None and not align_from_live
-                        else "Plane locked — press Enter for live view"
+                        else "Plane locked — press Enter for live  |  D after that to detect"
                     )
-                    keys = ["Drag", "Z undo", "Enter done", "Q quit"]
+                    keys = ["Drag", "Z undo", "Enter done", "Esc cancel", "Q quit"]
                 else:
                     primary = "LEFT: far then near · then RIGHT: far then near"
-                    keys = ["Click", "Z undo", "C restart", "Q quit"]
+                    keys = ["Click", "Z undo", "C restart", "Enter/Esc leave", "Q quit"]
             elif phase == FromPiPhase.PROCESS:
                 primary = "Checking shot in Call window - live view stays here"
                 keys = ["Q quit"]
@@ -1255,23 +1255,40 @@ def run_from_pi(
                         f"  -> DETECT OFF  (removed {pkg.DETECT_ON_NAME} - "
                         "Pi should stop REC; LIVE preview only)"
                     )
-            if key in (13, ord("p"), ord("P")):
-                if mode == Mode.ALIGN and aligned:
-                    if current_pkg is not None and not align_from_live:
-                        close_align_caps()
-                        phase = FromPiPhase.PROCESS
-                        processing = True
-                        mode = Mode.PLAY
-                        detect_armed = True
-                        pkg.set_detect_armed(events_dir, True)
-                        _flash("Checking this shot...", 2.0)
+            if key in (13, ord("p"), ord("P"), 27):  # Enter / P / Esc
+                if mode == Mode.ALIGN:
+                    if aligned and key != 27:
+                        if current_pkg is not None and not align_from_live:
+                            close_align_caps()
+                            phase = FromPiPhase.PROCESS
+                            processing = True
+                            mode = Mode.PLAY
+                            detect_armed = True
+                            pkg.set_detect_armed(events_dir, True)
+                            _flash("Checking this shot...", 2.0)
+                        else:
+                            # LIVE Align done — stay detect-OFF until user presses D
+                            close_align_caps()
+                            mode = Mode.PLAY
+                            phase = FromPiPhase.WAIT
+                            _flash(
+                                "Posts saved - live view on  |  press D to watch for shots",
+                                3.0,
+                            )
+                            print("  -> Align saved from LIVE - detect still OFF")
                     else:
-                        # LIVE Align done — stay detect-OFF until user presses D
+                        # Esc, or Enter before lock — leave Align back to live
                         close_align_caps()
                         mode = Mode.PLAY
                         phase = FromPiPhase.WAIT
-                        _flash("Posts saved - live view on  |  press D to watch for shots", 3.0)
-                        print("  -> Align saved from LIVE - detect still OFF")
+                        if aligned:
+                            _flash("Back to live  |  press D to detect", 2.0)
+                        else:
+                            _flash(
+                                "Left Align (plane not locked)  |  A to re-line  |  D detect",
+                                3.0,
+                            )
+                            print("  -> Left ALIGN without lock — LIVE view")
                 elif mode in (Mode.RESULT, Mode.REPLAY):
                     enter_wait()
                     _flash("Call closed - live cameras continue", 1.5)

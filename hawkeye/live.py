@@ -1636,7 +1636,7 @@ def main() -> int:
                 result_until = 0.0
                 mode = Mode.ALIGN
                 print("  → ALIGN")
-            elif key in (10, 13, ord("p"), ord("P")):
+            elif key in (10, 13, ord("p"), ord("P"), 27):  # Enter / P / Esc
                 if mode == Mode.HELP:
                     show_help = False
                     if aligned:
@@ -1645,7 +1645,11 @@ def main() -> int:
                         mode = Mode.ALIGN
                     print(f"  → {mode.name}")
                 elif mode == Mode.ALIGN and not aligned:
-                    print("  Lock BOTH cameras first (or L load plane.json)")
+                    # Esc/Enter: leave Align even if lock failed
+                    show_help = False
+                    enter_watch()
+                    _flash("Left Align (plane not locked) — A to re-line", 2.5)
+                    print("  → WATCH (left ALIGN without lock)")
                 elif mode in (Mode.RESULT, Mode.REPLAY, Mode.ALIGN, Mode.PLAY):
                     show_help = False
                     enter_watch()

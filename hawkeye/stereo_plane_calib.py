@@ -1273,25 +1273,26 @@ def draw_goal_plane(
         COL_BAR, thick, n_seg=seg, affine=affine,
     )
 
+    # Always draw click pins when present (even if both map to the same ±half —
+    # otherwise only one yellow upright appears after load / lock).
+    pinned_x: list[float] = []
+    if pin_uv is not None:
+        draw_post_ray(
+            img, pin_uv[0], pin_uv[1], COL_POST, thick, vp=pin_vp,
+        )
+        if pin_post_x is not None:
+            pinned_x.append(float(pin_post_x))
+    if pin2_uv is not None:
+        draw_post_ray(
+            img, pin2_uv[0], pin2_uv[1], COL_POST, thick, vp=pin_vp,
+        )
+        if pin2_post_x is not None:
+            pinned_x.append(float(pin2_post_x))
+
     def _draw_post(px: float) -> None:
-        if (
-            pin_uv is not None
-            and pin_post_x is not None
-            and abs(float(px) - float(pin_post_x)) < 1e-6
-        ):
-            draw_post_ray(
-                img, pin_uv[0], pin_uv[1], COL_POST, thick, vp=pin_vp,
-            )
-            return
-        if (
-            pin2_uv is not None
-            and pin2_post_x is not None
-            and abs(float(px) - float(pin2_post_x)) < 1e-6
-        ):
-            draw_post_ray(
-                img, pin2_uv[0], pin2_uv[1], COL_POST, thick, vp=pin_vp,
-            )
-            return
+        for px_pin in pinned_x:
+            if abs(float(px) - px_pin) < 1e-6:
+                return  # already drawn through clicks
         # Infinite upright: long world ray → perspective vanishing point in image
         draw_line_world(
             img, P,
