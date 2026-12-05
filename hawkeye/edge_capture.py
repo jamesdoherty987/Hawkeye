@@ -135,9 +135,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
-    cap_l = plane.open_camera(cam_l)
-    cap_r = plane.open_camera(cam_r)
-    plane.save_cameras(cam_l, cam_r)
+    try:
+        # Open both before draining frames — sequential open hangs OV9281s on Pi USB
+        cap_l, cap_r = plane.open_camera_pair(cam_l, cam_r)
+    except RuntimeError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        print(
+            "  Tip: unplug both USB cams 5s, replug, then:\n"
+            "    v4l2-ctl --list-devices\n"
+            "    python -m hawkeye.edge --out /mnt/share/pi_events --left 0 --right 2",
+            file=sys.stderr,
+        )
+        return 1
+    if isinstance(cam_l, int) and isinstance(cam_r, int):
+        plane.save_cameras(cam_l, cam_r)
 
     motion_l = SkyMotionDetector(
         warmup_frames=settings.motion_warmup_frames,

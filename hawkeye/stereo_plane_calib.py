@@ -306,13 +306,16 @@ def configure_capture(
 ) -> None:
     """Force MJPEG + resolution before streaming (critical for dual USB on Pi)."""
     mjpg = _fourcc_mjpg()
+    # Cap V4L2 select() stalls — default ~10s per failed read() hangs edge open.
+    try_set(cap, getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", 53), 2500.0)
+    try_set(cap, getattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC", 54), 2500.0)
     # FourCC before size — some UVC drivers ignore MJPG if set after.
     try_set(cap, cv2.CAP_PROP_FOURCC, mjpg)
     try_set(cap, cv2.CAP_PROP_FRAME_WIDTH, float(width))
     try_set(cap, cv2.CAP_PROP_FRAME_HEIGHT, float(height))
     try_set(cap, cv2.CAP_PROP_FPS, float(fps))
-    # Keep a few buffered frames; LatestFrameCam drains to the newest.
-    try_set(cap, cv2.CAP_PROP_BUFFERSIZE, 3.0)
+    # 1–2 buffers: dual OV9281 on Pi USB; large buffers worsen select() stalls.
+    try_set(cap, cv2.CAP_PROP_BUFFERSIZE, 1.0)
     # Re-assert after geometry — drivers often reset FOURCC on size change.
     try_set(cap, cv2.CAP_PROP_FOURCC, mjpg)
 
@@ -385,6 +388,8 @@ def open_camera(
     # Integer index → multi-backend approach (Mac/Windows/Linux compat).
     index = int(raw)
     last_err = f"Could not open camera {index}."
+    # Few attempts: each failed V4L2 read() can block seconds — 40× was a multi-minute hang.
+    first_frame_tries = 6 if quiet else 12
     for name, backend in _backends():
         if not quiet:
             print(f"  Trying camera {index} via {name} (MJPG {w}×{h_cap})...")
@@ -394,11 +399,11 @@ def open_camera(
             continue
         configure_capture(cap, width=w, height=h_cap)
         ok, frame = False, None
-        for _ in range(40):
+        for _ in range(first_frame_tries):
             ok, frame = cap.read()
             if ok and frame is not None and getattr(frame, "size", 0) > 0 and frame.any():
                 break
-            time.sleep(0.025)
+            time.sleep(0.02)
         if ok and frame is not None and getattr(frame, "size", 0) > 0 and frame.any():
             fh, fw = frame.shape[:2]
             if not quiet:
@@ -407,6 +412,61 @@ def open_camera(
         cap.release()
         last_err = f"Camera {index} via {name}: no valid frames at MJPG {w}×{h_cap}."
     raise RuntimeError(last_err)
+
+
+def open_camera_pair(
+    left: int | str,
+    right: int | str,
+    width: int | None = None,
+    height: int | None = None,
+) -> tuple[cv2.VideoCapture, cv2.VideoCapture]:
+    """
+    Open BOTH UVC cams before draining frames.
+
+    Opening/draining left alone for a long time then opening right often triggers
+    V4L2 select() timeouts on Pi dual OV9281.
+    """
+    w = DEFAULT_CAM_W if width is None else int(width)
+    h_cap = DEFAULT_CAM_H if height is None else int(height)
+
+    def _open_handle(spec: int | str) -> cv2.VideoCapture:
+        raw = str(spec).strip()
+        if raw.isdigit():
+            cap = cv2.VideoCapture(int(raw), cv2.CAP_V4L2)
+            if not cap.isOpened():
+                cap.release()
+                cap = cv2.VideoCapture(int(raw), cv2.CAP_ANY)
+        else:
+            _name, source, backend = resolve_camera_source(spec)
+            cap = cv2.VideoCapture(source, backend)
+        if not cap.isOpened():
+            try:
+                cap.release()
+            except Exception:
+                pass
+            raise RuntimeError(f"Could not open camera {spec!r}")
+        configure_capture(cap, width=w, height=h_cap)
+        return cap
+
+    print(f"  Opening pair L={left!r} R={right!r} (MJPG {w}×{h_cap}, dual-open)...")
+    cap_l = _open_handle(left)
+    cap_r = _open_handle(right)
+    try:
+        frame_l, frame_r = probe_dual_stream(cap_l, cap_r, pairs=20)
+        hl, wl = frame_l.shape[:2]
+        hr, wr = frame_r.shape[:2]
+        print(f"  Pair OK — L {wl}×{hl}  R {wr}×{hr}")
+    except Exception:
+        try:
+            cap_l.release()
+        except Exception:
+            pass
+        try:
+            cap_r.release()
+        except Exception:
+            pass
+        raise
+    return cap_l, cap_r
 
 
 def probe_camera(index: int) -> tuple[bool, str]:
