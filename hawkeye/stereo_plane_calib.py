@@ -709,20 +709,41 @@ def save_cameras(left: int, right: int) -> None:
 
 
 def resolve_camera_pair(
-    left: int | None,
-    right: int | None,
+    left: int | str | None,
+    right: int | str | None,
     *,
     max_index: int = CAMERA_PROBE_MAX,
-) -> tuple[int, int]:
+) -> tuple[int | str, int | str]:
     """
-    Pick left/right camera indexes.
+    Pick left/right camera specs (indexes or /dev paths).
 
     Priority: explicit CLI → saved pair (if still present) → first two live cams.
     """
+    def _norm(spec: int | str | None) -> int | str | None:
+        if spec is None:
+            return None
+        if isinstance(spec, int):
+            return spec
+        s = str(spec).strip()
+        if not s:
+            return None
+        if s.isdigit():
+            return int(s)
+        return s
+
+    left = _norm(left)
+    right = _norm(right)
+
     if left is not None and right is not None:
         if left == right:
             raise RuntimeError("--left and --right must differ")
         return left, right
+
+    # Path specs need an explicit partner — can't auto-complete against indexes alone
+    if left is not None and not isinstance(left, int):
+        raise RuntimeError("Pass both --left and --right when using device paths.")
+    if right is not None and not isinstance(right, int):
+        raise RuntimeError("Pass both --left and --right when using device paths.")
 
     saved = load_saved_cameras()
     print("Discovering cameras...")

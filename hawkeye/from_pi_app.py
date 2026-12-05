@@ -32,7 +32,7 @@ from hawkeye.app_common import (
     print_mode_banner,
     try_snap,
 )
-from hawkeye.dpg_shell import HawkeyeShell
+from hawkeye.qt_shell import HawkeyeShell
 from hawkeye.settings import AppSettings, goal_label
 from hawkeye.stereo_calibrate import make_proj_matrix
 

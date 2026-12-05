@@ -72,8 +72,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Hawkeye Pi capture — LIVE preview; motion clips when laptop arms D",
     )
-    parser.add_argument("--left", type=int, default=None)
-    parser.add_argument("--right", type=int, default=None)
+    parser.add_argument(
+        "--left", type=str, default=None,
+        help="Left cam: index (4), /dev/video4, or /dev/v4l/by-path/…-video-index0",
+    )
+    parser.add_argument(
+        "--right", type=str, default=None,
+        help="Right cam: index (1), /dev/video1, or /dev/v4l/by-path/…-video-index0",
+    )
     parser.add_argument(
         "--out", type=str, default=str(pkg.DEFAULT_PI_EVENTS),
         help="Shared folder the laptop watches with --from-pi "
@@ -114,12 +120,33 @@ def main(argv: list[str] | None = None) -> int:
         apply_settings(settings)
 
     if args.list:
+        # Fast: by-path capture links (no open — avoids V4L2 hangs)
+        links = plane.list_working_cameras()
+        if links:
+            print("  Capture nodes (prefer these with --left / --right):")
+            for spec, hint in links:
+                extra = f"  ({hint})" if hint else ""
+                print(f"    {spec}{extra}")
+            if len(links) >= 2:
+                print(
+                    "\n  Example:\n"
+                    f"    python -m hawkeye.edge --out /mnt/share/pi_events "
+                    f"--left {links[0][0]} --right {links[1][0]}"
+                )
+        # Also probe numeric indexes that actually read frames
+        print("\n  OpenCV indexes that open:")
         found = plane.list_cameras()
         if not found:
-            print("  (none)")
-            return 1
+            print("    (none)")
+            return 1 if not links else 0
         for i, sz in found:
-            print(f"  → {i} OK  {sz}")
+            print(f"    --left/--right {i}   OK  {sz}")
+        if len(found) >= 2:
+            print(
+                f"\n  Or simply:\n"
+                f"    python -m hawkeye.edge --out /mnt/share/pi_events "
+                f"--left {found[0][0]} --right {found[1][0]}"
+            )
         return 0
 
     events_dir = pkg.ensure_events_dir(Path(args.out))
@@ -136,8 +163,21 @@ def main(argv: list[str] | None = None) -> int:
     cooldown_s = max(0.2, float(args.cooldown_s))
     process_every = max(1, int(args.process_every))
 
+    def _parse_cam(raw: str | None) -> int | str | None:
+        if raw is None:
+            return None
+        s = str(raw).strip()
+        if not s:
+            return None
+        if s.isdigit():
+            return int(s)
+        return s
+
+    left_spec = _parse_cam(args.left)
+    right_spec = _parse_cam(args.right)
+
     try:
-        cam_l, cam_r = plane.resolve_camera_pair(args.left, args.right)
+        cam_l, cam_r = plane.resolve_camera_pair(left_spec, right_spec)
     except RuntimeError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1
@@ -148,9 +188,10 @@ def main(argv: list[str] | None = None) -> int:
     except RuntimeError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         print(
-            "  Tip: unplug both USB cams 5s, replug, then:\n"
-            "    v4l2-ctl --list-devices\n"
-            "    python -m hawkeye.edge --out /mnt/share/pi_events --left 0 --right 2",
+            "  Tip: run  python -m hawkeye.edge --list\n"
+            "    Use the printed paths or indexes, e.g.\n"
+            "      --left 4 --right 1\n"
+            "    Dual USB on Pi: prefer --preview-fps 15 (30 often stalls).",
             file=sys.stderr,
         )
         return 1
