@@ -1407,8 +1407,9 @@ class ClickState:
         """Draw clicks; if paired L/R exist, triangulate and annotate distances."""
         debug_lines: list[str] = []
 
-        def _draw(img, pts, color, far: bool):
-            names = ("BOTTOM", "TOP") if far else ("N1", "N2")
+        def _draw(img, pts, color, *, far: bool):
+            # Wizard order: 1st = bar/bottom, 2nd = sky/top (ignore image Y)
+            names = ("FAR BOT", "FAR TOP") if far else ("NEAR BAR", "NEAR SKY")
             for i, (x, y) in enumerate(pts):
                 cv2.circle(img, (x, y), 14, (0, 0, 0), -1, cv2.LINE_AA)
                 cv2.circle(img, (x, y), 10, color, -1, cv2.LINE_AA)
@@ -1418,19 +1419,17 @@ class ClickState:
                     names[i] if i < 2 else f"{i+1}",
                     (x + 14, y - 10),
                     color,
-                    0.55,
+                    0.50,
                     2,
                 )
+            # Full infinite upright through the two marks (edge → edge of frame)
             if len(pts) >= 2:
-                cv2.line(img, pts[0], pts[1], color, 3, cv2.LINE_AA)
-                cv2.arrowedLine(
-                    img, pts[0], pts[1], color, 3, cv2.LINE_AA, tipLength=0.14,
-                )
+                draw_post_through_clicks(img, pts[0], pts[1], color, thickness=3)
 
-        _draw(img_l, self.far_l, COL_CLICK_FAR, True)
-        _draw(img_r, self.far_r, COL_CLICK_FAR, True)
-        _draw(img_l, self.near_l, COL_CLICK_NEAR, False)
-        _draw(img_r, self.near_r, COL_CLICK_NEAR, False)
+        _draw(img_l, self.far_l, COL_CLICK_FAR, far=True)
+        _draw(img_r, self.far_r, COL_CLICK_FAR, far=True)
+        _draw(img_l, self.near_l, COL_CLICK_NEAR, far=False)
+        _draw(img_r, self.near_r, COL_CLICK_NEAR, far=False)
 
         if P1 is None or P2 is None or pos_l is None or pos_r is None:
             return debug_lines
@@ -1710,23 +1709,20 @@ def _ordered_bot_top(
     pts: list[tuple[int, int]],
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """
-    Order two clicks into BOT then TOP by image Y (not click order).
+    BOT then TOP from wizard click order (not image Y).
 
-    Image Y grows downward, so larger v = lower on screen:
-      FAR post  — bar/ground end is lower on screen; sky end is higher.
-      NEAR post — also: bar end is lower on the upright (more mid-frame);
-                  sky end is at the top edge. Same rule works for both.
+    1st click = bar / bottom of upright, 2nd = sky / top.
+    Near post often sits at the TOP of the frame: the bar-end click can be
+    higher on the screen than the sky-end click after rotate/flip — image Y
+    must not reorder them.
     """
     if len(pts) < 2:
         return None
-    a = np.array(pts[0], dtype=np.float64)
-    b = np.array(pts[1], dtype=np.float64)
-    if float(np.linalg.norm(b - a)) < 4.0:
+    bot = np.array(pts[0], dtype=np.float64)
+    top = np.array(pts[1], dtype=np.float64)
+    if float(np.linalg.norm(top - bot)) < 4.0:
         return None
-    # Image Y grows downward — bottom-of-post / bar-end has the larger v.
-    if a[1] >= b[1]:
-        return a, b
-    return b, a
+    return bot, top
 
 
 def _pick_post_x(
@@ -1768,33 +1764,44 @@ def estimate_posts_from_clicks(
     """
     Triangulate far + near post marks → (baseline_m, left_post_x, right_post_x, note).
 
+    Pairs by wizard click order (0=bar/bottom, 1=sky/top) on L with same index on R.
     World origin stays mid-goal: posts become ±baseline/2 after recentering.
     Returns None if stereo is bad / baseline too small.
     """
     if not clicks.both_posts_ready():
         return None
 
-    def _mean_x(pts_l: list[tuple[int, int]], pts_r: list[tuple[int, int]]) -> float | None:
+    def _mean_x(
+        pts_l: list[tuple[int, int]],
+        pts_r: list[tuple[int, int]],
+        label: str,
+    ) -> tuple[float | None, str]:
         xs: list[float] = []
+        zs: list[float] = []
         n = min(len(pts_l), len(pts_r), 2)
+        fails = 0
         for i in range(n):
             xyz = triangulate_3d(P1, P2, pts_l[i], pts_r[i])
             if xyz is None:
-                continue
-            # Soft plane gate — posts should sit near Z=0
-            if abs(float(xyz[2])) > 1.5:
+                fails += 1
                 continue
             xs.append(float(xyz[0]))
-        if len(xs) < 1:
-            return None
-        return float(sum(xs) / len(xs))
+            zs.append(float(xyz[2]))
+        if not xs:
+            return None, f"{label}: triangulation failed ({fails} pts)"
+        # Prefer samples near the goal plane, but accept larger |Z| (preview/calib noise)
+        tight = [x for x, z in zip(xs, zs) if abs(z) <= 3.0]
+        use = tight if tight else xs
+        return float(sum(use) / len(use)), (
+            f"{label}: n={len(use)}/{len(xs)}  Z≈{sum(zs)/len(zs):+.2f}m"
+        )
 
-    x_far = _mean_x(clicks.far_l, clicks.far_r)
-    x_near = _mean_x(clicks.near_l, clicks.near_r)
+    x_far, far_note = _mean_x(clicks.far_l, clicks.far_r, "far")
+    x_near, near_note = _mean_x(clicks.near_l, clicks.near_r, "near")
     if x_far is None or x_near is None:
         return None
     span = abs(x_far - x_near)
-    if span < 0.25:
+    if span < 0.15:
         return None
     # Midpoint → origin; posts at ±half
     mid = 0.5 * (x_far + x_near)
@@ -1804,7 +1811,8 @@ def estimate_posts_from_clicks(
     note = (
         f"posts from clicks  baseline {baseline:.3f}m  "
         f"L {left_x:+.3f}  R {right_x:+.3f}  "
-        f"(raw far {x_far:+.3f} near {x_near:+.3f})"
+        f"(raw far {x_far:+.3f} near {x_near:+.3f})  "
+        f"[{far_note}; {near_note}]"
     )
     return baseline, left_x, right_x, note
 
@@ -1820,7 +1828,8 @@ def overlay_snap_to_clicks(
     2D post alignment: map the theoretical upright onto your BOT→TOP clicks
     exactly (similarity = scale + rotate + translate).
 
-    Click order does not matter (image-Y decides BOT vs TOP). The closer of
+    Click order is BOT then TOP (wizard order) — image Y is ignored, so the
+    near-post bar end may sit higher on screen than the sky end. The closer of
     ±post is used if the preferred post_x is a poor match.
 
     Returns (2x3 affine, mean endpoint error px, note, pinned_post_x).

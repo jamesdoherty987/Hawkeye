@@ -843,7 +843,7 @@ def main() -> int:
                 baseline, extend_up, snap_l, snap_r,
             )
             if new_b is None:
-                _flash("Could not lock plane — check both posts in both cams", 2.5)
+                _flash("Need all 8 marks — Z undoes, C restarts", 2.5)
                 print(f"  Plane lock failed — {note}")
                 return False
             apply_baseline(new_b)
@@ -852,7 +852,16 @@ def main() -> int:
             invalidate_plane_cache()
             just_locked = True
             persist_plane_if_ready()
-            _flash(f"Plane locked  {baseline:.2f}m  — Enter when yellow looks right", 3.0)
+            if note.startswith("fallback"):
+                _flash(
+                    f"Plane locked (config {baseline:.2f}m) — drag / Enter when yellow looks right",
+                    3.5,
+                )
+            else:
+                _flash(
+                    f"Plane locked  {baseline:.2f}m  — Enter when yellow looks right",
+                    3.0,
+                )
             print(f"  {note}")
             return True
 

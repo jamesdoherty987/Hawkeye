@@ -636,14 +636,14 @@ def get_calib_step(
         return CalibStep(
             2, "L", "BOTTOM",
             "LEFT · 3/4 — NEAR post (bar end)",
-            "Near post at TOP of frame — click toward the crossbar",
+            "Toward the crossbar — may sit higher on screen than the sky end",
             False, "near",
         )
     if near_l < 2:
         return CalibStep(
             3, "L", "TOP",
             "LEFT · 4/4 — NEAR post (sky end)",
-            "Same near upright — toward the top edge of the image",
+            "Same upright toward the sky — may be lower on screen than the bar end",
             False, "near",
         )
     # —— RIGHT camera: far then near ——
@@ -665,7 +665,7 @@ def get_calib_step(
         return CalibStep(
             6, "R", "BOTTOM",
             "RIGHT · 3/4 — NEAR post (bar end)",
-            "Near post at TOP of frame — click toward the crossbar",
+            "Toward the crossbar — may sit higher on screen than the sky end",
             False, "near",
         )
     if near_r < 2:
@@ -685,8 +685,8 @@ def get_calib_step(
         )
     return CalibStep(
         8, "", "",
-        "All posts marked — locking plane…",
-        "Hold on — computing baseline from your clicks",
+        "All posts marked — press Enter if lock stalled",
+        "Plane should lock automatically — Enter retries, Z undoes, C restarts",
         False, "",
     )
 

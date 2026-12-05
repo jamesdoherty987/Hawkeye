@@ -206,7 +206,7 @@ def run_from_pi(
             clicks, P1, P2, Po1, Po2, baseline, extend_up, snap_l, snap_r,
         )
         if new_b is None:
-            _flash("Could not lock plane — check both posts in both cams", 2.5)
+            _flash("Need all 8 marks — Z undoes, C restarts", 2.5)
             print(f"  Plane lock failed — {note}")
             return False
         apply_baseline(new_b)
@@ -219,11 +219,18 @@ def run_from_pi(
             v_left=v_ang, v_right=v_ang,
             snap_l=snap_l, snap_r=snap_r,
         )
-        finish = (
-            "Plane locked — drag, Enter to process clip"
-            if current_pkg is not None and not align_from_live
-            else "Plane locked — drag, Enter for live view"
-        )
+        if note.startswith("fallback"):
+            finish = (
+                f"Locked (config {baseline:.2f}m) — drag, Enter to process"
+                if current_pkg is not None and not align_from_live
+                else f"Locked (config {baseline:.2f}m) — drag, Enter for live"
+            )
+        else:
+            finish = (
+                "Plane locked — drag, Enter to process clip"
+                if current_pkg is not None and not align_from_live
+                else "Plane locked — drag, Enter for live view"
+            )
         _flash(finish, 3.0)
         print(f"  {note}")
         print(f"  Align locked - {finish}")
