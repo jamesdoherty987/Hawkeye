@@ -501,21 +501,13 @@ def main(argv: list[str] | None = None) -> int:
             elif recording:
                 status_reason = "recording"
                 status_note = "Recording motion clip…"
-            # REC: skip motion for a short beat after arm (capture CPU), then
-            # tiny RAW every 3rd frame. Idle: normal path.
+            # Motion always on fixed-size RAW — switching sizes on REC start
+            # crashed accumulateWeighted (idle was oriented/scaled, REC was 160×120).
             rec_motion_grace = recording and (now - rec_started) < 0.35
             motion_stride = 3 if recording else process_every
             if detect_armed and (not rec_motion_grace) and frame_i % motion_stride == 0:
-                if recording:
-                    small_l = cv2.resize(raw_l, (160, 120), interpolation=cv2.INTER_AREA)
-                    small_r = cv2.resize(raw_r, (160, 120), interpolation=cv2.INTER_AREA)
-                else:
-                    scale = float(settings.motion_scale)
-                    if scale < 0.99:
-                        small_l = cv2.resize(view_l, None, fx=scale, fy=scale)
-                        small_r = cv2.resize(view_r, None, fx=scale, fy=scale)
-                    else:
-                        small_l, small_r = view_l, view_r
+                small_l = cv2.resize(raw_l, (160, 120), interpolation=cv2.INTER_AREA)
+                small_r = cv2.resize(raw_r, (160, 120), interpolation=cv2.INTER_AREA)
                 res_l = motion_l.process(small_l)
                 res_r = motion_r.process(small_r)
                 # Ignore whole-frame shake (camera nudge) and tiny speckles
@@ -586,8 +578,9 @@ def main(argv: list[str] | None = None) -> int:
             elif status_reason != last_status_reason:
                 last_status_reason = status_reason
 
-            # LIVE HUD only (TCP). Detection uses recorded clips on the share.
-            preview_h, preview_q = (200, 28) if recording else (280, 40)
+            # LIVE HUD (TCP). Keep a useful Align size idle; shrink only in REC.
+            # Detection still uses recorded clips, not this stream.
+            preview_h, preview_q = (240, 32) if recording else (480, 45)
             if (now - last_endpoint_t) >= 5.0:
                 last_endpoint_t = now
                 pstream.write_endpoint(

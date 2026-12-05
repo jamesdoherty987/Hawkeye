@@ -93,8 +93,14 @@ class SkyMotionDetector:
 
     def _update_background(self, gray: np.ndarray) -> None:
         gray_f = gray.astype(np.float32)
-        if self._background is None:
+        # Input size can change (idle vs REC path) — re-seed instead of crashing
+        if (
+            self._background is None
+            or self._background.shape[:2] != gray.shape[:2]
+        ):
             self._background = gray_f.copy()
+            self._prev_gray = None
+            self._frame_count = 0
             return
 
         alpha = (
