@@ -843,7 +843,6 @@ def main() -> int:
                 baseline, extend_up, snap_l, snap_r,
             )
             if new_b is None:
-                # Show the real stereo/snap reason (not a silent config fallback)
                 short = note if len(note) <= 90 else note[:87] + "..."
                 _flash(f"Lock failed — {short}", 4.5)
                 print(f"  Plane lock failed — {note}")
@@ -854,10 +853,16 @@ def main() -> int:
             invalidate_plane_cache()
             just_locked = True
             persist_plane_if_ready()
-            _flash(
-                f"Plane locked  {baseline:.2f}m  — Enter when yellow looks right",
-                3.0,
-            )
+            if note.startswith("stacked_view"):
+                _flash(
+                    f"Locked (stacked view) {baseline:.2f}m config width — Enter when yellow looks right",
+                    4.0,
+                )
+            else:
+                _flash(
+                    f"Plane locked  {baseline:.2f}m  — Enter when yellow looks right",
+                    3.0,
+                )
             print(f"  {note}")
             return True
 

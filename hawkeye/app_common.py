@@ -211,24 +211,44 @@ def lock_align_geometry(
     Both-post Align → measured baseline + overlay snaps.
 
     Returns (new_baseline, snap_l, snap_r, note) on success.
-    On failure returns (None, snap_l, snap_r, error) — no config/identity fallback.
-    Caller rebuilds camera poses / P from new_baseline when not None.
-    Config `_baseline` is ignored; width must come from stereo of the two posts.
+    Looking up the goal, far/near often share one image column (near = tiny
+    mark at the top) — stereo width is then unusable; we lock overlays to the
+    clicks and keep the config goal width (note starts with "stacked_view").
+    Other stereo failures still return (None, …, error).
     """
     if not clicks.both_posts_ready():
         return None, snap_l, snap_r, "Need far+near bar/sky marks on both cameras (8 clicks)"
 
     est, note = plane.estimate_posts_from_clicks(clicks, P1, P2)
+    used_config_width = False
     if est is None:
-        return None, snap_l, snap_r, note
+        if note.startswith("stacked_view") or clicks.looks_like_stacked_posts():
+            new_baseline = float(_baseline)
+            used_config_width = True
+            note = (
+                f"stacked_view — config width {new_baseline:.3f}m "
+                f"(near is a tiny top mark; stereo can't measure mouth width) "
+                f"[{note}]"
+            )
+            print(f"  Plane lock stacked view — {note}")
+        else:
+            return None, snap_l, snap_r, note
+    else:
+        new_baseline, _lx, _rx = est
 
-    new_baseline, _lx, _rx = est
     half = new_baseline / 2.0
     y_hi = max(float(extend_up), plane.POST_RAY_Y_HI * 0.25, 8.0)
 
+    # Snap each cam to its far upright; near is often too short for a stable snap
     aff_l, _m, snote_l, _px = plane.overlay_snap_to_clicks(
         Po1, clicks.far_l, +half, plane.POST_RAY_Y_LO, y_hi,
     )
+    if aff_l is None and len(clicks.near_l) >= 2:
+        aff_l, _m, snote_l, _px = plane.overlay_snap_to_clicks(
+            Po1, clicks.near_l, -half, plane.POST_RAY_Y_LO, y_hi,
+        )
+        if aff_l is not None:
+            snote_l = f"(near) {snote_l}"
     if aff_l is None:
         return None, snap_l, snap_r, f"Left overlay snap failed — {snote_l}"
     print(f"  Left overlay  {snote_l}")
@@ -236,11 +256,20 @@ def lock_align_geometry(
     aff_r, _m, snote_r, _px = plane.overlay_snap_to_clicks(
         Po2, clicks.far_r, -half, plane.POST_RAY_Y_LO, y_hi,
     )
+    if aff_r is None and len(clicks.near_r) >= 2:
+        aff_r, _m, snote_r, _px = plane.overlay_snap_to_clicks(
+            Po2, clicks.near_r, +half, plane.POST_RAY_Y_LO, y_hi,
+        )
+        if aff_r is not None:
+            snote_r = f"(near) {snote_r}"
     if aff_r is None:
         return None, snap_l, snap_r, f"Right overlay snap failed — {snote_r}"
     print(f"  Right overlay  {snote_r}")
 
-    print(f"  Plane locked from posts  {note}")
+    if used_config_width:
+        print(f"  Plane locked (stacked view)  {note}")
+    else:
+        print(f"  Plane locked from posts  {note}")
     return float(new_baseline), aff_l, aff_r, note
 
 

@@ -1188,7 +1188,8 @@ def draw_post_ray(
     t = np.array([float(top[0]), float(top[1])], dtype=np.float64)
     d = t - b
     n = float(np.linalg.norm(d))
-    if n < 2.0:
+    # Near post can be only a few pixels (almost a dot) when looking up
+    if n < 1.0:
         return
     u = d / n
 
@@ -1501,6 +1502,42 @@ class ClickState:
             and len(self.near_l) >= 2
             and len(self.near_r) >= 2
         )
+
+    def far_near_image_sep_px(self) -> tuple[float, float] | None:
+        """Horizontal gap (px) between far and near mean-X on L and on R."""
+        if not self.both_posts_ready():
+            return None
+
+        def _mean_x(pts: list[tuple[int, int]]) -> float:
+            return 0.5 * (float(pts[0][0]) + float(pts[1][0]))
+
+        return (
+            abs(_mean_x(self.far_l) - _mean_x(self.near_l)),
+            abs(_mean_x(self.far_r) - _mean_x(self.near_r)),
+        )
+
+    def looks_like_stacked_posts(self) -> bool:
+        """
+        Looking up the goal: far upright lower in the frame, near upright a
+        tiny mark at the top — both nearly the same vertical column.
+        Stereo width is degenerate here; Align should still pin overlays.
+        """
+        if not self.both_posts_ready():
+            return False
+
+        def _mean_y(pts: list[tuple[int, int]]) -> float:
+            return 0.5 * (float(pts[0][1]) + float(pts[1][1]))
+
+        far_y = 0.5 * (_mean_y(self.far_l) + _mean_y(self.far_r))
+        near_y = 0.5 * (_mean_y(self.near_l) + _mean_y(self.near_r))
+        # Near higher on screen (smaller y) and clearly above far
+        if near_y > far_y - 50.0:
+            return False
+        sep = self.far_near_image_sep_px()
+        if sep is None:
+            return False
+        # Typical stacked view: columns almost aligned (allow a little lean)
+        return sep[0] < 45.0 and sep[1] < 45.0
 
     def add(self, side: str, xy: tuple[int, int]) -> int:
         bucket = {
@@ -1960,10 +1997,23 @@ def estimate_posts_from_clicks(
 
     span = abs(x_far - x_near)
     if span < 0.15:
+        sep = clicks.far_near_image_sep_px()
+        sep_txt = (
+            f"L={sep[0]:.0f}px R={sep[1]:.0f}px"
+            if sep is not None
+            else "n/a"
+        )
+        if clicks.looks_like_stacked_posts():
+            # Expected when looking up the mouth — caller may use config width
+            return None, (
+                f"stacked_view stereo X span {span:.3f}m (image gap {sep_txt}) "
+                f"[far X={x_far:+.3f} near X={x_near:+.3f}]"
+            )
         return None, (
-            f"Far and near look like the same post "
-            f"(stereo X span {span:.3f}m < 0.15m) — mark two different uprights, "
-            f"not the top and bottom of one post  [far X={x_far:+.3f} near X={x_near:+.3f}]"
+            f"Far and near triangulate to the same place "
+            f"(stereo X span {span:.3f}m < 0.15m, image gap {sep_txt}) — "
+            f"check L/R marks match the same two uprights "
+            f"[far X={x_far:+.3f} near X={x_near:+.3f}]"
         )
 
     mid = 0.5 * (x_far + x_near)

@@ -220,12 +220,19 @@ def run_from_pi(
             v_left=v_ang, v_right=v_ang,
             snap_l=snap_l, snap_r=snap_r,
         )
-        finish = (
-            "Plane locked — drag, Enter to process clip"
-            if current_pkg is not None and not align_from_live
-            else "Plane locked — drag, Enter for live view"
-        )
-        _flash(finish, 3.0)
+        if note.startswith("stacked_view"):
+            finish = (
+                f"Locked stacked view ({baseline:.2f}m config) — Enter to process"
+                if current_pkg is not None and not align_from_live
+                else f"Locked stacked view ({baseline:.2f}m config) — Enter for live"
+            )
+        else:
+            finish = (
+                "Plane locked — drag, Enter to process clip"
+                if current_pkg is not None and not align_from_live
+                else "Plane locked — drag, Enter for live view"
+            )
+        _flash(finish, 3.5)
         print(f"  {note}")
         print(f"  Align locked - {finish}")
         return True
