@@ -1136,22 +1136,25 @@ def main() -> int:
 
             disp_l = view_l.copy()
             disp_r = view_r.copy()
-            # ALIGN/PLAY: posts only (Align locks posts, not the plane). RESULT: compact grid.
-            if show_plane and mode != Mode.REPLAY:
-                posts_only = mode in (Mode.ALIGN, Mode.PLAY)
-                ov_l, ov_r = ensure_plane_overlays(
-                    disp_l.shape[:2], disp_r.shape[:2],
-                    posts_only=posts_only,
-                    compact=True,
-                )
-                plane.stamp_plane_overlay(disp_l, ov_l)
-                plane.stamp_plane_overlay(disp_r, ov_r)
-
             aligned = (
                 snap_l is not None
                 and snap_r is not None
                 and clicks.both_posts_ready()
             )
+            # During Align: only show yellow posts after BOTH far+near are locked
+            # (otherwise it looks like one-post Align is already finished).
+            if show_plane and mode != Mode.REPLAY:
+                show_overlay = mode != Mode.ALIGN or aligned
+                if show_overlay:
+                    posts_only = mode in (Mode.ALIGN, Mode.PLAY)
+                    ov_l, ov_r = ensure_plane_overlays(
+                        disp_l.shape[:2], disp_r.shape[:2],
+                        posts_only=posts_only,
+                        compact=True,
+                    )
+                    plane.stamp_plane_overlay(disp_l, ov_l)
+                    plane.stamp_plane_overlay(disp_r, ov_r)
+
             calib = ui.get_calib_step(
                 len(clicks.far_l), len(clicks.far_r),
                 snap_l is not None, snap_r is not None,
@@ -1159,7 +1162,7 @@ def main() -> int:
                 plane_ready=aligned,
             )
             if mode == Mode.ALIGN:
-                clicks.mode = calib.post or clicks.mode or "far"
+                clicks.mode = calib.post if calib.post in ("far", "near") else "far"
                 clicks.draw_on(disp_l, disp_r)
                 # Compact per-cam cues; full instructions on chrome Align strip
                 ui.draw_calib_coach(disp_l, disp_r, calib, now, toast="")
@@ -1517,17 +1520,29 @@ def main() -> int:
                                 want = "LEFT" if calib_now.side == "L" else "RIGHT"
                                 _flash(f"Use the {want} camera for this step")
                             else:
-                                clicks.mode = calib_now.post or "far"
+                                clicks.mode = (
+                                    calib_now.post if calib_now.post in ("far", "near") else "far"
+                                )
                                 n = clicks.add(side, xy)
+                                which = clicks.mode.upper()
                                 point = calib_now.point or ("BOTTOM" if n == 1 else "TOP")
-                                which = (calib_now.post or "far").upper()
                                 _flash(f"{side} {which} {point} marked", 1.2)
                                 if clicks.both_posts_ready() and not just_locked:
                                     try_lock_plane_from_clicks()
-                                elif n >= 2 and calib_now.post == "far":
-                                    _flash("Far post done on this cam — keep going", 1.5)
-                                elif n >= 2 and calib_now.post == "near" and side == "L":
-                                    _flash("Left near done — now RIGHT near post", 2.0)
+                                elif (
+                                    len(clicks.far_l) >= 2
+                                    and len(clicks.far_r) >= 2
+                                    and len(clicks.near_l) == 0
+                                    and clicks.mode == "far"
+                                    and n >= 2
+                                    and side == "R"
+                                ):
+                                    _flash(
+                                        "FAR done — now NEAR post at the TOP of the LEFT frame",
+                                        3.5,
+                                    )
+                                elif n >= 2 and clicks.mode == "near" and side == "L":
+                                    _flash("Left NEAR done — now RIGHT near post (top of frame)", 2.5)
                         drag_last.pop(side, None)
 
             shell.render()

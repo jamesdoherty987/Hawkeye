@@ -638,35 +638,35 @@ def get_calib_step(
         return CalibStep(
             3, "R", "TOP",
             "FAR · RIGHT — click TOP of that post",
-            "Next: mark the near post on both cameras",
+            "Far post rises from the BOTTOM of the frame upward",
             False, "far",
         )
     if near_l < 1:
         return CalibStep(
             4, "L", "BOTTOM",
-            "NEAR · LEFT — click BOTTOM of the near post",
-            "The post this camera is clamped to (edge of frame)",
+            "NEAR · LEFT — click toward the BAR on the near post",
+            "Near post is at the TOP of the frame — click the end nearer the crossbar first",
             False, "near",
         )
     if near_l < 2:
         return CalibStep(
             5, "L", "TOP",
-            "NEAR · LEFT — click TOP of the near post",
-            "Highest visible point (may be near the top of the image)",
+            "NEAR · LEFT — click toward the SKY on the near post",
+            "Second mark near the top edge of the image (same upright)",
             False, "near",
         )
     if near_r < 1:
         return CalibStep(
             6, "R", "BOTTOM",
-            "NEAR · RIGHT — click BOTTOM of the near post",
-            "Same near-side upright on the right camera",
+            "NEAR · RIGHT — click toward the BAR on the near post",
+            "Near post at TOP of frame — end nearer the crossbar",
             False, "near",
         )
     if near_r < 2:
         return CalibStep(
             7, "R", "TOP",
-            "NEAR · RIGHT — click TOP of the near post",
-            "Last mark — locks the 3D goal plane from your posts",
+            "NEAR · RIGHT — click toward the SKY on the near post",
+            "Last mark — then the plane locks from both posts",
             False, "near",
         )
     if ready:
@@ -756,17 +756,30 @@ def _draw_post_guide(
     img: np.ndarray,
     point: str,
     pulse: float,
+    *,
+    post: str = "far",
 ) -> None:
-    """Small upright silhouette so the operator knows where to click."""
+    """Small upright silhouette so the operator knows where to click.
+
+    Far post sits mid/lower in frame (bottom→up). Near post sits at the top
+    of frame (bar end lower on screen, sky end at the top edge).
+    """
     h, w = img.shape[:2]
-    x = int(w * 0.88)
-    y_top = int(h * 0.28)
-    y_bot = int(h * 0.72)
+    if post == "near":
+        x = int(w * 0.12)
+        y_top = int(h * 0.08)   # sky end — top of image
+        y_bot = int(h * 0.42)   # toward bar — lower on the near upright
+        labels = ("BAR", "SKY")
+    else:
+        x = int(w * 0.88)
+        y_top = int(h * 0.28)
+        y_bot = int(h * 0.72)
+        labels = ("BOT", "TOP")
     col = ACCENT
     cv2.line(img, (x, y_top), (x, y_bot), col, 2, cv2.LINE_AA)
     for yy, name, active in (
-        (y_bot, "BOT", point == "BOTTOM"),
-        (y_top, "TOP", point == "TOP"),
+        (y_bot, labels[0], point == "BOTTOM"),
+        (y_top, labels[1], point == "TOP"),
     ):
         r = int((8 if active else 5) + (2 * pulse if active else 0))
         fill = col if active else BG_SOFT
@@ -827,18 +840,32 @@ def draw_calib_coach(
 
     def _click_target(img: np.ndarray) -> None:
         hh, ww = img.shape[:2]
-        _draw_post_guide(img, step.point, pulse)
-        if step.point == "BOTTOM":
-            ty = int(hh * 0.70)
-        elif step.point == "TOP":
-            ty = int(hh * 0.30)
+        post = step.post or "far"
+        _draw_post_guide(img, step.point, pulse, post=post)
+        if post == "near":
+            # Near upright lives in the top of the frame
+            tx = int(ww * 0.18)
+            if step.point == "BOTTOM":
+                ty = int(hh * 0.38)  # toward bar
+                tip = "bar end"
+            elif step.point == "TOP":
+                ty = int(hh * 0.10)  # toward sky
+                tip = "sky end"
+            else:
+                return
         else:
-            return
-        tx = ww // 2
+            tx = int(ww * 0.82)
+            if step.point == "BOTTOM":
+                ty = int(hh * 0.72)
+                tip = "bottom"
+            elif step.point == "TOP":
+                ty = int(hh * 0.30)
+                tip = "top"
+            else:
+                return
         r = int(18 + 5 * pulse)
         cv2.circle(img, (tx, ty), r, ACCENT, 2, cv2.LINE_AA)
         cv2.drawMarker(img, (tx, ty), ACCENT, cv2.MARKER_CROSS, 14, 1, cv2.LINE_AA)
-        tip = step.point.lower()
         tw, _ = _text_size(tip, 0.32, 1)
         _fill_round(
             img, tx - tw // 2 - 6, ty + r + 4, tx + tw // 2 + 6, ty + r + 18, BG, 5, 0.75,
@@ -855,6 +882,7 @@ def draw_calib_coach(
         )
         _text(img, label, (x0 + 6, y0 + th + 4), 0.32, color, 1)
 
+    post_tag = (step.post or "far").upper()
     if step.done:
         _active_border(img_l, OK)
         _active_border(img_r, OK)
@@ -865,13 +893,13 @@ def draw_calib_coach(
         _idle_badge(img_r, "RIGHT waiting")
         _active_border(img_l, ACCENT)
         _click_target(img_l)
-        _side_chip(img_l, "LEFT - click here", ACCENT)
+        _side_chip(img_l, f"LEFT · {post_tag} — click here", ACCENT)
     elif step.side == "R":
         _dim(img_l, 0.58)
         _idle_badge(img_l, "LEFT done")
         _active_border(img_r, ACCENT)
         _click_target(img_r)
-        _side_chip(img_r, "RIGHT - click here", ACCENT)
+        _side_chip(img_r, f"RIGHT · {post_tag} — click here", ACCENT)
 
     if toast:
         draw_toast(img_l, toast)

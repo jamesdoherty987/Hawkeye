@@ -754,27 +754,6 @@ def run_from_pi(
                         got_pair = True
                 if got_pair and view_l is not None and view_r is not None:
                     disp_l, disp_r = view_l.copy(), view_r.copy()
-                    half = baseline / 2.0
-                    if snap_l is not None:
-                        pin_l, pin_xl = pin_from_clicks(
-                            Po1, clicks.far_l, baseline, extend_up, +half,
-                        ) if len(clicks.far_l) >= 2 else (None, None)
-                        ov = plane.build_plane_overlay(
-                            disp_l.shape[:2], Po1, baseline, extend_up,
-                            pos_ol, pos_or, "L", affine=snap_l, posts_only=True,
-                            pin_uv=pin_l, pin_post_x=pin_xl,
-                        )
-                        plane.stamp_plane_overlay(disp_l, ov)
-                    if snap_r is not None:
-                        pin_r, pin_xr = pin_from_clicks(
-                            Po2, clicks.far_r, baseline, extend_up, -half,
-                        ) if len(clicks.far_r) >= 2 else (None, None)
-                        ov = plane.build_plane_overlay(
-                            disp_r.shape[:2], Po2, baseline, extend_up,
-                            pos_ol, pos_or, "R", affine=snap_r, posts_only=True,
-                            pin_uv=pin_r, pin_post_x=pin_xr,
-                        )
-                        plane.stamp_plane_overlay(disp_r, ov)
                     aligned = (
                         snap_l is not None
                         and snap_r is not None
@@ -786,9 +765,31 @@ def run_from_pi(
                         near_l=len(clicks.near_l), near_r=len(clicks.near_r),
                         plane_ready=aligned,
                     )
-                    clicks.mode = calib.post or clicks.mode or "far"
+                    clicks.mode = calib.post if calib.post in ("far", "near") else "far"
+                    # Yellow overlay only after both posts lock (avoids “one post done” look)
+                    if aligned:
+                        half = baseline / 2.0
+                        if snap_l is not None and len(clicks.far_l) >= 2:
+                            pin_l, pin_xl = pin_from_clicks(
+                                Po1, clicks.far_l, baseline, extend_up, +half,
+                            )
+                            ov = plane.build_plane_overlay(
+                                disp_l.shape[:2], Po1, baseline, extend_up,
+                                pos_ol, pos_or, "L", affine=snap_l, posts_only=True,
+                                pin_uv=pin_l, pin_post_x=pin_xl,
+                            )
+                            plane.stamp_plane_overlay(disp_l, ov)
+                        if snap_r is not None and len(clicks.far_r) >= 2:
+                            pin_r, pin_xr = pin_from_clicks(
+                                Po2, clicks.far_r, baseline, extend_up, -half,
+                            )
+                            ov = plane.build_plane_overlay(
+                                disp_r.shape[:2], Po2, baseline, extend_up,
+                                pos_ol, pos_or, "R", affine=snap_r, posts_only=True,
+                                pin_uv=pin_r, pin_post_x=pin_xr,
+                            )
+                            plane.stamp_plane_overlay(disp_r, ov)
                     clicks.draw_on(disp_l, disp_r)
-                    # Compact per-cam cues; full instructions on chrome strip
                     ui.draw_calib_coach(disp_l, disp_r, calib, now, toast="")
                 else:
                     disp_l, disp_r = _live_pair()
@@ -1079,13 +1080,27 @@ def run_from_pi(
                                 want = "LEFT" if calib_now.side == "L" else "RIGHT"
                                 _flash(f"Use the {want} camera for this step")
                             else:
-                                clicks.mode = calib_now.post or "far"
+                                clicks.mode = (
+                                    calib_now.post if calib_now.post in ("far", "near") else "far"
+                                )
                                 n = clicks.add(side, xy)
+                                which = clicks.mode.upper()
                                 point = calib_now.point or ("BOTTOM" if n == 1 else "TOP")
-                                which = (calib_now.post or "far").upper()
                                 _flash(f"{side} {which} {point} marked", 1.2)
                                 if clicks.both_posts_ready():
                                     try_lock_plane_from_clicks()
+                                elif (
+                                    len(clicks.far_l) >= 2
+                                    and len(clicks.far_r) >= 2
+                                    and len(clicks.near_l) == 0
+                                    and clicks.mode == "far"
+                                    and n >= 2
+                                    and side == "R"
+                                ):
+                                    _flash(
+                                        "FAR done — now NEAR post at the TOP of the LEFT frame",
+                                        3.5,
+                                    )
                         drag_last.pop(side, None)
 
             shell.render()

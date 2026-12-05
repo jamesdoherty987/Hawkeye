@@ -1709,14 +1709,21 @@ def _project_post_uv(
 def _ordered_bot_top(
     pts: list[tuple[int, int]],
 ) -> tuple[np.ndarray, np.ndarray] | None:
-    """BOT = lower on the image (larger v), TOP = higher (smaller v)."""
+    """
+    Order two clicks into BOT then TOP by image Y (not click order).
+
+    Image Y grows downward, so larger v = lower on screen:
+      FAR post  — bar/ground end is lower on screen; sky end is higher.
+      NEAR post — also: bar end is lower on the upright (more mid-frame);
+                  sky end is at the top edge. Same rule works for both.
+    """
     if len(pts) < 2:
         return None
     a = np.array(pts[0], dtype=np.float64)
     b = np.array(pts[1], dtype=np.float64)
     if float(np.linalg.norm(b - a)) < 4.0:
         return None
-    # Image Y grows downward — bottom of post has the larger v.
+    # Image Y grows downward — bottom-of-post / bar-end has the larger v.
     if a[1] >= b[1]:
         return a, b
     return b, a
