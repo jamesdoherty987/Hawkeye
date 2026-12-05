@@ -31,6 +31,9 @@ from hawkeye.app_common import (
     nudge_click_pts,
     pin_from_clicks,
     print_mode_banner,
+    event_ball_evidence,
+    should_open_instant_replay,
+    stamp_replay_planes,
 )
 from hawkeye.qt_shell import HawkeyeShell
 from hawkeye.settings import AppSettings, goal_label
@@ -144,7 +147,8 @@ def run_from_pi(
     result_until = 0.0
     popup_until = 0.0  # big Call decision card; clears when expired
     replay_idx = 0
-    replay_auto = True
+    replay_auto = False  # user starts playback; no auto-run-off
+    replay_speed = 1.0  # 1.0 normal, 0.35 slow-mo
     replay_last_advance = 0.0
     toast = ""
     toast_until = 0.0
@@ -362,32 +366,75 @@ def run_from_pi(
 
     def enter_result(result: ev.EventResult) -> None:
         nonlocal mode, phase, result_until, popup_until, last_event
-        nonlocal replay_idx, replay_auto, replay_last_advance
+        nonlocal replay_idx, replay_auto, replay_speed, replay_last_advance
+        nonlocal Po1, Po2, focal_px, focal_r, img_w, img_h
         last_event = result
-        hold = _hold_for(result)
-        # Replay first (thin banner); big popup only on RESULT hold, then auto-close
-        if result.frames_l:
+        copy = _explain(result)
+        evidence = event_ball_evidence(result)
+        # Instant replay when motion clip has frames + any ball evidence
+        if should_open_instant_replay(result):
             mode = Mode.REPLAY
             phase = FromPiPhase.REPLAY
             replay_idx = 0
             replay_auto = True
+            replay_speed = 1.0
             replay_last_advance = time.time()
             result_until = 0.0
             popup_until = 0.0
-            copy = _explain(result)
             print(
-                f"  * DECISION  {copy.short}  - Call window replay  "
-                f"({len(result.frames_l)} frames)  [{result.message}]"
+                f"  * DECISION  {copy.short}  - Instant replay  "
+                f"({len(result.frames_l)} frames, {evidence})  [{result.message}]"
             )
-            _flash(f"{copy.short} - {copy.meaning}", 3.5)
-        else:
-            mode = Mode.RESULT
-            phase = FromPiPhase.RESULT
-            result_until = time.time() + hold
-            popup_until = result_until
-            copy = _explain(result)
-            print(f"  * DECISION  {copy.short}  - {result.message}")
-            _flash(f"{copy.short} - {copy.meaning}", 3.5)
+            _flash(
+                f"{copy.short} — Space pause · S slow · R restart · Enter close",
+                4.0,
+            )
+            # Open Call immediately with frame 0 (don't wait a loop tick)
+            try:
+                fl = result.frames_l[0].copy()
+                fr = result.frames_r[0].copy()
+                hl, wl = fl.shape[:2]
+                hr, wr = fr.shape[:2]
+                _p1, _p2, Po1, Po2, focal_px, focal_r = build_projs(wl, hl, wr, hr)
+                img_w, img_h = wl, hl
+                try:
+                    stamp_replay_planes(
+                        fl, fr,
+                        Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+                        baseline=baseline, extend_up=extend_up,
+                        snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"  ! Replay plane stamp failed (showing frames anyway): {exc}")
+                if result.dets:
+                    fd = result.dets[0]
+                    ui.paint_ball_det(fl, fd.det_l)
+                    ui.paint_ball_det(fr, fd.det_r)
+                canvas = plane.side_by_side_full(fl, fr)[0]
+                ui.draw_replay_chrome(
+                    canvas,
+                    copy.title,
+                    copy.meaning,
+                    copy.color,
+                    frame_i=0,
+                    frame_n=len(result.frames_l),
+                    playing=True,
+                    slow=False,
+                    now=time.time(),
+                )
+                if shell is not None:
+                    shell.set_call_frame(canvas)
+                    shell.show_call(copy.short, copy.meaning, color=copy.color)
+            except Exception as exc:  # noqa: BLE001
+                print(f"  ! Could not open Call window for replay: {exc}")
+            return
+        # Motion-only / no ball evidence — stay on live
+        print(
+            f"  * DECISION  {copy.short}  - no ball evidence / no replay  "
+            f"[{result.message}]"
+        )
+        _flash(f"{copy.short} — no ball in clip, staying on live", 3.0)
+        enter_wait()
 
     def enter_wait() -> None:
         nonlocal mode, phase, processing, current_pkg
@@ -870,52 +917,30 @@ def run_from_pi(
                 call_l = call_combo  # single canvas shown in call window
                 call_r = None
 
-            elif phase == FromPiPhase.REPLAY and last_event and last_event.frames_l:
-                n = len(last_event.frames_l)
+            elif (
+                phase == FromPiPhase.REPLAY
+                and last_event
+                and last_event.frames_l
+                and last_event.frames_r
+            ):
+                n = min(len(last_event.frames_l), len(last_event.frames_r))
+                if n < 1:
+                    enter_wait()
+                    continue
                 replay_idx = int(np.clip(replay_idx, 0, n - 1))
                 call_l = last_event.frames_l[replay_idx].copy()
                 call_r = last_event.frames_r[replay_idx].copy()
-                # Full plane with cross-string grid so the goal face is readable
-                if snap_l is not None or snap_r is not None:
-                    half = baseline / 2.0
-                    vp_l = plane.resolve_post_vp(Po1, clicks.far_l, clicks.near_l)
-                    vp_r = plane.resolve_post_vp(Po2, clicks.far_r, clicks.near_r)
-                    if snap_l is not None:
-                        pin_l = pin_xl = pin2_l = pin2_xl = None
-                        if len(clicks.far_l) >= 2:
-                            pin_l, pin_xl = pin_from_clicks(
-                                Po1, clicks.far_l, baseline, extend_up, +half,
-                            )
-                        if len(clicks.near_l) >= 2:
-                            pin2_l, pin2_xl = pin_from_clicks(
-                                Po1, clicks.near_l, baseline, extend_up, -half,
-                            )
-                        ov = plane.build_plane_overlay(
-                            call_l.shape[:2], Po1, baseline, extend_up,
-                            pos_ol, pos_or, "L", affine=snap_l,
-                            posts_only=False, compact=False,
-                            pin_uv=pin_l, pin_post_x=pin_xl, pin_vp=vp_l,
-                            pin2_uv=pin2_l, pin2_post_x=pin2_xl,
-                        )
-                        plane.stamp_plane_overlay(call_l, ov)
-                    if snap_r is not None:
-                        pin_r = pin_xr = pin2_r = pin2_xr = None
-                        if len(clicks.far_r) >= 2:
-                            pin_r, pin_xr = pin_from_clicks(
-                                Po2, clicks.far_r, baseline, extend_up, -half,
-                            )
-                        if len(clicks.near_r) >= 2:
-                            pin2_r, pin2_xr = pin_from_clicks(
-                                Po2, clicks.near_r, baseline, extend_up, +half,
-                            )
-                        ov = plane.build_plane_overlay(
-                            call_r.shape[:2], Po2, baseline, extend_up,
-                            pos_ol, pos_or, "R", affine=snap_r,
-                            posts_only=False, compact=False,
-                            pin_uv=pin_r, pin_post_x=pin_xr, pin_vp=vp_r,
-                            pin2_uv=pin2_r, pin2_post_x=pin2_xr,
-                        )
-                        plane.stamp_plane_overlay(call_r, ov)
+                # Projections must match clip size (may differ from live preview)
+                hl, wl = call_l.shape[:2]
+                hr, wr = call_r.shape[:2]
+                _p1, _p2, Po1, Po2, focal_px, focal_r = build_projs(wl, hl, wr, hr)
+                img_w, img_h = wl, hl
+                stamp_replay_planes(
+                    call_l, call_r,
+                    Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+                    baseline=baseline, extend_up=extend_up,
+                    snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                )
                 if last_event.dets and replay_idx < len(last_event.dets):
                     fd = last_event.dets[replay_idx]
                     ui.paint_ball_det(call_l, fd.det_l)
@@ -927,61 +952,28 @@ def run_from_pi(
                 ball_call, banner, color = _call_style(last_event)
                 if last_event.banner == "NO 3D":
                     banner = "NO 3D"
-                if replay_auto and now - replay_last_advance > 1.0 / 25.0:
-                    replay_idx += 1
+                # Manual playback — no auto-close; pause on last frame
+                step_s = (1.0 / 25.0) / max(0.15, float(replay_speed))
+                if replay_auto and now - replay_last_advance >= step_s:
                     replay_last_advance = now
-                    if replay_idx >= n:
-                        mode = Mode.RESULT
-                        phase = FromPiPhase.RESULT
-                        hold = _hold_for(last_event)
-                        result_until = now + hold
-                        popup_until = result_until
-                        print(f"  -> Call hold  {last_event.banner}  ({hold:.1f}s)")
+                    if replay_idx < n - 1:
+                        replay_idx += 1
+                    else:
+                        replay_auto = False
 
             elif phase == FromPiPhase.RESULT and last_event is not None:
-                if last_event.frames_l:
+                if last_event.frames_l and last_event.frames_r:
                     call_l = last_event.frames_l[-1].copy()
                     call_r = last_event.frames_r[-1].copy()
-                    if snap_l is not None or snap_r is not None:
-                        half = baseline / 2.0
-                        vp_l = plane.resolve_post_vp(Po1, clicks.far_l, clicks.near_l)
-                        vp_r = plane.resolve_post_vp(Po2, clicks.far_r, clicks.near_r)
-                        if snap_l is not None:
-                            pin_l = pin_xl = pin2_l = pin2_xl = None
-                            if len(clicks.far_l) >= 2:
-                                pin_l, pin_xl = pin_from_clicks(
-                                    Po1, clicks.far_l, baseline, extend_up, +half,
-                                )
-                            if len(clicks.near_l) >= 2:
-                                pin2_l, pin2_xl = pin_from_clicks(
-                                    Po1, clicks.near_l, baseline, extend_up, -half,
-                                )
-                            ov = plane.build_plane_overlay(
-                                call_l.shape[:2], Po1, baseline, extend_up,
-                                pos_ol, pos_or, "L", affine=snap_l,
-                                posts_only=False, compact=False,
-                                pin_uv=pin_l, pin_post_x=pin_xl, pin_vp=vp_l,
-                                pin2_uv=pin2_l, pin2_post_x=pin2_xl,
-                            )
-                            plane.stamp_plane_overlay(call_l, ov)
-                        if snap_r is not None:
-                            pin_r = pin_xr = pin2_r = pin2_xr = None
-                            if len(clicks.far_r) >= 2:
-                                pin_r, pin_xr = pin_from_clicks(
-                                    Po2, clicks.far_r, baseline, extend_up, -half,
-                                )
-                            if len(clicks.near_r) >= 2:
-                                pin2_r, pin2_xr = pin_from_clicks(
-                                    Po2, clicks.near_r, baseline, extend_up, +half,
-                                )
-                            ov = plane.build_plane_overlay(
-                                call_r.shape[:2], Po2, baseline, extend_up,
-                                pos_ol, pos_or, "R", affine=snap_r,
-                                posts_only=False, compact=False,
-                                pin_uv=pin_r, pin_post_x=pin_xr, pin_vp=vp_r,
-                                pin2_uv=pin2_r, pin2_post_x=pin2_xr,
-                            )
-                            plane.stamp_plane_overlay(call_r, ov)
+                    hl, wl = call_l.shape[:2]
+                    hr, wr = call_r.shape[:2]
+                    _p1, _p2, Po1, Po2, focal_px, focal_r = build_projs(wl, hl, wr, hr)
+                    stamp_replay_planes(
+                        call_l, call_r,
+                        Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+                        baseline=baseline, extend_up=extend_up,
+                        snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                    )
                     if last_event.dets:
                         fd = last_event.dets[-1]
                         ui.paint_ball_det(call_l, fd.det_l)
@@ -1012,36 +1004,59 @@ def run_from_pi(
             elif call_l is not None and call_r is not None and phase in (
                 FromPiPhase.REPLAY, FromPiPhase.RESULT,
             ):
-                call_canvas = plane.side_by_side_full(call_l, call_r)[0]
-                copy = _explain(last_event)
-                call_title = copy.short
-                call_detail = copy.meaning
-                if banner:
+                try:
+                    call_canvas = plane.side_by_side_full(call_l, call_r)[0]
+                    copy = _explain(last_event)
+                    call_title = copy.short or banner or "CALL"
+                    call_detail = copy.meaning
                     plane.draw_flash_border(call_canvas, color, now, False)
-                    # Decision / detection popup on both REPLAY and RESULT
-                    eta = (
-                        max(0.0, result_until - now)
-                        if phase == FromPiPhase.RESULT and result_until > now
-                        else None
-                    )
-                    ui.draw_decision_popup(
-                        call_canvas,
-                        copy.title,
-                        copy.meaning,
-                        copy.color,
-                        now,
-                        lines=ui.call_popup_lines(copy, eta_s=eta),
-                        footer=(
-                            "Enter closes now  -  I replays"
-                            if phase == FromPiPhase.RESULT
-                            else f"Replay {replay_idx + 1}/{len(last_event.frames_l)}  -  Space pause"
-                        ),
-                    )
-                if distance_xyz is not None:
-                    ui.draw_distance_chip(
-                        call_canvas, distance_xyz, pos_l, pos_r,
-                        side_label=distance_side,
-                    )
+                    if phase == FromPiPhase.REPLAY:
+                        # Light chrome — plane/grid stay visible under the call
+                        ui.draw_replay_chrome(
+                            call_canvas,
+                            copy.title,
+                            copy.meaning,
+                            copy.color,
+                            frame_i=replay_idx,
+                            frame_n=max(
+                                min(
+                                    len(last_event.frames_l),
+                                    len(last_event.frames_r),
+                                ),
+                                1,
+                            ),
+                            playing=replay_auto,
+                            slow=replay_speed < 0.75,
+                            now=now,
+                        )
+                    else:
+                        eta = (
+                            max(0.0, result_until - now)
+                            if result_until > now
+                            else None
+                        )
+                        ui.draw_decision_popup(
+                            call_canvas,
+                            copy.title,
+                            copy.meaning,
+                            copy.color,
+                            now,
+                            lines=ui.call_popup_lines(copy, eta_s=eta),
+                            footer="Enter closes",
+                        )
+                    if distance_xyz is not None:
+                        ui.draw_distance_chip(
+                            call_canvas, distance_xyz, pos_l, pos_r,
+                            side_label=distance_side,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"  ! Call canvas build failed (showing raw frames): {exc}")
+                    try:
+                        call_canvas = plane.side_by_side_full(call_l, call_r)[0]
+                        call_title = banner or "REPLAY"
+                        call_detail = ""
+                    except Exception:
+                        call_canvas = None
 
             primary, keys, _accent = ui.dock_for_mode(
                 mode.name if mode != Mode.PLAY else "PLAY",
@@ -1102,8 +1117,13 @@ def run_from_pi(
             elif mode == Mode.REPLAY:
                 nrep = max(len(last_event.frames_l) if last_event else 1, 1)
                 copy = _explain(last_event)
-                primary = f"Replay {replay_idx + 1}/{nrep}  -  {copy.short}"
-                keys = ["Space pause", "Enter close", "Q quit"]
+                state = "PLAY" if replay_auto else "PAUSE"
+                spd = "SLOW" if replay_speed < 0.75 else "1x"
+                primary = f"Replay {state} {spd}  {replay_idx + 1}/{nrep}  -  {copy.short}"
+                keys = [
+                    "Space play/pause", "S slow-mo", "R restart",
+                    "Enter close", "Q quit",
+                ]
             phase_chip = {
                 FromPiPhase.WAIT: ("WATCHING" if detect_armed else "VIEW ONLY"),
                 FromPiPhase.ALIGN_EVENT: "LINE UP",
@@ -1238,9 +1258,14 @@ def run_from_pi(
 
             shell.render()
             key = shell.poll_key()
-            if key in (ord("q"), ord("Q"), 27):
+            if key in (ord("q"), ord("Q")):
                 break
-            if key in (ord("d"), ord("D")) and mode not in (Mode.ALIGN,):
+            # Esc closes replay/result/align first — does not quit the app
+            if key == 27 and mode in (Mode.REPLAY, Mode.RESULT):
+                enter_wait()
+                _flash("Replay closed — live cameras continue", 1.5)
+                key = -1
+            if key in (ord("d"), ord("D")) and mode not in (Mode.ALIGN, Mode.REPLAY, Mode.RESULT):
                 detect_armed = not detect_armed
                 pkg.set_detect_armed(events_dir, detect_armed)
                 if detect_armed:
@@ -1296,9 +1321,10 @@ def run_from_pi(
                                 3.0,
                             )
                             print("  -> Left ALIGN without lock — LIVE view")
-                elif mode in (Mode.RESULT, Mode.REPLAY):
+                elif mode in (Mode.RESULT, Mode.REPLAY) and key in (13, ord("p"), ord("P")):
+                    # User closes instant replay when they want — no auto-dismiss
                     enter_wait()
-                    _flash("Call closed - live cameras continue", 1.5)
+                    _flash("Replay closed — live cameras continue", 1.5)
             if key in (ord("z"), ord("Z"), 8) and mode == Mode.ALIGN:
                 undone = clicks.undo_far()
                 if undone and not clicks.both_posts_ready():
@@ -1310,7 +1336,7 @@ def run_from_pi(
                 snap_l = snap_r = None
                 aligned = False
                 _flash("Calibration restarted", 1.2)
-            if key in (ord("a"), ord("A")):
+            if key in (ord("a"), ord("A")) and mode not in (Mode.REPLAY, Mode.RESULT):
                 snap_l = snap_r = None
                 clicks.clear()
                 aligned = False
@@ -1324,16 +1350,43 @@ def run_from_pi(
                     print("  Re-Align armed - waiting for LIVE preview")
                     if phase != FromPiPhase.ALIGN_EVENT:
                         enter_wait()
-            if key in (ord("i"), ord("I"), ord(" ")) and last_event and last_event.frames_l:
-                if mode == Mode.REPLAY and key == ord(" "):
+            if mode == Mode.REPLAY and last_event and last_event.frames_l:
+                n_rep = len(last_event.frames_l)
+                if key == ord(" "):
                     replay_auto = not replay_auto
-                else:
-                    mode = Mode.REPLAY
-                    phase = FromPiPhase.REPLAY
-                    popup_until = 0.0
+                    replay_last_advance = now
+                    _flash("Replay " + ("play" if replay_auto else "pause"), 1.0)
+                elif key in (ord("r"), ord("R")):
                     replay_idx = 0
                     replay_auto = True
                     replay_last_advance = now
+                    _flash("Replay restart", 1.0)
+                elif key in (ord("s"), ord("S")):
+                    replay_speed = 0.35 if replay_speed >= 0.75 else 1.0
+                    _flash(
+                        "Slow-mo" if replay_speed < 0.75 else "Normal speed",
+                        1.2,
+                    )
+                elif key in (81, 2):  # left arrow — step back
+                    replay_auto = False
+                    replay_idx = max(0, replay_idx - 1)
+                elif key in (83, 3):  # right arrow — step forward
+                    replay_auto = False
+                    replay_idx = min(n_rep - 1, replay_idx + 1)
+            elif (
+                key in (ord("i"), ord("I"))
+                and last_event
+                and should_open_instant_replay(last_event)
+                and mode not in (Mode.ALIGN, Mode.START, Mode.REPLAY)
+            ):
+                mode = Mode.REPLAY
+                phase = FromPiPhase.REPLAY
+                popup_until = 0.0
+                replay_idx = 0
+                replay_auto = True
+                replay_speed = 1.0
+                replay_last_advance = now
+                _flash("Instant replay — Space pause · S slow · Enter close", 3.0)
 
     finally:
         if current_pkg is not None and not (current_pkg.path / pkg.DONE_NAME).is_file():

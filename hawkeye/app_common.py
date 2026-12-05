@@ -278,3 +278,115 @@ def print_mode_banner(mode: str, detail: str = "") -> None:
     if detail:
         line += f"  ·  {detail}"
     print(line)
+
+
+def event_has_ball(result) -> bool:
+    """True if YOLO saw a ball on at least one frame (either camera)."""
+    dets = getattr(result, "dets", None) or []
+    for fd in dets:
+        if getattr(fd, "det_l", None) is not None or getattr(fd, "det_r", None) is not None:
+            return True
+    return False
+
+
+def event_ball_evidence(result) -> str:
+    """Short reason the clip counts as a ball event (or empty if none)."""
+    if event_has_ball(result):
+        n = 0
+        for fd in getattr(result, "dets", None) or []:
+            if getattr(fd, "det_l", None) is not None or getattr(fd, "det_r", None) is not None:
+                n += 1
+        return f"yolo hits={n}"
+    if getattr(result, "crossing_xyz", None) is not None:
+        return "plane crossing"
+    if getattr(result, "n_stereo", 0) and int(result.n_stereo) > 0:
+        return f"stereo pts={int(result.n_stereo)}"
+    path = getattr(result, "path_xyz", None) or []
+    if path:
+        return f"path pts={len(path)}"
+    call = getattr(result, "call", None)
+    val = getattr(call, "value", call)
+    if val in ("goal", "wide", "post"):
+        return f"call={val}"
+    return ""
+
+
+def should_open_instant_replay(result) -> bool:
+    """
+    Open instant replay when the motion clip has frames and any ball evidence.
+
+    Ball evidence = YOLO hit on either cam, stereo lock, crossing, or a
+    decisive GOAL/WIDE/POST call (offline YOLO can miss boxes but still
+    triangulate / call from sparse hits).
+    """
+    frames_l = getattr(result, "frames_l", None) or []
+    frames_r = getattr(result, "frames_r", None) or []
+    if not frames_l or not frames_r:
+        return False
+    return bool(event_ball_evidence(result))
+
+
+def stamp_replay_planes(
+    img_l: np.ndarray,
+    img_r: np.ndarray,
+    *,
+    Po1: np.ndarray,
+    Po2: np.ndarray,
+    pos_ol: np.ndarray,
+    pos_or: np.ndarray,
+    baseline: float,
+    extend_up: float,
+    snap_l: np.ndarray | None,
+    snap_r: np.ndarray | None,
+    clicks: plane.ClickState,
+) -> None:
+    """
+    Draw goal plane (posts + crossbar + grid) onto both replay frames.
+
+    Always draws world posts; pins through Align clicks when present so the
+    plane is readable during instant replay.
+
+    Never raises — a bad overlay must not block the Call / replay window.
+    """
+    try:
+        half = float(baseline) / 2.0
+        vp_l = plane.resolve_post_vp(Po1, clicks.far_l, clicks.near_l)
+        vp_r = plane.resolve_post_vp(Po2, clicks.far_r, clicks.near_r)
+
+        pin_l = pin_xl = pin2_l = pin2_xl = None
+        pin_r = pin_xr = pin2_r = pin2_xr = None
+        if len(clicks.far_l) >= 2:
+            pin_l, pin_xl = pin_from_clicks(
+                Po1, clicks.far_l, baseline, extend_up, +half,
+            )
+        if len(clicks.near_l) >= 2:
+            pin2_l, pin2_xl = pin_from_clicks(
+                Po1, clicks.near_l, baseline, extend_up, -half,
+            )
+        if len(clicks.far_r) >= 2:
+            pin_r, pin_xr = pin_from_clicks(
+                Po2, clicks.far_r, baseline, extend_up, -half,
+            )
+        if len(clicks.near_r) >= 2:
+            pin2_r, pin2_xr = pin_from_clicks(
+                Po2, clicks.near_r, baseline, extend_up, +half,
+            )
+
+        ov_l = plane.build_plane_overlay(
+            img_l.shape[:2], Po1, baseline, extend_up,
+            pos_ol, pos_or, "L", affine=snap_l,
+            posts_only=False, compact=False,
+            pin_uv=pin_l, pin_post_x=pin_xl, pin_vp=vp_l,
+            pin2_uv=pin2_l, pin2_post_x=pin2_xl,
+        )
+        ov_r = plane.build_plane_overlay(
+            img_r.shape[:2], Po2, baseline, extend_up,
+            pos_ol, pos_or, "R", affine=snap_r,
+            posts_only=False, compact=False,
+            pin_uv=pin_r, pin_post_x=pin_xr, pin_vp=vp_r,
+            pin2_uv=pin2_r, pin2_post_x=pin2_xr,
+        )
+        plane.stamp_plane_overlay(img_l, ov_l)
+        plane.stamp_plane_overlay(img_r, ov_r)
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ! Replay plane stamp skipped: {exc}")

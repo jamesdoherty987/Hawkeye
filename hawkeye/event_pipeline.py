@@ -546,9 +546,14 @@ def decide_from_video_files(
             frames_l.append(view_l)
             frames_r.append(view_r)
             if i % stride == 0:
-                last_det_l, last_det_r = plane.detect_both(
-                    model, view_l, view_r, conf, ball_classes, imgsz=imgsz,
-                )
+                try:
+                    last_det_l, last_det_r = plane.detect_both(
+                        model, view_l, view_r, conf, ball_classes, imgsz=imgsz,
+                    )
+                except Exception:  # noqa: BLE001
+                    # Keep prior hit across a single predict glitch; clear only on
+                    # a clean empty result from detect_both.
+                    pass
             dets.append(FrameDet(det_l=last_det_l, det_r=last_det_r))
             i += 1
     finally:
@@ -571,7 +576,14 @@ def decide_from_video_files(
     result.frames_r = frames_r
     result.dets = dets
     result.n_frames = len(frames_l)
-    result.message = f"{result.message}; offline fps≈{fps:.1f} stride={stride}"
+    n_hits = sum(
+        1 for fd in dets
+        if fd.det_l is not None or fd.det_r is not None
+    )
+    result.message = (
+        f"{result.message}; offline fps≈{fps:.1f} stride={stride} "
+        f"yolo_hits={n_hits}/{len(dets)}"
+    )
     try:
         save_event(result, fps)
     except Exception as exc:  # noqa: BLE001

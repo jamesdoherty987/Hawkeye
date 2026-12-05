@@ -983,6 +983,7 @@ def draw_decision_popup(
     """
     Compact centered decision card over the pair (GOAL / WIDE / …).
     Dims the feed; keeps text small so it fits on Pi/laptop windows.
+    Prefer draw_replay_chrome for instant replay so the plane stays visible.
     """
     if not banner:
         return
@@ -1030,6 +1031,74 @@ def draw_decision_popup(
         _text(img, ln, (x0 + (box_w - tw) // 2, y), 0.34, MUTED, 1)
     y = y0 + box_h - 12
     _text(img, footer, (x0 + (box_w - tw3) // 2, y), 0.30, MUTED, 1)
+
+
+def draw_replay_chrome(
+    img: np.ndarray,
+    title: str,
+    detail: str,
+    color: tuple[int, int, int],
+    *,
+    frame_i: int,
+    frame_n: int,
+    playing: bool,
+    slow: bool,
+    now: float = 0.0,
+) -> None:
+    """
+    Instant-replay HUD that keeps the goal plane visible.
+
+    Top: call result. Bottom: transport (play/pause/slow/restart/close).
+    No full-frame dim and no centered card over the posts.
+    """
+    if img is None or img.size == 0:
+        return
+    h, w = img.shape[:2]
+    title = (title or "REPLAY").upper()
+    detail = (detail or "").strip()
+    if len(detail) > 64:
+        detail = detail[:61] + "..."
+
+    # —— Top call strip ——
+    top_h = 44 if not detail else 58
+    _fill_round(img, 8, 8, w - 8, 8 + top_h, BG_ELEV, 10, 0.88)
+    cv2.rectangle(img, (8, 8), (w - 8, 8 + top_h), color, 2, cv2.LINE_AA)
+    tw, th = _text_size(title, 0.70, 2)
+    _text(img, title, (20, 8 + 12 + th), 0.70, color, 2)
+    if detail:
+        _text(img, detail, (20, 8 + top_h - 10), 0.34, TEXT, 1)
+
+    # —— Progress bar ——
+    n = max(1, int(frame_n))
+    i = max(0, min(int(frame_i), n - 1))
+    bar_y0 = h - 52
+    bar_x0, bar_x1 = 16, w - 16
+    _fill_round(img, bar_x0, bar_y0, bar_x1, bar_y0 + 6, BG, 3, 0.85)
+    frac = (i + 1) / n
+    fill_x = int(bar_x0 + (bar_x1 - bar_x0) * frac)
+    if fill_x > bar_x0:
+        _fill_round(img, bar_x0, bar_y0, fill_x, bar_y0 + 6, color, 3, 0.95)
+
+    # —— Bottom transport ——
+    state = "PLAY" if playing else "PAUSE"
+    spd = "SLOW" if slow else "1x"
+    transport = (
+        f"{state}  {spd}  {i + 1}/{n}   "
+        "Space play/pause   S slow   R restart   Enter close"
+    )
+    tw, th = _text_size(transport, 0.36, 1)
+    while transport and tw > w - 40:
+        transport = transport[:-1]
+        tw, th = _text_size(transport, 0.36, 1)
+    bot_h = th + 18
+    _fill_round(img, 8, h - bot_h - 8, w - 8, h - 8, BG_ELEV, 10, 0.90)
+    _text(img, transport, (20, h - 14), 0.36, TEXT, 1)
+
+    # Soft pulse on the call border while playing
+    if playing and now > 0:
+        pulse = 0.55 + 0.45 * abs((now * 1.6) % 2.0 - 1.0)
+        border = tuple(int(c * pulse + 40 * (1 - pulse)) for c in color)
+        cv2.rectangle(img, (8, 8), (w - 8, 8 + top_h), border, 2, cv2.LINE_AA)
 
 
 def draw_distance_chip(

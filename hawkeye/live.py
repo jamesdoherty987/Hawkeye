@@ -53,6 +53,8 @@ from hawkeye.app_common import (
     nudge_click_pts as _nudge_click_pts,
     pin_from_clicks as _pin_from_clicks,
     print_mode_banner,
+    should_open_instant_replay,
+    stamp_replay_planes,
 )
 from hawkeye.qt_shell import HawkeyeShell
 from hawkeye.settings import apply_settings, get_settings, goal_label, resolve_goal_rig
@@ -573,9 +575,10 @@ def main() -> int:
     motion_hits = 0
 
     replay_idx = 0
-    replay_auto = True
+    replay_auto = False
+    replay_speed = 1.0
     replay_last_advance = 0.0
-    result_until = 0.0  # auto-return to WATCH after brief RESULT hold
+    result_until = 0.0  # RESULT hold only when used; replay does not auto-close
     motion_cool_until = 0.0  # ignore motion after false CHECK
     yolo_stride_i = 0
     last_yolo_dets: tuple = (None, None)
@@ -1042,48 +1045,80 @@ def main() -> int:
                     f"  Event -> {copy.short}  "
                     f"({done.message})  saved={done.saved_path}"
                 )
-                # Decisive calls: auto-replay, then brief RESULT, then Watch.
-                # NO CROSS / SHORT / NO DEPTH: short RESULT hold only (no forever stick).
-                if (
-                    done.call in (ev.EventCall.GOAL, ev.EventCall.WIDE, ev.EventCall.POST)
-                    and done.frames_l
-                ):
+                # Instant replay when motion clip has any ball evidence
+                if should_open_instant_replay(done):
                     mode = Mode.REPLAY
                     result_until = 0.0
                     replay_idx = 0
                     replay_auto = True
+                    replay_speed = 1.0
                     replay_last_advance = time.time()
-                    _flash(f"{copy.short} - {copy.meaning}", 2.5)
-                else:
-                    enter_result(done)
-                    tip = "  |  I replays" if done.frames_l else ""
                     _flash(
-                        f"{copy.short} - {copy.meaning}{tip}",
-                        result_hold_s(done),
+                        f"{copy.short} — Space pause · S slow · R restart · Enter close",
+                        4.0,
                     )
+                    # Open Call immediately with frame 0 (don't wait a loop tick)
+                    try:
+                        fl = done.frames_l[0].copy()
+                        fr = done.frames_r[0].copy()
+                        stamp_replay_planes(
+                            fl, fr,
+                            Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+                            baseline=baseline, extend_up=extend_up,
+                            snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                        )
+                        if done.dets:
+                            fd0 = done.dets[0]
+                            ui.paint_ball_det(fl, fd0.det_l)
+                            ui.paint_ball_det(fr, fd0.det_r)
+                        canvas0 = plane.side_by_side_full(fl, fr)[0]
+                        ui.draw_replay_chrome(
+                            canvas0,
+                            copy.title,
+                            copy.meaning,
+                            copy.color,
+                            frame_i=0,
+                            frame_n=len(done.frames_l),
+                            playing=True,
+                            slow=False,
+                            now=time.time(),
+                        )
+                        if shell is not None:
+                            shell.set_call_frame(canvas0)
+                            shell.show_call(copy.short, copy.meaning, color=copy.color)
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"  ! Could not open Call window for replay: {exc}")
+                else:
+                    _flash(
+                        f"{copy.short} — no ball in clip, staying on watch",
+                        3.0,
+                    )
+                    enter_watch()
 
             ring_call = ""
             # Freeze feed on RESULT so video doesn't burn through under a stuck banner
             if mode == Mode.REPLAY:
-                if last_event is None or not last_event.frames_l:
+                if (
+                    last_event is None
+                    or not last_event.frames_l
+                    or not last_event.frames_r
+                ):
                     enter_watch()
                     print("  Replay empty → WATCH")
                     continue
-                n_rep = len(last_event.frames_l)
+                n_rep = min(len(last_event.frames_l), len(last_event.frames_r))
+                if n_rep < 1:
+                    enter_watch()
+                    print("  Replay empty → WATCH")
+                    continue
                 replay_idx = int(np.clip(replay_idx, 0, n_rep - 1))
-                # Gentle autoplay (~12 fps display)
-                if replay_auto and (time.time() - replay_last_advance) >= (1.0 / 12.0):
+                step_s = (1.0 / 12.0) / max(0.15, float(replay_speed))
+                if replay_auto and (time.time() - replay_last_advance) >= step_s:
                     replay_last_advance = time.time()
                     if replay_idx < n_rep - 1:
                         replay_idx += 1
                     else:
-                        # End of auto-replay → brief RESULT, then Watch
-                        if last_event is not None:
-                            enter_result(last_event, after_replay=True)
-                            _flash(
-                                f"{last_event.banner}  ·  back to watch",
-                                result_hold_s(last_event),
-                            )
+                        replay_auto = False  # end → pause; user closes when ready
                 frame_l = last_event.frames_l[replay_idx]
                 frame_r = last_event.frames_r[replay_idx]
                 ring_call = last_event.call.value
@@ -1505,33 +1540,77 @@ def main() -> int:
                 goal_txt=goal_txt,
                 extra=frame_note or str(src_label_l),
             )
-            if mode in (Mode.RESULT, Mode.REPLAY) and banner and last_event is not None:
-                call_pair = plane.side_by_side_full(disp_l, disp_r)[0]
-                copy = ui.explain_call(
-                    last_event.banner,
-                    call_value=last_event.call.value,
-                    tech_note=last_event.message or "",
-                )
-                eta = (
-                    max(0.0, result_until - now)
-                    if mode == Mode.RESULT and result_until > now
-                    else None
-                )
-                ui.draw_decision_popup(
-                    call_pair,
-                    copy.title,
-                    copy.meaning,
-                    copy.color,
-                    now,
-                    lines=ui.call_popup_lines(copy, eta_s=eta),
-                    footer=(
-                        "Enter closes  -  I replays"
-                        if mode == Mode.RESULT
-                        else "Space pause  -  A/D step  -  Enter watch"
-                    ),
-                )
-                shell.set_call_frame(call_pair)
-                shell.show_call(copy.short, event_label, color=copy.color)
+            if mode in (Mode.RESULT, Mode.REPLAY) and last_event is not None:
+                # Call must open even if plane stamp / chrome painting glitches
+                try:
+                    if mode == Mode.REPLAY:
+                        stamp_replay_planes(
+                            disp_l, disp_r,
+                            Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+                            baseline=baseline, extend_up=extend_up,
+                            snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                        )
+                        if last_event.dets and replay_idx < len(last_event.dets):
+                            fd = last_event.dets[replay_idx]
+                            ui.paint_ball_det(disp_l, fd.det_l)
+                            ui.paint_ball_det(disp_r, fd.det_r)
+                    call_pair = plane.side_by_side_full(disp_l, disp_r)[0]
+                    copy = ui.explain_call(
+                        last_event.banner,
+                        call_value=last_event.call.value,
+                        tech_note=last_event.message or "",
+                    )
+                    if mode == Mode.REPLAY:
+                        ui.draw_replay_chrome(
+                            call_pair,
+                            copy.title,
+                            copy.meaning,
+                            copy.color,
+                            frame_i=replay_idx,
+                            frame_n=max(
+                                min(
+                                    len(last_event.frames_l),
+                                    len(last_event.frames_r),
+                                ),
+                                1,
+                            ),
+                            playing=replay_auto,
+                            slow=replay_speed < 0.75,
+                            now=now,
+                        )
+                    else:
+                        eta = (
+                            max(0.0, result_until - now)
+                            if result_until > now
+                            else None
+                        )
+                        ui.draw_decision_popup(
+                            call_pair,
+                            copy.title,
+                            copy.meaning,
+                            copy.color,
+                            now,
+                            lines=ui.call_popup_lines(copy, eta_s=eta),
+                            footer="Enter closes",
+                        )
+                    shell.set_call_frame(call_pair)
+                    shell.show_call(
+                        copy.short or banner or "CALL",
+                        event_label or copy.meaning,
+                        color=copy.color,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"  ! Call window update failed: {exc}")
+                    try:
+                        shell.set_call_frame(
+                            plane.side_by_side_full(disp_l, disp_r)[0]
+                        )
+                        shell.show_call(
+                            banner or "REPLAY",
+                            event_label or "",
+                        )
+                    except Exception:
+                        pass
             elif mode not in (Mode.RESULT, Mode.REPLAY):
                 shell.hide_call()
 
@@ -1627,15 +1706,32 @@ def main() -> int:
                     print("  → HELP")
                 continue
 
-            if mode == Mode.REPLAY and key in (ord("a"), ord("A"), 81, 2):
-                replay_auto = False
-                step = max(1, int(round(max(fps_ema, 12.0) * 0.2)))
-                replay_idx = max(0, replay_idx - step)
-            elif mode == Mode.REPLAY and key in (ord("d"), ord("D"), 83, 3):
-                replay_auto = False
-                step = max(1, int(round(max(fps_ema, 12.0) * 0.2)))
-                n = len(last_event.frames_l) if last_event else 1
-                replay_idx = min(n - 1, replay_idx + step)
+            if mode == Mode.REPLAY and last_event and last_event.frames_l:
+                n_rep = len(last_event.frames_l)
+                if key == ord(" "):
+                    replay_auto = not replay_auto
+                    replay_last_advance = time.time()
+                    _flash("Replay " + ("play" if replay_auto else "pause"), 1.0)
+                elif key in (ord("r"), ord("R")):
+                    replay_idx = 0
+                    replay_auto = True
+                    replay_speed = replay_speed
+                    replay_last_advance = time.time()
+                    _flash("Replay restart", 1.0)
+                elif key in (ord("s"), ord("S")):
+                    replay_speed = 0.35 if replay_speed >= 0.75 else 1.0
+                    _flash(
+                        "Slow-mo" if replay_speed < 0.75 else "Normal speed",
+                        1.2,
+                    )
+                elif key in (ord("a"), ord("A"), 81, 2):
+                    replay_auto = False
+                    step = max(1, int(round(max(fps_ema, 12.0) * 0.2)))
+                    replay_idx = max(0, replay_idx - step)
+                elif key in (ord("d"), ord("D"), 83, 3):
+                    replay_auto = False
+                    step = max(1, int(round(max(fps_ema, 12.0) * 0.2)))
+                    replay_idx = min(n_rep - 1, replay_idx + step)
             elif key in (ord("a"), ord("A")) and mode not in (Mode.HELP, Mode.REPLAY, Mode.START):
                 show_help = False
                 result_until = 0.0
@@ -1650,7 +1746,6 @@ def main() -> int:
                         mode = Mode.ALIGN
                     print(f"  → {mode.name}")
                 elif mode == Mode.ALIGN and not aligned:
-                    # Esc/Enter: leave Align even if lock failed
                     show_help = False
                     enter_watch()
                     _flash("Left Align (plane not locked) — A to re-line", 2.5)
@@ -1659,28 +1754,19 @@ def main() -> int:
                     show_help = False
                     enter_watch()
                     print("  → WATCH")
-            elif key in (ord("i"), ord("I"), ord(" ")) and mode not in (Mode.HELP, Mode.START):
-                if mode == Mode.REPLAY and key == ord(" "):
-                    replay_auto = not replay_auto
-                    replay_last_advance = time.time()
-                    _flash("Replay " + ("play" if replay_auto else "pause"), 1.0)
-                elif mode == Mode.REPLAY and key in (ord("i"), ord("I")):
-                    # Leave replay → brief RESULT then Watch (or Watch if no event)
-                    if last_event is not None:
-                        enter_result(last_event, after_replay=True)
-                        print("  → RESULT")
-                    else:
-                        enter_watch()
-                        print("  → WATCH")
-                elif last_event is not None and last_event.frames_l:
-                    mode = Mode.REPLAY
-                    result_until = 0.0  # pause auto-dismiss while scrubbing
-                    replay_idx = 0
-                    replay_auto = True
-                    replay_last_advance = time.time()
-                    print(f"  → EVENT REPLAY  ({len(last_event.frames_l)} frames)")
-                else:
-                    _flash("No event to replay yet")
+            elif (
+                key in (ord("i"), ord("I"))
+                and mode not in (Mode.HELP, Mode.START, Mode.REPLAY)
+                and last_event is not None
+                and should_open_instant_replay(last_event)
+            ):
+                mode = Mode.REPLAY
+                result_until = 0.0
+                replay_idx = 0
+                replay_auto = True
+                replay_speed = 1.0
+                replay_last_advance = time.time()
+                print(f"  → EVENT REPLAY  ({len(last_event.frames_l)} frames)")
             elif key in (ord("f"), ord("F")):
                 flip_ud = not flip_ud
                 motion_l.reset()
