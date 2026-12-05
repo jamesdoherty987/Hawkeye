@@ -47,7 +47,7 @@ class AppSettings:
     imgsz: int = 416
     buffer_scale: float = 0.5
     pre_roll_s: float = 1.2
-    lost_s: float = 0.8
+    lost_s: float = 1.5  # hang after last motion before ending REC
     confirm_s: float = 1.4
     yolo_conf: float = 0.18
     yolo_stride_check: int = 3
@@ -63,7 +63,7 @@ class AppSettings:
     motion_max_blob_area: float = 14000.0
     motion_diff_threshold: int = 40
     motion_scale: float = 0.5
-    motion_cooldown_s: float = 2.0
+    motion_cooldown_s: float = 0.6  # short — don't drop the second half of a flight
     motion_max_mask_frac: float = 0.040  # >this fraction moving = camera shake
     motion_hit_frames: int = 2  # both-cam streak before REC (fast balls are brief)
 

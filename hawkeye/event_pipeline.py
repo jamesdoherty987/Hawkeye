@@ -499,6 +499,26 @@ def phase_label(phase: PlayPhase, recording: bool = False) -> str:
     return phase.name
 
 
+def _yolo_light_frame(frame: np.ndarray) -> np.ndarray:
+    """
+    Mild CLAHE when the frame is dark (NOIR / indoor) — YOLO input only.
+
+    Replay / saved frames stay untouched so the Call window looks natural.
+    """
+    if frame is None or frame.size == 0:
+        return frame
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    med = float(np.median(gray))
+    if med >= 85.0:
+        return frame
+    try:
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        boosted = clahe.apply(gray)
+        return cv2.cvtColor(boosted, cv2.COLOR_GRAY2BGR)
+    except Exception:  # noqa: BLE001
+        return frame
+
+
 def _gate_det_by_motion(det, motion, *, min_overlap: float = 0.08):
     """
     Keep YOLO only when it overlaps a moving blob.
@@ -597,8 +617,8 @@ def decide_from_video_files(
     """
     Offline / from-Pi path: run YOLO over a synced L/R pair, then decide.
 
-    Motion-gates detections so a still false positive cannot become the ball
-    after motion opened the clip. Also runs ROI YOLO on motion blobs.
+    ROI-first on motion blobs (saves compute, tracks the mover), then
+    motion-gated full-frame fallback. Dark frames get mild CLAHE for YOLO only.
     """
     path_l = Path(path_l)
     path_r = Path(path_r)
@@ -669,38 +689,47 @@ def decide_from_video_files(
     )
 
     hits_l = hits_r = hits_both = 0
-    gated_drop = 0
     roi_hits = 0
+    full_fallbacks = 0
     for i, (view_l, view_r) in enumerate(zip(frames_l, frames_r)):
+        # Mild contrast boost for dark NOIR frames — YOLO only (replay stays raw)
+        yolo_l = _yolo_light_frame(view_l)
+        yolo_r = _yolo_light_frame(view_r)
         res_l = motion_l.process(view_l)
         res_r = motion_r.process(view_r)
         if i % stride == 0:
-            try:
-                raw_l, raw_r = plane.detect_both(
-                    model, view_l, view_r, conf, ball_classes, imgsz=imgsz,
-                )
-            except Exception:  # noqa: BLE001
-                raw_l, raw_r = last_det_l, last_det_r
-            # Prefer detections that sit on the moving region
-            det_l = _gate_det_by_motion(raw_l, res_l)
-            det_r = _gate_det_by_motion(raw_r, res_r)
-            if raw_l is not None and det_l is None:
-                gated_drop += 1
-            if raw_r is not None and det_r is None:
-                gated_drop += 1
-            # If full-frame YOLO missed / was gated, search inside motion ROIs
-            if det_l is None and is_significant_motion(res_l):
+            det_l = det_r = None
+            # 1) ROI-first when something is moving (cheaper + tracks the mover)
+            if is_significant_motion(res_l):
                 det_l = _detect_in_motion_rois(
-                    model, view_l, res_l, conf, ball_classes, imgsz,
+                    model, yolo_l, res_l, conf, ball_classes, imgsz,
                 )
                 if det_l is not None:
                     roi_hits += 1
-            if det_r is None and is_significant_motion(res_r):
+            if is_significant_motion(res_r):
                 det_r = _detect_in_motion_rois(
-                    model, view_r, res_r, conf, ball_classes, imgsz,
+                    model, yolo_r, res_r, conf, ball_classes, imgsz,
                 )
                 if det_r is not None:
                     roi_hits += 1
+            # 2) Full-frame fallback if ROI missed — still motion-gated
+            if det_l is None or det_r is None:
+                try:
+                    raw_l, raw_r = plane.detect_both(
+                        model, yolo_l, yolo_r, conf, ball_classes, imgsz=imgsz,
+                    )
+                except Exception:  # noqa: BLE001
+                    raw_l = raw_r = None
+                if det_l is None:
+                    gated = _gate_det_by_motion(raw_l, res_l)
+                    if gated is not None:
+                        det_l = gated
+                        full_fallbacks += 1
+                if det_r is None:
+                    gated = _gate_det_by_motion(raw_r, res_r)
+                    if gated is not None:
+                        det_r = gated
+                        full_fallbacks += 1
             last_det_l, last_det_r = det_l, det_r
             time.sleep(0)
             if last_det_l is not None:
@@ -724,7 +753,7 @@ def decide_from_video_files(
         f"{result.message}; offline fps≈{fps:.1f} stride={stride} "
         f"imgsz={imgsz} conf={conf:.2f} "
         f"yolo_hits={n_hits}/{n} (L={hits_l} R={hits_r} both={hits_both}) "
-        f"motion_gate_drop={gated_drop} roi_hits={roi_hits}"
+        f"roi_first={roi_hits} full_fallback={full_fallbacks}"
     )
 
     def _save_bg(res: EventResult = result, clip_fps: float = fps) -> None:

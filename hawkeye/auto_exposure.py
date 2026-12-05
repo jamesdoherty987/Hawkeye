@@ -76,6 +76,47 @@ def force_manual_exposure_mode(cap: cv2.VideoCapture) -> None:
     try_set(cap, cv2.CAP_PROP_AUTO_WB, 1)
 
 
+def prefer_camera_auto_exposure(cap: cv2.VideoCapture) -> str:
+    """
+    Prefer the camera's own auto-exposure (Pi dual USB NOIR).
+
+    Safer than aggressive software tone-map for ball contrast. V4L2 often uses
+    3 = auto; some UVC drivers use 0.75 / 1.0.
+    """
+    for value in (3.0, 0.75, 1.0):
+        if try_set(cap, cv2.CAP_PROP_AUTO_EXPOSURE, value):
+            try_set(cap, cv2.CAP_PROP_AUTO_WB, 1)
+            return f"camera AE on (mode={value:g})"
+    try_set(cap, cv2.CAP_PROP_AUTO_WB, 1)
+    return "camera AE unchanged"
+
+
+def nudge_if_too_dark(
+    cap: cv2.VideoCapture,
+    *,
+    label: str = "cam",
+    target_min: float = 55.0,
+) -> str:
+    """
+    If the first frames are very dark, bump gain one step (still leave AE on).
+
+    Does not apply software tone-map — that crushed ball contrast for YOLO.
+    """
+    ok, frame = read_frame(cap, retries=6)
+    if not ok or frame is None:
+        return f"{label}: no frame for brightness check"
+    bright = frame_brightness(frame)
+    if bright >= target_min:
+        return f"{label}: brightness OK ({bright:.0f})"
+    gain = try_get(cap, cv2.CAP_PROP_GAIN, 0.0)
+    new_gain = float(np.clip(gain + 8.0, GAIN_MIN, GAIN_MAX))
+    try_set(cap, cv2.CAP_PROP_GAIN, new_gain)
+    time.sleep(0.05)
+    ok2, frame2 = read_frame(cap, retries=4)
+    bright2 = frame_brightness(frame2) if ok2 and frame2 is not None else bright
+    return f"{label}: dark ({bright:.0f}) → gain {gain:.0f}→{new_gain:.0f} now {bright2:.0f}"
+
+
 def frame_brightness(
     frame,
     roi_y_frac: tuple[float, float] = ROI_Y_FRAC,

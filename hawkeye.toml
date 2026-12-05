@@ -46,7 +46,7 @@ process_every = 1              # motion every frame while detecting (2 can miss 
 imgsz = 416                    # YOLO size on laptop decide (--from-pi bumps to ≥416)
 buffer_scale = 0.5             # downscale recorded event frames
 pre_roll_s = 1.2               # seconds kept before ball confirm
-lost_s = 0.8                   # both cams miss ball → end REC
+lost_s = 1.5                   # hang after last motion before ending REC (bridges brief gaps)
 confirm_s = 1.4                # motion without ball → back to WATCH
 yolo_conf = 0.18               # 0.30 was missing small/dark balls on NOIR; laptop can afford this
 yolo_stride_check = 3          # CHECK: YOLO every N frames
@@ -63,7 +63,7 @@ min_blob_area = 160.0           # ignore tiny speckles (at motion_scale)
 max_blob_area = 14000.0
 diff_threshold = 40             # higher = less sensitive to IR flicker / brightness pop
 motion_scale = 0.5              # run detector at this image scale
-cooldown_s = 2.0                # ignore motion after empty CHECK / clip
+cooldown_s = 0.6                # short pause after a clip so a continued flight can re-arm
 max_mask_frac = 0.040           # if >4% of frame moves → treat as camera shake
 hit_frames = 2                  # both-cam streak before REC (keep low — fast balls are brief)
 

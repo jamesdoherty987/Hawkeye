@@ -766,6 +766,9 @@ def run_from_pi(
                     elif live_reason == "cooldown":
                         badge = "COOLDOWN"
                         badge_col = ui.MUTED
+                    elif live_reason == "hang":
+                        badge = "REC HANG"
+                        badge_col = ui.WARN
                     elif live_motion_on:
                         badge = "MOTION"
                         badge_col = ui.WARN
@@ -785,7 +788,7 @@ def run_from_pi(
                         badge_col = ui.ACCENT if preview_ok else ui.WARN
                     ui.draw_live_badge(a, badge, badge_col, pulse=pulse)
                     if live_motion_on or live_recording or live_reason in (
-                        "one_cam", "shake", "cooldown",
+                        "one_cam", "shake", "cooldown", "hang",
                     ):
                         ui.draw_live_badge(b, badge, badge_col, pulse=pulse)
                     # Posts overlay whenever Align is locked (both uprights via clicks)

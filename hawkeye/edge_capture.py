@@ -28,6 +28,7 @@ from hawkeye import event_package as pkg
 from hawkeye import stereo_config as cfg
 from hawkeye import stereo_plane_calib as plane
 from hawkeye.settings import apply_settings, get_settings
+from hawkeye.auto_exposure import nudge_if_too_dark, prefer_camera_auto_exposure
 from hawkeye.sky_motion import SkyMotionDetector, is_significant_motion
 
 WINDOW = "Hawkeye Edge (Pi)"
@@ -197,6 +198,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if isinstance(cam_l, int) and isinstance(cam_r, int):
         plane.save_cameras(cam_l, cam_r)
+
+    # Light fix: camera AE on + gentle gain if NOIR frames are crushed dark
+    print(f"  Exposure L: {prefer_camera_auto_exposure(cap_l)}")
+    print(f"  Exposure R: {prefer_camera_auto_exposure(cap_r)}")
+    print(f"  {nudge_if_too_dark(cap_l, label='L')}")
+    print(f"  {nudge_if_too_dark(cap_r, label='R')}")
 
     motion_l = SkyMotionDetector(
         warmup_frames=settings.motion_warmup_frames,
@@ -421,8 +428,16 @@ def main(argv: list[str] | None = None) -> int:
                 motion_hold_until = now + 0.45
             live_motion = bool(detect_armed and (now < motion_hold_until or recording))
             if recording:
-                status_reason = "recording"
-                status_note = "Recording motion clip…"
+                since_motion = now - last_motion_t
+                if since_motion > 0.15 and since_motion < lost_s and not motion:
+                    status_reason = "hang"
+                    status_note = (
+                        f"Recording — hanging {lost_s - since_motion:.1f}s "
+                        f"after last motion (bridging gaps)"
+                    )
+                else:
+                    status_reason = "recording"
+                    status_note = "Recording motion clip…"
             elif motion and detect_armed and now >= cooldown_until:
                 status_reason = "arming"
                 status_note = "Motion confirmed — starting clip"
@@ -484,7 +499,9 @@ def main(argv: list[str] | None = None) -> int:
                             f"echo test > {events_dir}/write_test.txt",
                             file=sys.stderr,
                         )
-            elif live_motion or recording or status_reason in ("one_cam", "shake", "cooldown"):
+            elif live_motion or recording or status_reason in (
+                "one_cam", "shake", "cooldown", "hang",
+            ):
                 # Keep MOTION/REC / reason fresh even between JPEG ticks
                 pkg.write_live_status(
                     events_dir,
@@ -505,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
                 if motion:
                     last_motion_t = now
                 elapsed = now - rec_started
+                # Hang after last motion so a brief detect blink does not split one flight
                 quiet = (now - last_motion_t) >= lost_s
                 if quiet or elapsed >= max_s:
                     n = min(len(rec_l), len(rec_r))
@@ -513,8 +531,8 @@ def main(argv: list[str] | None = None) -> int:
                     rec_l, rec_r = [], []
                     motion_hits = both_hits = one_hits = 0
                     cooldown_until = now + cooldown_s
-                    motion_l.reset()
-                    motion_r.reset()
+                    # Do NOT reset motion detectors here — keeps background warm so a
+                    # continued flight can re-arm quickly after a short cooldown.
                     if n >= 6:
                         with publish_lock:
                             busy = publish_busy
@@ -529,9 +547,10 @@ def main(argv: list[str] | None = None) -> int:
                                 args=(frames_l, frames_r, fps_ema, elapsed),
                                 daemon=True,
                             ).start()
+                            why = "max length" if elapsed >= max_s else f"quiet {lost_s:.1f}s"
                             print(
                                 f"  … Publishing clip in background "
-                                f"({n} frames ≈{elapsed:.1f}s) — LIVE continues"
+                                f"({n} frames ≈{elapsed:.1f}s, {why}) — LIVE continues"
                             )
                     else:
                         print(f"  Discarded short motion ({n} frames)")
