@@ -27,11 +27,6 @@ import numpy as np
 
 from hawkeye import stereo_config as cfg
 from hawkeye import stereo_plane_calib as plane
-from hawkeye.sky_motion import (
-    SkyMotionDetector,
-    box_overlaps_motion,
-    is_significant_motion,
-)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 EVENTS_DIR = PROJECT_ROOT / "exports" / "stereo" / "events"
@@ -521,84 +516,6 @@ def _yolo_light_frame(frame: np.ndarray) -> np.ndarray:
         return frame
 
 
-def _gate_det_by_motion(det, motion, *, min_overlap: float = 0.08):
-    """
-    Keep YOLO only when it overlaps a moving blob.
-
-    Stops still objects (hoop, furniture) from becoming the ball after motion
-    opened the clip.
-    """
-    if det is None:
-        return None
-    if motion is None or not motion.ready:
-        return det
-    if motion.shake or not motion.blobs:
-        return None
-    _cx, _cy, _conf, xyxy = det
-    x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
-    if box_overlaps_motion(x1, y1, x2, y2, motion.blobs) < min_overlap:
-        return None
-    return det
-
-
-def _detect_in_motion_rois(
-    model,
-    frame: np.ndarray,
-    motion,
-    conf: float,
-    ball_classes: list[int] | None,
-    imgsz: int,
-    *,
-    max_rois: int = 3,
-):
-    """YOLO on padded motion blobs — focuses compute on what actually moved."""
-    if motion is None or not motion.blobs:
-        return None
-    h, w = frame.shape[:2]
-    ranked = sorted(motion.blobs, key=lambda b: b.area, reverse=True)
-    best = None
-    best_conf = -1.0
-    for blob in ranked[:max_rois]:
-        pad = max(12, int(math.sqrt(blob.area) * 0.7))
-        x1 = max(0, blob.x1 - pad)
-        y1 = max(0, blob.y1 - pad)
-        x2 = min(w, blob.x2 + pad)
-        y2 = min(h, blob.y2 + pad)
-        if x2 - x1 < 16 or y2 - y1 < 16:
-            continue
-        crop = frame[y1:y2, x1:x2]
-        try:
-            kw: dict = dict(
-                conf=max(0.10, float(conf) * 0.75),
-                imgsz=min(int(imgsz), 320),
-                verbose=False,
-                max_det=1,
-            )
-            if ball_classes:
-                kw["classes"] = ball_classes
-            res = model.predict(crop, **kw)[0]
-        except Exception:  # noqa: BLE001
-            continue
-        if res.boxes is None or len(res.boxes) == 0:
-            continue
-        i = int(res.boxes.conf.argmax())
-        c = float(res.boxes.conf[i])
-        if c < best_conf:
-            continue
-        xyxy = res.boxes.xyxy[i].cpu().numpy().astype(np.float64)
-        xyxy[0] += x1
-        xyxy[2] += x1
-        xyxy[1] += y1
-        xyxy[3] += y1
-        if not plane._plausible_ball_xyxy(xyxy, frame.shape[:2]):
-            continue
-        cx = 0.5 * (xyxy[0] + xyxy[2])
-        cy = 0.5 * (xyxy[1] + xyxy[3])
-        best = (float(cx), float(cy), c, xyxy)
-        best_conf = c
-    return best
-
-
 def decide_from_video_files(
     path_l: Path | str,
     path_r: Path | str,
@@ -615,12 +532,13 @@ def decide_from_video_files(
     yolo_stride: int = 1,
     max_frames: int = 600,
     rotate_deg: int = 0,
+    device: str | None = None,
 ) -> EventResult:
     """
-    Offline / from-Pi path: run YOLO over a synced L/R pair, then decide.
+    Offline / from-Pi path: batched L/R YOLO on the laptop GPU, then decide.
 
-    ROI-first on motion blobs (saves compute, tracks the mover), then
-    motion-gated full-frame fallback. Dark frames get mild CLAHE for YOLO only.
+    One predict per stride (no ROI crop loop) — simpler and faster on CUDA.
+    Dark frames get mild CLAHE for YOLO only; replay frames stay raw.
     """
     path_l = Path(path_l)
     path_r = Path(path_r)
@@ -674,63 +592,20 @@ def decide_from_video_files(
         stride = max(stride, int(math.ceil(n / MAX_YOLO_PASSES)))
     imgsz = max(320, int(imgsz))
     conf = float(conf)
-
-    motion_l = SkyMotionDetector(
-        warmup_frames=8,
-        min_blob_area=80.0,
-        max_blob_area=20000.0,
-        diff_threshold=28,
-        max_mask_frac=0.08,
-    )
-    motion_r = SkyMotionDetector(
-        warmup_frames=8,
-        min_blob_area=80.0,
-        max_blob_area=20000.0,
-        diff_threshold=28,
-        max_mask_frac=0.08,
-    )
+    yolo_device = plane.resolve_yolo_device(device)
 
     hits_l = hits_r = hits_both = 0
-    roi_hits = 0
-    full_fallbacks = 0
     for i, (view_l, view_r) in enumerate(zip(frames_l, frames_r)):
-        # Mild contrast boost for dark NOIR frames — YOLO only (replay stays raw)
-        yolo_l = _yolo_light_frame(view_l)
-        yolo_r = _yolo_light_frame(view_r)
-        res_l = motion_l.process(view_l)
-        res_r = motion_r.process(view_r)
         if i % stride == 0:
-            det_l = det_r = None
-            # 1) ROI-first when something is moving (cheaper + tracks the mover)
-            if is_significant_motion(res_l):
-                det_l = _detect_in_motion_rois(
-                    model, yolo_l, res_l, conf, ball_classes, imgsz,
+            yolo_l = _yolo_light_frame(view_l)
+            yolo_r = _yolo_light_frame(view_r)
+            try:
+                last_det_l, last_det_r = plane.detect_both(
+                    model, yolo_l, yolo_r, conf, ball_classes,
+                    imgsz=imgsz, device=yolo_device,
                 )
-                if det_l is not None:
-                    roi_hits += 1
-            if is_significant_motion(res_r):
-                det_r = _detect_in_motion_rois(
-                    model, yolo_r, res_r, conf, ball_classes, imgsz,
-                )
-                if det_r is not None:
-                    roi_hits += 1
-            # 2) Full-frame fallback if ROI missed.
-            # Offline clips are already motion-triggered — do NOT re-gate YOLO
-            # away (that wiped ball boxes from replay).
-            if det_l is None or det_r is None:
-                try:
-                    raw_l, raw_r = plane.detect_both(
-                        model, yolo_l, yolo_r, conf, ball_classes, imgsz=imgsz,
-                    )
-                except Exception:  # noqa: BLE001
-                    raw_l = raw_r = None
-                if det_l is None and raw_l is not None:
-                    det_l = raw_l
-                    full_fallbacks += 1
-                if det_r is None and raw_r is not None:
-                    det_r = raw_r
-                    full_fallbacks += 1
-            last_det_l, last_det_r = det_l, det_r
+            except Exception:  # noqa: BLE001
+                last_det_l = last_det_r = None
             time.sleep(0)
             if last_det_l is not None:
                 hits_l += 1
@@ -738,7 +613,6 @@ def decide_from_video_files(
                 hits_r += 1
             if last_det_l is not None and last_det_r is not None:
                 hits_both += 1
-        # Between YOLO strides, keep last box only briefly — clear on real misses
         dets.append(FrameDet(det_l=last_det_l, det_r=last_det_r))
 
     result = decide_from_dets(dets, P1, P2, pos_l, pos_r, baseline)
@@ -753,9 +627,8 @@ def decide_from_video_files(
     )
     result.message = (
         f"{result.message}; offline fps≈{fps:.1f} stride={stride} "
-        f"imgsz={imgsz} conf={conf:.2f} "
-        f"yolo_hits={n_hits}/{n} (L={hits_l} R={hits_r} both={hits_both}) "
-        f"roi_first={roi_hits} full_fallback={full_fallbacks}"
+        f"imgsz={imgsz} conf={conf:.2f} device={yolo_device} "
+        f"yolo_hits={n_hits}/{n} (L={hits_l} R={hits_r} both={hits_both})"
     )
 
     def _save_bg(res: EventResult = result, clip_fps: float = fps) -> None:

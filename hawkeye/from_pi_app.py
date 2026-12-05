@@ -33,6 +33,7 @@ from hawkeye.app_common import (
     print_mode_banner,
     event_ball_evidence,
     should_open_instant_replay,
+    bake_replay_planes,
     stamp_replay_planes,
 )
 from hawkeye.qt_shell import HawkeyeShell
@@ -125,11 +126,14 @@ def run_from_pi(
 
     model = None
     ball_classes = None
+    yolo_device = plane.resolve_yolo_device()
 
     def ensure_model():
         nonlocal model, ball_classes
         if model is None:
-            model, ball_classes = plane.load_ball_model(model_path)
+            model, ball_classes = plane.load_ball_model(
+                model_path, device=yolo_device,
+            )
         return model, ball_classes
 
     data = plane.load_plane()
@@ -374,6 +378,7 @@ def run_from_pi(
             conf=conf,
             yolo_stride=1,
             rotate_deg=event_rotate,
+            device=yolo_device,
         )
 
     def _hold_for(result: ev.EventResult) -> float:
@@ -419,23 +424,38 @@ def run_from_pi(
                     f"{copy.short} — Space pause · S slow · Enter close",
                     4.0,
                 )
+            # Bake plane once into clip frames (replay just copies + paints ball)
+            try:
+                fl0 = result.frames_l[0]
+                fr0 = result.frames_r[0]
+                hl, wl = fl0.shape[:2]
+                hr, wr = fr0.shape[:2]
+                _p1, _p2, Po1, Po2, focal_px, focal_r = build_projs(wl, hl, wr, hr)
+                img_w, img_h = wl, hl
+                bake_replay_planes(
+                    result.frames_l, result.frames_r,
+                    Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+                    baseline=baseline, extend_up=extend_up,
+                    snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                )
+                setattr(result, "planes_baked", True)
+            except Exception as exc:  # noqa: BLE001
+                print(f"  ! Replay plane bake failed: {exc}")
+                setattr(result, "planes_baked", False)
             # Open Call immediately with frame 0 (don't wait a loop tick)
             try:
                 fl = result.frames_l[0].copy()
                 fr = result.frames_r[0].copy()
-                hl, wl = fl.shape[:2]
-                hr, wr = fr.shape[:2]
-                _p1, _p2, Po1, Po2, focal_px, focal_r = build_projs(wl, hl, wr, hr)
-                img_w, img_h = wl, hl
-                try:
-                    stamp_replay_planes(
-                        fl, fr,
-                        Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
-                        baseline=baseline, extend_up=extend_up,
-                        snap_l=snap_l, snap_r=snap_r, clicks=clicks,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    print(f"  ! Replay plane stamp failed (showing frames anyway): {exc}")
+                if not getattr(result, "planes_baked", False):
+                    try:
+                        stamp_replay_planes(
+                            fl, fr,
+                            Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+                            baseline=baseline, extend_up=extend_up,
+                            snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"  ! Replay plane stamp failed: {exc}")
                 if result.dets:
                     fd = result.dets[0]
                     ui.paint_ball_det(fl, fd.det_l)
@@ -1131,12 +1151,13 @@ def run_from_pi(
                         wl, hl, wr, hr,
                     )
                     img_w, img_h = wl, hl
-                stamp_replay_planes(
-                    call_l, call_r,
-                    Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
-                    baseline=baseline, extend_up=extend_up,
-                    snap_l=snap_l, snap_r=snap_r, clicks=clicks,
-                )
+                if not getattr(last_event, "planes_baked", False):
+                    stamp_replay_planes(
+                        call_l, call_r,
+                        Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+                        baseline=baseline, extend_up=extend_up,
+                        snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                    )
                 if last_event.dets and replay_idx < len(last_event.dets):
                     fd = last_event.dets[replay_idx]
                     ui.paint_ball_det(call_l, fd.det_l)
@@ -1156,12 +1177,13 @@ def run_from_pi(
                     hl, wl = call_l.shape[:2]
                     hr, wr = call_r.shape[:2]
                     _p1, _p2, Po1, Po2, focal_px, focal_r = build_projs(wl, hl, wr, hr)
-                    stamp_replay_planes(
-                        call_l, call_r,
-                        Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
-                        baseline=baseline, extend_up=extend_up,
-                        snap_l=snap_l, snap_r=snap_r, clicks=clicks,
-                    )
+                    if not getattr(last_event, "planes_baked", False):
+                        stamp_replay_planes(
+                            call_l, call_r,
+                            Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+                            baseline=baseline, extend_up=extend_up,
+                            snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                        )
                     if last_event.dets:
                         fd = last_event.dets[-1]
                         ui.paint_ball_det(call_l, fd.det_l)

@@ -324,7 +324,7 @@ def should_open_instant_replay(result) -> bool:
 
 # Rebuilt only when clip size / align changes — stamping every replay frame
 # used to rebuild the full plane and made Call play at ~1 fps.
-_REPLAY_OV_CACHE: dict = {"key": None, "l": None, "r": None, "ver": 2}
+_REPLAY_OV_CACHE: dict = {"key": None, "l": None, "r": None, "ver": 3}
 
 
 def stamp_replay_planes(
@@ -411,3 +411,28 @@ def stamp_replay_planes(
         plane.stamp_plane_overlay(img_r, _REPLAY_OV_CACHE["r"], soft=False)
     except Exception as exc:  # noqa: BLE001
         print(f"  ! Replay plane stamp skipped: {exc}")
+
+
+def bake_replay_planes(
+    frames_l: list,
+    frames_r: list,
+    *,
+    Po1: np.ndarray,
+    Po2: np.ndarray,
+    pos_ol: np.ndarray,
+    pos_or: np.ndarray,
+    baseline: float,
+    extend_up: float,
+    snap_l: np.ndarray | None,
+    snap_r: np.ndarray | None,
+    clicks: plane.ClickState,
+) -> None:
+    """Stamp plane onto every clip frame once — replay then skips per-tick draw."""
+    n = min(len(frames_l), len(frames_r))
+    for i in range(n):
+        stamp_replay_planes(
+            frames_l[i], frames_r[i],
+            Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+            baseline=baseline, extend_up=extend_up,
+            snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+        )

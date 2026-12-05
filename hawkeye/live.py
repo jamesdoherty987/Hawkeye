@@ -281,7 +281,12 @@ def run_yolo_pair(
     enable_crop: bool,
 ) -> tuple:
     """YOLO + fusion — only call from CHECK / REC."""
-    kw: dict = dict(conf=conf, imgsz=int(imgsz), verbose=False, iou=0.5)
+    dev = plane.resolve_yolo_device()
+    kw: dict = dict(
+        conf=conf, imgsz=int(imgsz), verbose=False, iou=0.5, device=dev,
+    )
+    if dev not in ("cpu", "mps"):
+        kw["half"] = True
     if classes:
         kw["classes"] = classes
     results = model.predict([view_l, view_r], **kw)
@@ -516,7 +521,8 @@ def main() -> int:
             print(f"  ✓ Live preview readable from {events_dir}")
         print(
             f"  From-Pi YOLO  imgsz={yolo_imgsz}  conf={from_pi_conf:.2f}  "
-            f"(laptop decide; Pi only records motion)"
+            f"device={plane.resolve_yolo_device()}  "
+            f"(laptop GPU decide; Pi only records motion)"
         )
         return run_from_pi(
             events_dir=events_dir,

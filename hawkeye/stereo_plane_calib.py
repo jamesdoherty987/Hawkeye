@@ -112,7 +112,7 @@ SEARCH_STRIDE = 3             # hunting after motion, before a 3D track exists
 NEAR_STRIDE = 1               # at the posts: keep every frame for score calls
 ARM_AFTER_MOTION = 12         # keep detector hot this many frames after motion
 STALE_DET_FRAMES = 18         # drop held boxes if YOLO hasn't run this long
-YOLO_DEVICE = "cpu"           # Pi has no CUDA; PCs can pass --device 0
+YOLO_DEVICE = "auto"          # laptop: cuda/mps; Pi/edge: falls back to cpu
 
 # Dual UVC cams (e.g. Arducam OV9281) need MJPEG at modest res or V4L2 times out.
 DEFAULT_CAM_W, DEFAULT_CAM_H = 640, 480
@@ -1275,17 +1275,18 @@ def draw_mouth_sheet_2d(
     pin2_uv: tuple[tuple[float, float], tuple[float, float]],
     *,
     bar_thick: int = 2,
-    rungs: int = 10,
+    rungs: int = 8,
     vp: tuple[float, float] | None = None,
     blend: float = 0.22,
 ) -> None:
     """
-    Draw the goal mouth in IMAGE space between two click-pinned uprights.
+    Fill the mouth triangle formed by the two yellow posts, and everything
+    under it (same wedge continued to the far frame edge).
 
-    Fills *every row* between the two infinite post lines (not a chord that
-    cuts off where the yellow posts hit the frame edge).
+    Geometry: apex = vanishing point (or sky-side meet), base = where the two
+    post lines leave the frame on the ground side → one filled triangle.
     """
-    _ = (bar_thick, blend)  # no orange bar
+    _ = (bar_thick, blend)
     h, w = img.shape[:2]
     b0 = np.array([float(pin_uv[0][0]), float(pin_uv[0][1])], dtype=np.float64)
     t0 = np.array([float(pin_uv[1][0]), float(pin_uv[1][1])], dtype=np.float64)
@@ -1293,60 +1294,57 @@ def draw_mouth_sheet_2d(
     t1 = np.array([float(pin2_uv[1][0]), float(pin2_uv[1][1])], dtype=np.float64)
     d0 = t0 - b0
     d1 = t1 - b1
-    n0 = float(np.linalg.norm(d0))
-    n1 = float(np.linalg.norm(d1))
-    if n0 < 1.0 or n1 < 1.0:
+    if float(np.linalg.norm(d0)) < 1.0 or float(np.linalg.norm(d1)) < 1.0:
         return
-    u0 = d0 / n0
-    u1 = d1 / n1
 
     def _pt(a: np.ndarray) -> tuple[int, int]:
         return int(round(float(a[0]))), int(round(float(a[1])))
 
-    def _x_at_y(b: np.ndarray, u: np.ndarray, y: float) -> float | None:
-        if abs(float(u[1])) < 1e-6:
-            return float(b[0]) if abs(y - float(b[1])) < 1.0 else None
-        t = (y - float(b[1])) / float(u[1])
-        return float(b[0] + t * float(u[0]))
+    def _border_past(origin: np.ndarray, through: np.ndarray) -> np.ndarray:
+        """From origin through `through`, continue to the image border."""
+        d = through - origin
+        n = float(np.linalg.norm(d))
+        if n < 1e-6:
+            return through.copy()
+        u = d / n
+        far = through + u * (max(float(h), float(w)) * 40.0)
+        clipped = _clip_segment_to_image(
+            (float(through[0]), float(through[1])),
+            (float(far[0]), float(far[1])),
+            w, h,
+        )
+        if clipped is None:
+            return through.copy()
+        return np.array([float(clipped[1][0]), float(clipped[1][1])], dtype=np.float64)
 
-    # Sky limit: stop near VP when known (don't paint past the mouth apex)
-    y_lo, y_hi = 0.0, float(h - 1)
+    # Apex of the yellow-post triangle
     if vp is not None:
-        vy = float(vp[1])
-        if 0.0 <= vy < float(h):
-            # Posts go toward smaller y when looking up — clamp that side at VP
-            if float(u0[1]) < 0 or float(u1[1]) < 0:
-                y_lo = max(y_lo, vy)
-            else:
-                y_hi = min(y_hi, vy)
-
-    # Row fill = true "between the posts" across the whole frame
-    for yi in range(int(y_lo), int(y_hi) + 1):
-        x0 = _x_at_y(b0, u0, float(yi))
-        x1 = _x_at_y(b1, u1, float(yi))
-        if x0 is None or x1 is None:
-            continue
-        xa, xb = sorted((x0, x1))
-        xa = max(0, int(math.floor(xa)))
-        xb = min(w - 1, int(math.ceil(xb)))
-        if xb <= xa:
-            continue
-        img[yi, xa:xb + 1] = COL_MOUTH_FILL
-
-    # Light rungs between the posts (sample along sky direction)
-    span = max(float(h), float(w), n0, n1) * 30.0
-    g0 = b0 - span * u0
-    g1 = b1 - span * u1
-    if vp is not None:
-        s0 = s1 = np.array([float(vp[0]), float(vp[1])], dtype=np.float64)
+        apex = np.array([float(vp[0]), float(vp[1])], dtype=np.float64)
     else:
-        s0 = b0 + span * u0
-        s1 = b1 + span * u1
-    n = max(4, int(rungs))
+        hit = _line_intersect(
+            (int(b0[0]), int(b0[1])), (int(t0[0]), int(t0[1])),
+            (int(b1[0]), int(b1[1])), (int(t1[0]), int(t1[1])),
+        )
+        apex = (
+            np.array([float(hit[0]), float(hit[1])], dtype=np.float64)
+            if hit is not None
+            else (t0 + t1) * 0.5
+        )
+
+    # Ground corners: past the bar clicks, away from the apex, to the frame edge
+    g0 = _border_past(apex, b0)
+    g1 = _border_past(apex, b1)
+
+    # One triangle = mouth + everything under the bar between the posts
+    poly = np.array([_pt(apex), _pt(g0), _pt(g1)], dtype=np.int32)
+    cv2.fillConvexPoly(img, poly, COL_MOUTH_FILL, cv2.LINE_AA)
+
+    # Light rungs across the wedge
+    n = max(3, int(rungs))
     for i in range(1, n + 1):
         f = i / float(n)
-        p0 = g0 + f * (s0 - g0)
-        p1 = g1 + f * (s1 - g1)
+        p0 = apex + f * (g0 - apex)
+        p1 = apex + f * (g1 - apex)
         if float(np.linalg.norm(p0 - p1)) < 2.0:
             continue
         clipped = _clip_segment_to_image(
@@ -1469,8 +1467,21 @@ def draw_goal_plane(
             COL_BAR, thick, n_seg=seg, affine=affine,
         )
 
-    # Always draw click pins when present (even if both map to the same ±half —
-    # otherwise only one yellow upright appears after load / lock).
+    # Replay mouth fill UNDER the yellow posts (draw fill first).
+    if (
+        not posts_only
+        and pin_uv is not None
+        and pin2_uv is not None
+    ):
+        draw_mouth_sheet_2d(
+            img, pin_uv, pin2_uv,
+            bar_thick=thick,
+            rungs=6 if compact else 8,
+            vp=pin_vp,
+            blend=0.22,
+        )
+
+    # Yellow uprights on top of the fill
     pinned_x: list[float] = []
     if pin_uv is not None:
         draw_post_ray(
@@ -1489,7 +1500,6 @@ def draw_goal_plane(
         for px_pin in pinned_x:
             if abs(float(px) - px_pin) < 1e-6:
                 return  # already drawn through clicks
-        # Infinite upright: long world ray → perspective vanishing point in image
         draw_line_world(
             img, P,
             np.array([px, POST_RAY_Y_LO, 0.0]),
@@ -1500,21 +1510,8 @@ def draw_goal_plane(
     _draw_post(-half)
     _draw_post(+half)
 
-    # LIVE (posts_only): yellow uprights + orange bar only — no green.
-    # Rebuilding a mouth/grid every UI tick made LIVE feel like 1–2 fps.
-    if posts_only:
-        return
-
-    # Replay/analyze: image-space mouth to the VP. Skip world Z=0 grid when
-    # pins exist — that grid collapses to a stray green line when looking up.
-    if pin_uv is not None and pin2_uv is not None:
-        draw_mouth_sheet_2d(
-            img, pin_uv, pin2_uv,
-            bar_thick=thick,
-            rungs=8 if compact else 10,
-            vp=pin_vp,
-            blend=0.22,
-        )
+    # LIVE: yellow only. Replay with pins: mouth already drawn — done.
+    if posts_only or (pin_uv is not None and pin2_uv is not None):
         return
 
     if compact:
@@ -1917,17 +1914,52 @@ def default_ball_model() -> str:
     return str(custom) if custom.exists() else COCO_MODEL
 
 
-def load_ball_model(model_str: str) -> tuple[YOLO, list[int] | None]:
+def resolve_yolo_device(preferred: str | None = None) -> str:
+    """
+    Pick inference device. Laptop --from-pi should land on CUDA/MPS;
+    Pi edge never loads YOLO. Explicit preferred wins over auto.
+    """
+    want = (preferred if preferred is not None else YOLO_DEVICE) or "auto"
+    want = str(want).strip().lower()
+    if want not in ("", "auto"):
+        return want
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return "0"
+        mps = getattr(torch.backends, "mps", None)
+        if mps is not None and mps.is_available():
+            return "mps"
+    except Exception:
+        pass
+    return "cpu"
+
+
+def load_ball_model(
+    model_str: str,
+    *,
+    device: str | None = None,
+) -> tuple[YOLO, list[int] | None]:
     path = Path(model_str)
     if not path.is_absolute():
         full = PROJECT_ROOT / path
         if full.exists():
             path = full
     is_coco = path.name == COCO_MODEL
-    print(f"Loading {'COCO sports-ball' if is_coco else 'custom'} model: {path}")
+    dev = resolve_yolo_device(device)
+    print(
+        f"Loading {'COCO sports-ball' if is_coco else 'custom'} model: {path}  "
+        f"(device={dev})"
+    )
     model = YOLO(str(path))
     try:
         model.fuse()
+    except Exception:
+        pass
+    # Warm the chosen device once so first clip isn't a cold CUDA start
+    try:
+        torch_dev = f"cuda:{dev}" if str(dev).isdigit() else dev
+        model.to(torch_dev)
     except Exception:
         pass
     return model, ([SPORTS_BALL_CLASS] if is_coco else None)
@@ -1964,15 +1996,18 @@ def detect_both(
     conf: float,
     classes: list[int] | None,
     imgsz: int = IMAGE_SIZE,
-    device: str = YOLO_DEVICE,
+    device: str | None = None,
 ):
+    dev = resolve_yolo_device(device)
     kw: dict = dict(
         conf=conf,
         imgsz=int(imgsz),
         verbose=False,
-        device=device,
+        device=dev,
         max_det=3,
     )
+    if dev not in ("cpu", "mps"):
+        kw["half"] = True  # FP16 on CUDA — big win on laptop GPU
     if classes:
         kw["classes"] = classes
     results = model.predict([frame_l, frame_r], **kw)
