@@ -452,22 +452,25 @@ def main(argv: list[str] | None = None) -> int:
             now = time.time()
             dt = max(1e-3, now - t_prev)
             t_prev = now
-            # Loop Hz ≠ camera Hz. Use unique-frame seq so clips aren't 2000 dupes.
+            # Loop Hz ≠ camera Hz. Store at most ~25 fps of unique frames.
             seq_l = reader_l.frame_seq()
             seq_r = reader_r.frame_seq()
             new_l = seq_l != last_cam_seq_l
             new_r = seq_r != last_cam_seq_r
-            new_cam = new_l or new_r
+            min_frame_gap = 1.0 / 25.0
+            new_cam = (new_l or new_r) and (now - last_new_frame_t) >= min_frame_gap
+            if new_l:
+                last_cam_seq_l = seq_l
+            if new_r:
+                last_cam_seq_r = seq_r
             if new_cam:
-                last_cam_seq_l, last_cam_seq_r = seq_l, seq_r
-                cam_dt = max(1e-3, now - last_new_frame_t)
+                cam_dt = max(min_frame_gap, now - last_new_frame_t)
                 last_new_frame_t = now
                 cam_fps_ema = float(
-                    np.clip(0.9 * cam_fps_ema + 0.1 * (1.0 / cam_dt), 8.0, 40.0)
+                    np.clip(0.9 * cam_fps_ema + 0.1 * (1.0 / cam_dt), 12.0, 30.0)
                 )
-            # Writer / preroll sized from real camera rate (not UI loop rate)
             fps_ema = cam_fps_ema
-            preroll_n = max(8, min(120, int(pre_roll_s * max(cam_fps_ema, 10.0))))
+            preroll_n = max(8, min(90, int(pre_roll_s * max(cam_fps_ema, 15.0))))
             if preroll_l.maxlen != preroll_n:
                 preroll_l = deque(preroll_l, maxlen=preroll_n)
                 preroll_r = deque(preroll_r, maxlen=preroll_n)

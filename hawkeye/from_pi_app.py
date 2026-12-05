@@ -638,12 +638,22 @@ def run_from_pi(
                     mode = Mode.PLAY
                     phase = FromPiPhase.WAIT
                     shell.show_main()
-                    accept_clips_after = time.time()
-                    live_grace_until = accept_clips_after + 1.0
+                    # Keep clips from the last 3 minutes so a shot just before
+                    # Enter is still decided/replayed (was skipping them cold).
+                    accept_clips_after = time.time() - 180.0
+                    live_grace_until = time.time() + 0.5
                     skipped = pkg.skip_ready_before(events_dir, accept_clips_after)
                     if skipped:
                         print(
                             f"  Skipped {skipped} older clip(s) from before this session"
+                        )
+                    pending = pkg.count_ready(
+                        events_dir, min_mtime=accept_clips_after,
+                    )
+                    if pending:
+                        print(
+                            f"  {pending} clip(s) waiting — press D to analyze "
+                            f"(or they start once Detect is on)"
                         )
                     if aligned:
                         _flash(
@@ -738,13 +748,27 @@ def run_from_pi(
 
                 def _worker(pkg_local: pkg.EventPackage = pkg_ref) -> None:
                     try:
+                        t0 = time.time()
                         process_outcome["result"] = process_package(pkg_local)
+                        print(
+                            f"  · YOLO done in {time.time() - t0:.1f}s  "
+                            f"{pkg_local.event_id}"
+                        )
                     except Exception as exc:  # noqa: BLE001
                         process_outcome["error"] = exc
                     finally:
                         process_outcome["done"] = True
 
                 threading.Thread(target=_worker, daemon=True).start()
+                # Open Call immediately so "Analyzing…" is visible (not frozen LIVE)
+                if shell is not None:
+                    shell.show_call(
+                        "ANALYZING",
+                        "YOLO on this laptop — replay opens when done",
+                        color=ui.WARN,
+                        replay=False,
+                        queue_waiting=queue_waiting,
+                    )
 
             if (
                 phase == FromPiPhase.PROCESS
@@ -1599,12 +1623,17 @@ def run_from_pi(
                 detect_armed = not detect_armed
                 pkg.set_detect_armed(events_dir, detect_armed)
                 if detect_armed:
-                    accept_clips_after = time.time()
-                    live_grace_until = accept_clips_after + 0.4
-                    skipped = pkg.skip_ready_before(events_dir, accept_clips_after)
+                    # Do NOT bump accept_clips_after / skip here — that was
+                    # throwing away READY clips waiting to be replayed.
+                    live_grace_until = time.time() + 0.2
+                    last_poll_t = 0.0  # claim any waiting clip on next tick
+                    pending = pkg.count_ready(
+                        events_dir, min_mtime=accept_clips_after or None,
+                    )
                     msg = "Watching for shots - Pi will record motion, laptop decides"
-                    if skipped:
-                        msg = f"Watching for shots - skipped {skipped} old clip(s)"
+                    if pending:
+                        msg = f"Detect ON — {pending} clip(s) waiting, opening next"
+                        print(f"  ◆ {pending} READY clip(s) — claiming now")
                     _flash(msg, 3.0)
                     print(f"  -> {msg}  ({pkg.DETECT_ON_NAME} on share)")
                 else:
