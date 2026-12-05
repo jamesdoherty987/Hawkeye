@@ -1376,19 +1376,19 @@ class ClickState:
         print("  Cleared all click marks")
 
     def undo_far(self) -> str | None:
-        """Undo last Align click in wizard order (near R→L, then far R→L)."""
+        """Undo last Align click (reverse of L far→near, then R far→near)."""
         if self.near_r:
             self.near_r.pop()
             print("  Undo RIGHT near-post click")
+            return "R"
+        if self.far_r:
+            self.far_r.pop()
+            print("  Undo RIGHT far-post click")
             return "R"
         if self.near_l:
             self.near_l.pop()
             print("  Undo LEFT near-post click")
             return "L"
-        if self.far_r:
-            self.far_r.pop()
-            print("  Undo RIGHT far-post click")
-            return "R"
         if self.far_l:
             self.far_l.pop()
             print("  Undo LEFT far-post click")

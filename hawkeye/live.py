@@ -1531,18 +1531,20 @@ def main() -> int:
                                     try_lock_plane_from_clicks()
                                 elif (
                                     len(clicks.far_l) >= 2
-                                    and len(clicks.far_r) >= 2
-                                    and len(clicks.near_l) == 0
-                                    and clicks.mode == "far"
+                                    and len(clicks.near_l) >= 2
+                                    and len(clicks.far_r) == 0
                                     and n >= 2
-                                    and side == "R"
+                                    and side == "L"
+                                    and clicks.mode == "near"
                                 ):
                                     _flash(
-                                        "FAR done — now NEAR post at the TOP of the LEFT frame",
+                                        "LEFT done (far + near) — now RIGHT far post BOTTOM",
                                         3.5,
                                     )
-                                elif n >= 2 and clicks.mode == "near" and side == "L":
-                                    _flash("Left NEAR done — now RIGHT near post (top of frame)", 2.5)
+                                elif n >= 2 and clicks.mode == "far" and side == "L":
+                                    _flash("Far done — now NEAR post at the TOP of this frame", 2.5)
+                                elif n >= 2 and clicks.mode == "far" and side == "R":
+                                    _flash("Far done — now NEAR post at the TOP of this frame", 2.5)
                         drag_last.pop(side, None)
 
             shell.render()

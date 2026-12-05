@@ -427,8 +427,8 @@ class MainWindow(QMainWindow):
             if ready
             else [
                 "1. Start — live view, then mark both posts",
-                "2. FAR post: LEFT then RIGHT (BOTTOM, TOP)",
-                "3. NEAR post: LEFT then RIGHT (BOTTOM, TOP)",
+                "2. LEFT: far BOTTOM→TOP, then near BOTTOM→TOP",
+                "3. RIGHT: far BOTTOM→TOP, then near BOTTOM→TOP",
                 "4. Plane locks from your marks — Enter when yellow looks right",
             ]
         )
@@ -1002,7 +1002,12 @@ class HawkeyeShell:
                     dots.append("◉")
                 else:
                     dots.append("○")
-            phase_tag = "FAR" if step < 4 and not ready else ("NEAR" if not ready else "READY")
+            if ready:
+                phase_tag = "READY"
+            elif step < 4:
+                phase_tag = "LEFT"
+            else:
+                phase_tag = "RIGHT"
             w.align_steps.setText(
                 "  ".join(dots)
                 + (

@@ -341,21 +341,20 @@ def draw_start_screen(
     # Left: what happens next
     mode_txt = info.mode_label or ("Offline video" if info.video_mode else "Live cameras")
     next_title = "READY TO WATCH" if info.plane_ready else "NEXT: LINE UP THE POSTS"
-    next_body = (
-        [
+    if info.plane_ready:
+        next_body = [
             "1. Enter = live dual camera view",
             "2. D = start watching for shots (detect)",
             "3. A = re-line posts if yellow looks off",
             "4. Q = quit",
         ]
-        if info.plane_ready
-        else [
+    else:
+        next_body = [
             "1. Enter = live view, then mark both posts",
-            "2. FAR post: LEFT then RIGHT (BOTTOM, TOP)",
-            "3. NEAR post: LEFT then RIGHT (BOTTOM, TOP)",
-            "4. Yellow plane locks · Enter when it looks right",
+            "2. LEFT: far BOTTOM then TOP, then near BOTTOM then TOP",
+            "3. RIGHT: far BOTTOM then TOP, then near BOTTOM then TOP",
+            "4. Yellow plane locks - Enter when it looks right",
         ]
-    )
     card_h = 52 + 28 + len(next_body) * 26 + 20
     _fill_round(img, left_x, top_y, left_x + col_w, top_y + card_h, BG_ELEV, 14, 0.94)
     cv2.rectangle(
@@ -605,70 +604,78 @@ def get_calib_step(
     """
     Both-post Align wizard (8 clicks) then READY.
 
+    Per camera, then the other camera:
+      1–2  LEFT  far  BOTTOM → TOP
+      3–4  LEFT  near BOTTOM → TOP
+      5–6  RIGHT far  BOTTOM → TOP
+      7–8  RIGHT near BOTTOM → TOP
+
     plane_ready: when set, overrides snap_l/snap_r for the done state.
-    Legacy callers can omit near_* / plane_ready (near defaults 0).
     """
     ready = (
         bool(plane_ready)
         if plane_ready is not None
         else bool(snap_l and snap_r and far_l >= 2 and far_r >= 2 and near_l >= 2 and near_r >= 2)
     )
+    # —— LEFT camera: far then near ——
     if far_l < 1:
         return CalibStep(
             0, "L", "BOTTOM",
-            "FAR · LEFT — click BOTTOM of the far post",
-            "Across the goal mouth",
+            "LEFT · 1/4 — FAR post BOTTOM",
+            "Across the mouth — lower on the screen",
             False, "far",
         )
     if far_l < 2:
         return CalibStep(
             1, "L", "TOP",
-            "FAR · LEFT — click TOP of the same post",
-            "Highest visible point on that upright",
-            False, "far",
-        )
-    if far_r < 1:
-        return CalibStep(
-            2, "R", "BOTTOM",
-            "FAR · RIGHT — click BOTTOM of the same far post",
-            "Same physical post as on the left",
-            False, "far",
-        )
-    if far_r < 2:
-        return CalibStep(
-            3, "R", "TOP",
-            "FAR · RIGHT — click TOP of that post",
-            "Far post rises from the BOTTOM of the frame upward",
+            "LEFT · 2/4 — FAR post TOP",
+            "Same far upright — higher on the screen",
             False, "far",
         )
     if near_l < 1:
         return CalibStep(
-            4, "L", "BOTTOM",
-            "NEAR · LEFT — click toward the BAR on the near post",
-            "Near post is at the TOP of the frame — click the end nearer the crossbar first",
+            2, "L", "BOTTOM",
+            "LEFT · 3/4 — NEAR post (bar end)",
+            "Near post at TOP of frame — click toward the crossbar",
             False, "near",
         )
     if near_l < 2:
         return CalibStep(
-            5, "L", "TOP",
-            "NEAR · LEFT — click toward the SKY on the near post",
-            "Second mark near the top edge of the image (same upright)",
+            3, "L", "TOP",
+            "LEFT · 4/4 — NEAR post (sky end)",
+            "Same near upright — toward the top edge of the image",
             False, "near",
+        )
+    # —— RIGHT camera: far then near ——
+    if far_r < 1:
+        return CalibStep(
+            4, "R", "BOTTOM",
+            "RIGHT · 1/4 — FAR post BOTTOM",
+            "Same far post as on the left — lower on the screen",
+            False, "far",
+        )
+    if far_r < 2:
+        return CalibStep(
+            5, "R", "TOP",
+            "RIGHT · 2/4 — FAR post TOP",
+            "Same far upright — higher on the screen",
+            False, "far",
         )
     if near_r < 1:
         return CalibStep(
             6, "R", "BOTTOM",
-            "NEAR · RIGHT — click toward the BAR on the near post",
-            "Near post at TOP of frame — end nearer the crossbar",
+            "RIGHT · 3/4 — NEAR post (bar end)",
+            "Near post at TOP of frame — click toward the crossbar",
             False, "near",
         )
     if near_r < 2:
         return CalibStep(
             7, "R", "TOP",
-            "NEAR · RIGHT — click toward the SKY on the near post",
+            "RIGHT · 4/4 — NEAR post (sky end)",
             "Last mark — then the plane locks from both posts",
             False, "near",
         )
+    # All eight clicks present
     if ready:
         return CalibStep(
             8, "", "",
@@ -677,10 +684,10 @@ def get_calib_step(
             True, "",
         )
     return CalibStep(
-        7, "R", "TOP",
-        "NEAR · RIGHT — click TOP to finish",
-        "Need TOP on the RIGHT near post",
-        False, "near",
+        8, "", "",
+        "All posts marked — locking plane…",
+        "Hold on — computing baseline from your clicks",
+        False, "",
     )
 
 
@@ -703,13 +710,14 @@ def draw_align_progress(
         far_l, far_r, snap_l, snap_r,
         near_l=near_l, near_r=near_r, plane_ready=plane_ready,
     )
+    # Order matches wizard: L far×2, L near×2, R far×2, R near×2
     done_flags = [
         far_l >= 1,
         far_l >= 2,
-        far_r >= 1,
-        far_r >= 2,
         near_l >= 1,
         near_l >= 2,
+        far_r >= 1,
+        far_r >= 2,
         near_r >= 1,
         near_r >= 2 or bool(step.done),
     ]
