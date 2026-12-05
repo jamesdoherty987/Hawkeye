@@ -42,16 +42,24 @@ def _write_pair_mp4(
         raise RuntimeError("no frames to write")
     h, w = frames_l[0].shape[:2]
     hr, wr = frames_r[0].shape[:2]
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    wl = cv2.VideoWriter(str(path_l), fourcc, max(fps, 8.0), (w, h))
-    wr_w = cv2.VideoWriter(str(path_r), fourcc, max(fps, 8.0), (wr, hr))
-    if not wl.isOpened() or not wr_w.isOpened():
-        wl.release()
-        wr_w.release()
+    # MPEG-4 rejects wild timebases (fps_ema can spike on tiny dt).
+    write_fps = float(np.clip(round(float(fps) or 25.0), 8, 60))
+
+    def _open(path: Path, size: tuple[int, int]) -> cv2.VideoWriter:
+        for tag in ("mp4v", "MJPG", "XVID"):
+            # Keep .mp4 paths; try alternate fourcc if mp4v rejects the timebase.
+            fourcc = cv2.VideoWriter_fourcc(*tag)
+            vw = cv2.VideoWriter(str(path), fourcc, write_fps, size)
+            if vw.isOpened():
+                return vw
+            vw.release()
         raise RuntimeError(
-            f"VideoWriter failed for {path_l.name}/{path_r.name} "
-            "(try another codec / disk path)"
+            f"VideoWriter failed for {path.name} @ {write_fps:.0f} fps "
+            f"{size[0]}x{size[1]}"
         )
+
+    wl = _open(path_l, (w, h))
+    wr_w = _open(path_r, (wr, hr))
     try:
         for fl, fr in zip(frames_l, frames_r):
             if fl.shape[0] != h or fl.shape[1] != w:
@@ -439,7 +447,9 @@ def main(argv: list[str] | None = None) -> int:
             now = time.time()
             dt = max(1e-3, now - t_prev)
             t_prev = now
-            fps_ema = 0.9 * fps_ema + 0.1 * (1.0 / dt)
+            # Clamp — tiny dt spikes make MPEG-4 VideoWriter reject the clip
+            inst_fps = 1.0 / max(dt, 1.0 / 120.0)
+            fps_ema = float(np.clip(0.9 * fps_ema + 0.1 * inst_fps, 8.0, 60.0))
             preroll_n = max(8, int(pre_roll_s * max(fps_ema, 10.0)))
             if preroll_l.maxlen != preroll_n:
                 preroll_l = deque(preroll_l, maxlen=preroll_n)
