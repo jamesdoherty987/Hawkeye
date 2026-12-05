@@ -1694,7 +1694,20 @@ def main() -> int:
 
             shell.render()
             key = shell.poll_key()
-            if key in (ord("q"), ord("Q"), 27):
+            if key in (255, -1):
+                key = -1
+            # Close replay/result before Esc-to-quit
+            if (
+                key in (10, 13, 27, ord("p"), ord("P"))
+                and mode in (Mode.REPLAY, Mode.RESULT)
+            ):
+                enter_watch()
+                _flash("Replay closed — watching", 1.2)
+                print("  → WATCH (closed replay)")
+                key = -1
+            if key in (ord("q"), ord("Q")):
+                break
+            if key == 27:
                 break
 
             if key in (ord("h"), ord("H")):
@@ -1760,7 +1773,11 @@ def main() -> int:
                     enter_watch()
                     _flash("Left Align (plane not locked) — A to re-line", 2.5)
                     print("  → WATCH (left ALIGN without lock)")
-                elif mode in (Mode.RESULT, Mode.REPLAY, Mode.ALIGN, Mode.PLAY):
+                elif mode == Mode.ALIGN:
+                    show_help = False
+                    enter_watch()
+                    print("  → WATCH")
+                elif mode == Mode.PLAY and key != 27:
                     show_help = False
                     enter_watch()
                     print("  → WATCH")

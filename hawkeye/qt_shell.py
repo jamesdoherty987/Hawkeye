@@ -305,8 +305,19 @@ class CallWindow(QWidget):
         layout.addWidget(self.image, 1)
         layout.addLayout(row)
 
-        self.btn_close.clicked.connect(lambda: self.key_pressed.emit(13))
+        self.btn_close.clicked.connect(self._request_close)
         self.btn_replay.clicked.connect(lambda: self.key_pressed.emit(ord("i")))
+
+    def _request_close(self) -> None:
+        """Enter / Close button — always forward to the app loop."""
+        self.key_pressed.emit(13)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        # Window X must close the replay in-app, not just hide the Qt window
+        # (otherwise the next frame's show_call() pops Call open again).
+        if self.isVisible():
+            self.key_pressed.emit(13)
+        event.accept()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -317,7 +328,7 @@ class CallWindow(QWidget):
         key = event.key()
         text = event.text()
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            self.key_pressed.emit(13)
+            self._request_close()
         elif key == Qt.Key.Key_Escape:
             self.key_pressed.emit(27)
         elif text and len(text) == 1 and text.isprintable():
@@ -332,11 +343,13 @@ class CallWindow(QWidget):
             self.title.setStyleSheet(f"color: {color}; font-size: 26px; font-weight: 700;")
         else:
             self.title.setStyleSheet("font-size: 26px; font-weight: 700; color: #f0aa50;")
-        if not self.isVisible():
+        first_show = not self.isVisible()
+        if first_show:
             self.show()
-        self.raise_()
-        self.activateWindow()
-        self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+            self.raise_()
+            self.activateWindow()
+            self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+        # Do not activate/focus every frame — that steals clicks from Close.
 
     def set_frame(self, bgr: np.ndarray | None) -> None:
         if bgr is None or bgr.size == 0:

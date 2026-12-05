@@ -1199,10 +1199,15 @@ def run_from_pi(
                 align_step = int(calib_hud.index)
                 clicks.mode = calib_hud.post or clicks.mode or "far"
             shell.set_cameras(disp_l, disp_r)
+            shell_mode = (
+                "ALIGN" if mode == Mode.ALIGN
+                else ("REPLAY" if mode == Mode.REPLAY
+                      else ("RESULT" if mode == Mode.RESULT else "LIVE"))
+            )
             shell.set_state(
                 primary=primary,
                 keys=keys,
-                mode=("ALIGN" if mode == Mode.ALIGN else "LIVE"),
+                mode=shell_mode,
                 phase=phase_chip,
                 aligned=aligned,
                 fps=preview_hz if preview_hz > 0.05 else fps_ema,
@@ -1221,7 +1226,9 @@ def run_from_pi(
                     else (f"preview {preview_hz:.1f}Hz" if preview_ok else "no preview")
                 ),
             )
-            if call_canvas is not None:
+            if call_canvas is not None and phase in (
+                FromPiPhase.PROCESS, FromPiPhase.REPLAY, FromPiPhase.RESULT,
+            ):
                 shell.set_call_frame(call_canvas)
                 call_col = None
                 if last_event is not None and phase in (
@@ -1234,7 +1241,7 @@ def run_from_pi(
                     color=call_col,
                 )
                 call_window_open = True
-            elif call_window_open and phase == FromPiPhase.WAIT:
+            elif call_window_open:
                 close_call_window()
 
             mouse_events = shell.poll_mouse()
@@ -1305,10 +1312,15 @@ def run_from_pi(
 
             shell.render()
             key = shell.poll_key()
+            if key in (255, -1):
+                key = -1
             if key in (ord("q"), ord("Q")):
                 break
-            # Esc closes replay/result/align first — does not quit the app
-            if key == 27 and mode in (Mode.REPLAY, Mode.RESULT):
+            # Close replay/result first (Enter / Esc / Call Close / window X)
+            if (
+                key in (10, 13, 27, ord("p"), ord("P"))
+                and mode in (Mode.REPLAY, Mode.RESULT)
+            ):
                 enter_wait()
                 _flash("Replay closed — live cameras continue", 1.5)
                 key = -1
@@ -1334,7 +1346,7 @@ def run_from_pi(
                         f"  -> DETECT OFF  (removed {pkg.DETECT_ON_NAME} - "
                         "Pi should stop REC; LIVE preview only)"
                     )
-            if key in (13, ord("p"), ord("P"), 27):  # Enter / P / Esc
+            if key in (10, 13, ord("p"), ord("P"), 27):  # Enter / P / Esc
                 if mode == Mode.ALIGN:
                     if aligned and key != 27:
                         if current_pkg is not None and not align_from_live:
@@ -1368,10 +1380,6 @@ def run_from_pi(
                                 3.0,
                             )
                             print("  -> Left ALIGN without lock — LIVE view")
-                elif mode in (Mode.RESULT, Mode.REPLAY) and key in (13, ord("p"), ord("P")):
-                    # User closes instant replay when they want — no auto-dismiss
-                    enter_wait()
-                    _flash("Replay closed — live cameras continue", 1.5)
             if key in (ord("z"), ord("Z"), 8) and mode == Mode.ALIGN:
                 undone = clicks.undo_far()
                 if undone and not clicks.both_posts_ready():
