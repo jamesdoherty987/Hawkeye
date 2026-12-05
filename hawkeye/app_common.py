@@ -197,7 +197,7 @@ def lock_align_geometry(
     P2: np.ndarray,
     Po1: np.ndarray,
     Po2: np.ndarray,
-    baseline: float,
+    _baseline: float,
     extend_up: float,
     snap_l: np.ndarray | None,
     snap_r: np.ndarray | None,
@@ -208,74 +208,40 @@ def lock_align_geometry(
     str,
 ]:
     """
-    Both-post Align → measured baseline + light overlay snaps.
+    Both-post Align → measured baseline + overlay snaps.
 
-    Returns (new_baseline_or_None, snap_l, snap_r, note).
-    On stereo failure, keeps config baseline but still builds overlay snaps so
-    Align can finish (note starts with "fallback").
+    Returns (new_baseline, snap_l, snap_r, note) on success.
+    On failure returns (None, snap_l, snap_r, error) — no config/identity fallback.
     Caller rebuilds camera poses / P from new_baseline when not None.
+    Config `_baseline` is ignored; width must come from stereo of the two posts.
     """
     if not clicks.both_posts_ready():
-        return None, snap_l, snap_r, "need far+near bar/sky marks on both cameras"
+        return None, snap_l, snap_r, "Need far+near bar/sky marks on both cameras (8 clicks)"
 
-    est = plane.estimate_posts_from_clicks(clicks, P1, P2)
-    used_fallback = False
+    est, note = plane.estimate_posts_from_clicks(clicks, P1, P2)
     if est is None:
-        # Still unlock Align — yellow posts follow clicks; width stays config
-        new_baseline = float(baseline)
-        note = (
-            f"fallback baseline {new_baseline:.3f}m "
-            "(stereo post lock failed — check L/R marks match)"
-        )
-        used_fallback = True
-        print(f"  Plane lock soft-fail — {note}")
-    else:
-        new_baseline, _lx, _rx, note = est
+        return None, snap_l, snap_r, note
 
+    new_baseline, _lx, _rx = est
     half = new_baseline / 2.0
     y_hi = max(float(extend_up), plane.POST_RAY_Y_HI * 0.25, 8.0)
-    sl, sr = snap_l, snap_r
-    if len(clicks.far_l) >= 2:
-        aff, _m, snote, _px = plane.overlay_snap_to_clicks(
-            Po1, clicks.far_l, +half, plane.POST_RAY_Y_LO, y_hi,
-        )
-        if aff is not None:
-            sl = aff
-            print(f"  Left overlay  {snote}")
-        elif len(clicks.near_l) >= 2:
-            # Far snap failed — try near upright on this cam
-            aff, _m, snote, _px = plane.overlay_snap_to_clicks(
-                Po1, clicks.near_l, -half, plane.POST_RAY_Y_LO, y_hi,
-            )
-            if aff is not None:
-                sl = aff
-                print(f"  Left overlay (near)  {snote}")
-    if len(clicks.far_r) >= 2:
-        aff, _m, snote, _px = plane.overlay_snap_to_clicks(
-            Po2, clicks.far_r, -half, plane.POST_RAY_Y_LO, y_hi,
-        )
-        if aff is not None:
-            sr = aff
-            print(f"  Right overlay  {snote}")
-        elif len(clicks.near_r) >= 2:
-            aff, _m, snote, _px = plane.overlay_snap_to_clicks(
-                Po2, clicks.near_r, +half, plane.POST_RAY_Y_LO, y_hi,
-            )
-            if aff is not None:
-                sr = aff
-                print(f"  Right overlay (near)  {snote}")
 
-    # If snaps still missing, synthesize identity so Align can complete
-    if sl is None:
-        sl = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
-    if sr is None:
-        sr = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    aff_l, _m, snote_l, _px = plane.overlay_snap_to_clicks(
+        Po1, clicks.far_l, +half, plane.POST_RAY_Y_LO, y_hi,
+    )
+    if aff_l is None:
+        return None, snap_l, snap_r, f"Left overlay snap failed — {snote_l}"
+    print(f"  Left overlay  {snote_l}")
 
-    if used_fallback:
-        print(f"  Plane locked (fallback)  {note}")
-    else:
-        print(f"  Plane locked from posts  {note}")
-    return float(new_baseline), sl, sr, note
+    aff_r, _m, snote_r, _px = plane.overlay_snap_to_clicks(
+        Po2, clicks.far_r, -half, plane.POST_RAY_Y_LO, y_hi,
+    )
+    if aff_r is None:
+        return None, snap_l, snap_r, f"Right overlay snap failed — {snote_r}"
+    print(f"  Right overlay  {snote_r}")
+
+    print(f"  Plane locked from posts  {note}")
+    return float(new_baseline), aff_l, aff_r, note
 
 
 def print_mode_banner(mode: str, detail: str = "") -> None:

@@ -206,7 +206,8 @@ def run_from_pi(
             clicks, P1, P2, Po1, Po2, baseline, extend_up, snap_l, snap_r,
         )
         if new_b is None:
-            _flash("Need all 8 marks — Z undoes, C restarts", 2.5)
+            short = note if len(note) <= 90 else note[:87] + "..."
+            _flash(f"Lock failed — {short}", 4.5)
             print(f"  Plane lock failed — {note}")
             return False
         apply_baseline(new_b)
@@ -219,18 +220,11 @@ def run_from_pi(
             v_left=v_ang, v_right=v_ang,
             snap_l=snap_l, snap_r=snap_r,
         )
-        if note.startswith("fallback"):
-            finish = (
-                f"Locked (config {baseline:.2f}m) — drag, Enter to process"
-                if current_pkg is not None and not align_from_live
-                else f"Locked (config {baseline:.2f}m) — drag, Enter for live"
-            )
-        else:
-            finish = (
-                "Plane locked — drag, Enter to process clip"
-                if current_pkg is not None and not align_from_live
-                else "Plane locked — drag, Enter for live view"
-            )
+        finish = (
+            "Plane locked — drag, Enter to process clip"
+            if current_pkg is not None and not align_from_live
+            else "Plane locked — drag, Enter for live view"
+        )
         _flash(finish, 3.0)
         print(f"  {note}")
         print(f"  Align locked - {finish}")
@@ -704,8 +698,8 @@ def run_from_pi(
                     # Posts overlay whenever Align is locked (both uprights via clicks)
                     if snap_l is not None or snap_r is not None:
                         half = baseline / 2.0
-                        vp_l = plane._vanishing_from_posts(clicks.far_l, clicks.near_l)
-                        vp_r = plane._vanishing_from_posts(clicks.far_r, clicks.near_r)
+                        vp_l = plane.resolve_post_vp(Po1, clicks.far_l, clicks.near_l)
+                        vp_r = plane.resolve_post_vp(Po2, clicks.far_r, clicks.near_r)
                         if snap_l is not None:
                             pin_l = pin_xl = pin2_l = pin2_xl = None
                             if len(clicks.far_l) >= 2:
@@ -801,8 +795,8 @@ def run_from_pi(
                     # Yellow overlay only after both posts lock (avoids “one post done” look)
                     if aligned:
                         half = baseline / 2.0
-                        vp_l = plane._vanishing_from_posts(clicks.far_l, clicks.near_l)
-                        vp_r = plane._vanishing_from_posts(clicks.far_r, clicks.near_r)
+                        vp_l = plane.resolve_post_vp(Po1, clicks.far_l, clicks.near_l)
+                        vp_r = plane.resolve_post_vp(Po2, clicks.far_r, clicks.near_r)
                         if snap_l is not None:
                             pin_l = pin_xl = pin2_l = pin2_xl = None
                             if len(clicks.far_l) >= 2:
@@ -837,7 +831,7 @@ def run_from_pi(
                                 pin2_uv=pin2_r, pin2_post_x=pin2_xr,
                             )
                             plane.stamp_plane_overlay(disp_r, ov)
-                    clicks.draw_on(disp_l, disp_r)
+                    clicks.draw_on(disp_l, disp_r, Po1, Po2, pos_ol, pos_or)
                     ui.draw_calib_coach(disp_l, disp_r, calib, now, toast="")
                 else:
                     disp_l, disp_r = _live_pair()
@@ -877,8 +871,8 @@ def run_from_pi(
                 # Full plane with cross-string grid so the goal face is readable
                 if snap_l is not None or snap_r is not None:
                     half = baseline / 2.0
-                    vp_l = plane._vanishing_from_posts(clicks.far_l, clicks.near_l)
-                    vp_r = plane._vanishing_from_posts(clicks.far_r, clicks.near_r)
+                    vp_l = plane.resolve_post_vp(Po1, clicks.far_l, clicks.near_l)
+                    vp_r = plane.resolve_post_vp(Po2, clicks.far_r, clicks.near_r)
                     if snap_l is not None:
                         pin_l = pin_xl = pin2_l = pin2_xl = None
                         if len(clicks.far_l) >= 2:
@@ -943,8 +937,8 @@ def run_from_pi(
                     call_r = last_event.frames_r[-1].copy()
                     if snap_l is not None or snap_r is not None:
                         half = baseline / 2.0
-                        vp_l = plane._vanishing_from_posts(clicks.far_l, clicks.near_l)
-                        vp_r = plane._vanishing_from_posts(clicks.far_r, clicks.near_r)
+                        vp_l = plane.resolve_post_vp(Po1, clicks.far_l, clicks.near_l)
+                        vp_r = plane.resolve_post_vp(Po2, clicks.far_r, clicks.near_r)
                         if snap_l is not None:
                             pin_l = pin_xl = pin2_l = pin2_xl = None
                             if len(clicks.far_l) >= 2:

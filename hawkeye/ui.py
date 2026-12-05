@@ -685,8 +685,8 @@ def get_calib_step(
         )
     return CalibStep(
         8, "", "",
-        "All posts marked — press Enter if lock stalled",
-        "Plane should lock automatically — Enter retries, Z undoes, C restarts",
+        "Lock failed — fix marks, then retry",
+        "Far and near must be two different posts · Z undoes · C restarts · Enter retries",
         False, "",
     )
 

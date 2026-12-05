@@ -1092,6 +1092,25 @@ def _line_intersect(
     return float(x[0] / x[2]), float(x[1] / x[2])
 
 
+def vertical_vanishing_point(P: np.ndarray) -> tuple[float, float] | None:
+    """
+    Image vanishing point of world-vertical posts (direction +Y).
+
+    Project the point at infinity [0,1,0,0] with 3×4 P. This is where
+    parallel uprights converge given the camera pitch/aim — even when the
+    user's click segments look parallel in the image.
+    """
+    Pm = np.asarray(P, dtype=np.float64).reshape(3, 4)
+    h = Pm @ np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float64)
+    w = float(h[2])
+    if abs(w) < 1e-12:
+        return None
+    u, v = float(h[0] / w), float(h[1] / w)
+    if not (math.isfinite(u) and math.isfinite(v)):
+        return None
+    return u, v
+
+
 def _vanishing_from_posts(
     far_pts: list[tuple[int, int]],
     near_pts: list[tuple[int, int]],
@@ -1103,6 +1122,8 @@ def _vanishing_from_posts(
 
     Click order: [0]=bar/bottom, [1]=sky/top. Degenerate / absurdly far
     intersections are treated as VP-at-infinity (return None).
+    Prefer vertical_vanishing_point(P) when a camera matrix is available —
+    click intersection fails when both marks are nearly parallel (same X).
     """
     if len(far_pts) < 2 or len(near_pts) < 2:
         return None
@@ -1125,6 +1146,19 @@ def _vanishing_from_posts(
     return vp
 
 
+def resolve_post_vp(
+    P: np.ndarray | None = None,
+    far_pts: list[tuple[int, int]] | None = None,
+    near_pts: list[tuple[int, int]] | None = None,
+) -> tuple[float, float] | None:
+    """Camera vertical VP first; fall back to far∩near click intersection."""
+    if P is not None:
+        vp = vertical_vanishing_point(P)
+        if vp is not None:
+            return vp
+    return _vanishing_from_posts(far_pts or [], near_pts or [])
+
+
 def draw_post_ray(
     img: np.ndarray,
     bot: tuple[float, float] | tuple[int, int],
@@ -1135,36 +1169,41 @@ def draw_post_ray(
     extend: float = 50.0,
 ) -> None:
     """
-    Draw one upright through the clicks, VP-aware:
+    Draw one upright through the bar click, VP-aware:
 
-      frame edge  ←  bar (1st click)  →  sky (2nd)  →  shared VP
+      frame edge  ←  bar (1st click)  →  shared vertical VP
 
-    Past the bar the line runs back to the image border; past the sky it aims
-    at the vanishing point (parallel posts converge). Clipped to the frame.
+    When vp is set (from camera pitch or far∩near), the line is the true
+    image of a world-vertical through the bar mark — both posts converge.
+    Otherwise falls back to the bar→sky click chord extended to the borders.
     """
     b = np.array([float(bot[0]), float(bot[1])], dtype=np.float64)
     t = np.array([float(top[0]), float(top[1])], dtype=np.float64)
     d = t - b
     n = float(np.linalg.norm(d))
-    if n < 2.0:
+    if n < 2.0 and vp is None:
         return
 
-    # Sky-side aim: shared VP when it sits on the bar→sky side, else through top
-    aim = t
     if vp is not None:
-        v = np.array([float(vp[0]), float(vp[1])], dtype=np.float64)
-        if float(np.dot(v - b, d)) >= 0.0:
-            aim = v
-
-    u = aim - b
-    un = float(np.linalg.norm(u))
-    if un < 1e-6:
+        # Physical upright: through bar click toward vertical vanishing point
+        u = np.array([float(vp[0]), float(vp[1])], dtype=np.float64) - b
+        un = float(np.linalg.norm(u))
+        if un < 1e-6:
+            if n < 2.0:
+                return
+            u = d
+            un = n
+    else:
+        if n < 2.0:
+            return
         u = d
         un = n
     u = u / un
 
-    span = max(float(img.shape[0]), float(img.shape[1]), n, un) * max(extend, 8.0)
-    # Back past bar → frame edge; forward past sky → VP
+    span = max(float(img.shape[0]), float(img.shape[1]), n if n > 1 else un) * max(
+        extend, 8.0
+    )
+    # Both ways: back to frame edge past bar; forward to VP (may be off-frame)
     start = b - span * u
     end = b + span * u
     clipped = _clip_segment_to_image(
@@ -1514,9 +1553,9 @@ class ClickState:
         """Draw clicks; if paired L/R exist, triangulate and annotate distances."""
         debug_lines: list[str] = []
 
-        # Shared vanishing point per cam when both uprights are marked
-        vp_l = _vanishing_from_posts(self.far_l, self.near_l)
-        vp_r = _vanishing_from_posts(self.far_r, self.near_r)
+        # Prefer camera vertical VP (pitch); click∩ only if P missing / parallel fail
+        vp_l = resolve_post_vp(P1, self.far_l, self.near_l)
+        vp_r = resolve_post_vp(P2, self.far_r, self.near_r)
 
         def _draw(img, pts, color, *, far: bool, vp: tuple[float, float] | None):
             # Wizard order: 1st = bar/bottom, 2nd = sky/top (ignore image Y)
@@ -1533,7 +1572,7 @@ class ClickState:
                     0.50,
                     2,
                 )
-            # Frame edge ← bar → sky → VP (both posts share VP when marked)
+            # Frame edge ← bar → vertical VP (same VP for both posts on this cam)
             if len(pts) >= 2:
                 draw_post_ray(img, pts[0], pts[1], color, thickness=3, vp=vp)
 
@@ -1871,16 +1910,17 @@ def estimate_posts_from_clicks(
     clicks: ClickState,
     P1: np.ndarray,
     P2: np.ndarray,
-) -> tuple[float, float, float, str] | None:
+) -> tuple[tuple[float, float, float] | None, str]:
     """
-    Triangulate far + near post marks → (baseline_m, left_post_x, right_post_x, note).
+    Triangulate far + near post marks.
+
+    Returns ((baseline_m, left_post_x, right_post_x), note) on success, or
+    (None, error) with a concrete reason — never a silent/config fallback.
 
     Pairs by wizard click order (0=bar/bottom, 1=sky/top) on L with same index on R.
-    World origin stays mid-goal: posts become ±baseline/2 after recentering.
-    Returns None if stereo is bad / baseline too small.
     """
     if not clicks.both_posts_ready():
-        return None
+        return None, "Need far+near bar/sky marks on both cameras (8 clicks)"
 
     def _mean_x(
         pts_l: list[tuple[int, int]],
@@ -1899,8 +1939,10 @@ def estimate_posts_from_clicks(
             xs.append(float(xyz[0]))
             zs.append(float(xyz[2]))
         if not xs:
-            return None, f"{label}: triangulation failed ({fails} pts)"
-        # Prefer samples near the goal plane, but accept larger |Z| (preview/calib noise)
+            return None, (
+                f"{label} post: stereo triangulation failed on all {fails} marks — "
+                "L and R must click the same physical point"
+            )
         tight = [x for x, z in zip(xs, zs) if abs(z) <= 3.0]
         use = tight if tight else xs
         return float(sum(use) / len(use)), (
@@ -1908,13 +1950,20 @@ def estimate_posts_from_clicks(
         )
 
     x_far, far_note = _mean_x(clicks.far_l, clicks.far_r, "far")
+    if x_far is None:
+        return None, far_note
     x_near, near_note = _mean_x(clicks.near_l, clicks.near_r, "near")
-    if x_far is None or x_near is None:
-        return None
+    if x_near is None:
+        return None, near_note
+
     span = abs(x_far - x_near)
     if span < 0.15:
-        return None
-    # Midpoint → origin; posts at ±half
+        return None, (
+            f"Far and near look like the same post "
+            f"(stereo X span {span:.3f}m < 0.15m) — mark two different uprights, "
+            f"not the top and bottom of one post  [far X={x_far:+.3f} near X={x_near:+.3f}]"
+        )
+
     mid = 0.5 * (x_far + x_near)
     left_x = min(x_far, x_near) - mid
     right_x = max(x_far, x_near) - mid
@@ -1925,7 +1974,7 @@ def estimate_posts_from_clicks(
         f"(raw far {x_far:+.3f} near {x_near:+.3f})  "
         f"[{far_note}; {near_note}]"
     )
-    return baseline, left_x, right_x, note
+    return (baseline, left_x, right_x), note
 
 
 def overlay_snap_to_clicks(

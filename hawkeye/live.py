@@ -843,7 +843,9 @@ def main() -> int:
                 baseline, extend_up, snap_l, snap_r,
             )
             if new_b is None:
-                _flash("Need all 8 marks — Z undoes, C restarts", 2.5)
+                # Show the real stereo/snap reason (not a silent config fallback)
+                short = note if len(note) <= 90 else note[:87] + "..."
+                _flash(f"Lock failed — {short}", 4.5)
                 print(f"  Plane lock failed — {note}")
                 return False
             apply_baseline(new_b)
@@ -852,16 +854,10 @@ def main() -> int:
             invalidate_plane_cache()
             just_locked = True
             persist_plane_if_ready()
-            if note.startswith("fallback"):
-                _flash(
-                    f"Plane locked (config {baseline:.2f}m) — drag / Enter when yellow looks right",
-                    3.5,
-                )
-            else:
-                _flash(
-                    f"Plane locked  {baseline:.2f}m  — Enter when yellow looks right",
-                    3.0,
-                )
+            _flash(
+                f"Plane locked  {baseline:.2f}m  — Enter when yellow looks right",
+                3.0,
+            )
             print(f"  {note}")
             return True
 
@@ -927,8 +923,8 @@ def main() -> int:
                     pin2_r, pin2_xr = _pin_from_clicks(
                         Po2, clicks.near_r, baseline, extend_up, +half,
                     )
-                vp_l = plane._vanishing_from_posts(clicks.far_l, clicks.near_l)
-                vp_r = plane._vanishing_from_posts(clicks.far_r, clicks.near_r)
+                vp_l = plane.resolve_post_vp(Po1, clicks.far_l, clicks.near_l)
+                vp_r = plane.resolve_post_vp(Po2, clicks.far_r, clicks.near_r)
                 plane_overlay_l = plane.build_plane_overlay(
                     shape_l, Po1, baseline, extend_up, pos_ol, pos_or, "L",
                     affine=snap_l, compact=compact, posts_only=posts_only,
@@ -1195,7 +1191,7 @@ def main() -> int:
             )
             if mode == Mode.ALIGN:
                 clicks.mode = calib.post if calib.post in ("far", "near") else "far"
-                clicks.draw_on(disp_l, disp_r)
+                clicks.draw_on(disp_l, disp_r, Po1, Po2, pos_ol, pos_or)
                 # Compact per-cam cues; full instructions on chrome Align strip
                 ui.draw_calib_coach(disp_l, disp_r, calib, now, toast="")
 
