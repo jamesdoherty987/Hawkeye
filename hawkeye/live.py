@@ -285,8 +285,6 @@ def run_yolo_pair(
     kw: dict = dict(
         conf=conf, imgsz=int(imgsz), verbose=False, iou=0.5, device=dev,
     )
-    if dev not in ("cpu", "mps"):
-        kw["half"] = True
     if classes:
         kw["classes"] = classes
     results = model.predict([view_l, view_r], **kw)
@@ -483,9 +481,10 @@ def main() -> int:
     # Laptop --from-pi decide needs a sharper YOLO pass than the Pi live default
     from_pi_conf = float(args.conf)
     if want_from_pi:
-        yolo_imgsz = max(yolo_imgsz, 416)
-        if from_pi_conf > 0.20:
-            from_pi_conf = 0.18
+        # Higher imgsz + softer conf — small NOIR ball was getting missed at 416/0.18
+        yolo_imgsz = max(yolo_imgsz, 640)
+        if from_pi_conf > 0.12:
+            from_pi_conf = 0.12
     enable_crop = bool(args.crop)
     ae_enabled = not bool(args.no_ae)
     buf_scale = float(np.clip(args.buffer_scale, 0.25, 1.0))

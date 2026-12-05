@@ -47,12 +47,12 @@ datasheet_height = 800
 # ── Live pipeline (Pi / laptop efficiency) ───────────────────────────────────
 [pipeline]
 process_every = 1              # motion every frame while detecting (2 can miss fast balls)
-imgsz = 416                    # YOLO size on laptop decide (--from-pi bumps to ≥416)
+imgsz = 640                    # YOLO size on laptop decide (small NOIR ball needs this)
 buffer_scale = 0.5             # downscale recorded event frames
 pre_roll_s = 3.5               # seconds kept before REC arm (catches early ball motion)
 lost_s = 1.5                   # hang after last motion before ending REC (bridges brief gaps)
 confirm_s = 1.4                # motion without ball → back to WATCH
-yolo_conf = 0.18               # 0.30 was missing small/dark balls on NOIR; laptop can afford this
+yolo_conf = 0.12               # softer — FP16 + 0.18 was missing the ball often
 yolo_stride_check = 3          # CHECK: YOLO every N frames
 yolo_stride_rec = 4            # REC: YOLO every N frames (3–4 for Pi)
 min_track_frames = 6           # discard shorter clips

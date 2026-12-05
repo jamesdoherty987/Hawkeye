@@ -1971,9 +1971,9 @@ def _plausible_ball_xyxy(
     xyxy,
     shape_hw: tuple[int, int],
     *,
-    min_frac: float = 0.00035,
-    max_frac: float = 0.085,
-    max_aspect: float = 2.8,
+    min_frac: float = 0.00015,
+    max_frac: float = 0.12,
+    max_aspect: float = 3.2,
 ) -> bool:
     """Reject tiny speckles and giant furniture / whole-frame false positives."""
     h, w = int(shape_hw[0]), int(shape_hw[1])
@@ -2006,10 +2006,10 @@ def detect_both(
         imgsz=int(imgsz),
         verbose=False,
         device=dev,
-        max_det=3,
+        max_det=5,
+        iou=0.5,
     )
-    if dev not in ("cpu", "mps"):
-        kw["half"] = True  # FP16 on CUDA — big win on laptop GPU
+    # FP16 on small balls (NOIR / far) dropped recall hard on Quadro — stay FP32
     if classes:
         kw["classes"] = classes
     results = model.predict([frame_l, frame_r], **kw)

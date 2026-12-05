@@ -27,6 +27,7 @@ import numpy as np
 
 from hawkeye import stereo_config as cfg
 from hawkeye import stereo_plane_calib as plane
+from hawkeye.sky_motion import SkyMotionDetector, is_significant_motion
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 EVENTS_DIR = PROJECT_ROOT / "exports" / "stereo" / "events"
@@ -41,7 +42,7 @@ BUFFER_SCALE = 0.5
 DEFAULT_IMGSZ = 416  # laptop from-Pi decide; edge Pi does not run YOLO
 MIN_STEREO_FOR_CALL = 2
 # Cap YOLO passes on long Pi clips so the UI does not freeze for minutes
-MAX_YOLO_PASSES = 48
+MAX_YOLO_PASSES = 120  # denser boxes on long Pi clips (laptop GPU can take it)
 
 
 class PlayPhase(Enum):
@@ -516,6 +517,67 @@ def _yolo_light_frame(frame: np.ndarray) -> np.ndarray:
         return frame
 
 
+def _detect_in_motion_rois(
+    model,
+    frame: np.ndarray,
+    motion,
+    conf: float,
+    ball_classes: list[int] | None,
+    imgsz: int,
+    device: str | None,
+    *,
+    max_rois: int = 3,
+):
+    """YOLO on padded motion blobs — catches small far balls full-frame misses."""
+    if motion is None or not motion.blobs:
+        return None
+    h, w = frame.shape[:2]
+    ranked = sorted(motion.blobs, key=lambda b: b.area, reverse=True)
+    best = None
+    best_conf = -1.0
+    dev = plane.resolve_yolo_device(device)
+    for blob in ranked[:max_rois]:
+        pad = max(16, int(math.sqrt(blob.area) * 1.0))
+        x1 = max(0, blob.x1 - pad)
+        y1 = max(0, blob.y1 - pad)
+        x2 = min(w, blob.x2 + pad)
+        y2 = min(h, blob.y2 + pad)
+        if x2 - x1 < 16 or y2 - y1 < 16:
+            continue
+        crop = frame[y1:y2, x1:x2]
+        try:
+            kw: dict = dict(
+                conf=max(0.08, float(conf) * 0.7),
+                imgsz=min(max(int(imgsz), 320), 640),
+                verbose=False,
+                max_det=2,
+                device=dev,
+            )
+            if ball_classes:
+                kw["classes"] = ball_classes
+            res = model.predict(crop, **kw)[0]
+        except Exception:  # noqa: BLE001
+            continue
+        if res.boxes is None or len(res.boxes) == 0:
+            continue
+        i = int(res.boxes.conf.argmax())
+        c = float(res.boxes.conf[i])
+        if c < best_conf:
+            continue
+        xyxy = res.boxes.xyxy[i].cpu().numpy().astype(np.float64)
+        xyxy[0] += x1
+        xyxy[2] += x1
+        xyxy[1] += y1
+        xyxy[3] += y1
+        if not plane._plausible_ball_xyxy(xyxy, frame.shape[:2]):
+            continue
+        cx = 0.5 * (xyxy[0] + xyxy[2])
+        cy = 0.5 * (xyxy[1] + xyxy[3])
+        best = (float(cx), float(cy), c, xyxy)
+        best_conf = c
+    return best
+
+
 def decide_from_video_files(
     path_l: Path | str,
     path_r: Path | str,
@@ -590,22 +652,71 @@ def decide_from_video_files(
     stride = max(1, int(yolo_stride))
     if n / stride > MAX_YOLO_PASSES:
         stride = max(stride, int(math.ceil(n / MAX_YOLO_PASSES)))
-    imgsz = max(320, int(imgsz))
+    imgsz = max(416, int(imgsz))
     conf = float(conf)
     yolo_device = plane.resolve_yolo_device(device)
 
+    motion_l = SkyMotionDetector(
+        warmup_frames=6,
+        min_blob_area=40.0,
+        max_blob_area=25000.0,
+        diff_threshold=22,
+        max_mask_frac=0.12,
+    )
+    motion_r = SkyMotionDetector(
+        warmup_frames=6,
+        min_blob_area=40.0,
+        max_blob_area=25000.0,
+        diff_threshold=22,
+        max_mask_frac=0.12,
+    )
+
     hits_l = hits_r = hits_both = 0
+    miss_l = miss_r = 0
+    hold_miss = max(2, stride)  # keep last box briefly so replay doesn't flicker off
     for i, (view_l, view_r) in enumerate(zip(frames_l, frames_r)):
+        res_l = motion_l.process(view_l)
+        res_r = motion_r.process(view_r)
         if i % stride == 0:
             yolo_l = _yolo_light_frame(view_l)
             yolo_r = _yolo_light_frame(view_r)
-            try:
-                last_det_l, last_det_r = plane.detect_both(
-                    model, yolo_l, yolo_r, conf, ball_classes,
-                    imgsz=imgsz, device=yolo_device,
+            det_l = det_r = None
+            # 1) ROI on movers — helps small/far ball
+            if is_significant_motion(res_l):
+                det_l = _detect_in_motion_rois(
+                    model, yolo_l, res_l, conf, ball_classes, imgsz, yolo_device,
                 )
-            except Exception:  # noqa: BLE001
-                last_det_l = last_det_r = None
+            if is_significant_motion(res_r):
+                det_r = _detect_in_motion_rois(
+                    model, yolo_r, res_r, conf, ball_classes, imgsz, yolo_device,
+                )
+            # 2) Full-frame pair (fills gaps ROI missed)
+            if det_l is None or det_r is None:
+                try:
+                    raw_l, raw_r = plane.detect_both(
+                        model, yolo_l, yolo_r, conf, ball_classes,
+                        imgsz=imgsz, device=yolo_device,
+                    )
+                except Exception:  # noqa: BLE001
+                    raw_l = raw_r = None
+                if det_l is None:
+                    det_l = raw_l
+                if det_r is None:
+                    det_r = raw_r
+            if det_l is not None:
+                last_det_l = det_l
+                miss_l = 0
+            else:
+                miss_l += 1
+                if miss_l > hold_miss:
+                    last_det_l = None
+            if det_r is not None:
+                last_det_r = det_r
+                miss_r = 0
+            else:
+                miss_r += 1
+                if miss_r > hold_miss:
+                    last_det_r = None
             time.sleep(0)
             if last_det_l is not None:
                 hits_l += 1
