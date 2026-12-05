@@ -445,7 +445,9 @@ def run_from_pi(
                 )
                 if shell is not None:
                     shell.set_call_frame(canvas)
-                    shell.show_call(copy.short, copy.meaning, color=copy.color)
+                    shell.show_call(
+                        copy.short, copy.meaning, color=copy.color, replay=True,
+                    )
             except Exception as exc:  # noqa: BLE001
                 print(f"  ! Could not open Call window for replay: {exc}")
             return
@@ -994,8 +996,10 @@ def run_from_pi(
                 ball_call, banner, color = _call_style(last_event)
                 if last_event.banner == "NO 3D":
                     banner = "NO 3D"
-                # Manual playback — no auto-close; pause on last frame
-                step_s = (1.0 / 25.0) / max(0.15, float(replay_speed))
+                # Play at clip capture rate (Pi ~15 fps), not a fixed 25
+                clip_fps = float(getattr(last_event, "clip_fps", 0) or 0) or 15.0
+                clip_fps = float(np.clip(clip_fps, 8.0, 60.0))
+                step_s = (1.0 / clip_fps) / max(0.15, float(replay_speed))
                 if replay_auto and now - replay_last_advance >= step_s:
                     replay_last_advance = now
                     if replay_idx < n - 1:
@@ -1242,6 +1246,7 @@ def run_from_pi(
                     call_title or "CALL",
                     call_detail,
                     color=call_col,
+                    replay=(phase == FromPiPhase.REPLAY),
                 )
                 call_window_open = True
             elif call_window_open:
@@ -1414,21 +1419,35 @@ def run_from_pi(
                     replay_auto = not replay_auto
                     replay_last_advance = now
                     _flash("Replay " + ("play" if replay_auto else "pause"), 1.0)
+                    print(f"  Replay {'PLAY' if replay_auto else 'PAUSE'}")
                 elif key in (ord("r"), ord("R")):
                     replay_idx = 0
                     replay_auto = True
+                    replay_speed = 1.0
                     replay_last_advance = now
                     _flash("Replay restart", 1.0)
+                    print("  Replay RESTART")
                 elif key in (ord("s"), ord("S")):
-                    replay_speed = 0.35 if replay_speed >= 0.75 else 1.0
-                    _flash(
-                        "Slow-mo" if replay_speed < 0.75 else "Normal speed",
-                        1.2,
+                    # Cycle 1x → 0.35x → 0.15x → 1x
+                    if replay_speed >= 0.9:
+                        replay_speed = 0.35
+                    elif replay_speed >= 0.25:
+                        replay_speed = 0.15
+                    else:
+                        replay_speed = 1.0
+                    replay_last_advance = now
+                    label = (
+                        "Slow-mo"
+                        if 0.25 <= replay_speed < 0.9
+                        else ("Ultra slow" if replay_speed < 0.25 else "Normal speed")
                     )
-                elif key in (81, 2):  # left arrow — step back
+                    _flash(label, 1.2)
+                    print(f"  Replay speed {replay_speed:.2f}x ({label})")
+                elif key in (81, 2, ord("a"), ord("A")):  # left / A — step back
                     replay_auto = False
                     replay_idx = max(0, replay_idx - 1)
-                elif key in (83, 3):  # right arrow — step forward
+                elif key in (83, 3, ord("d"), ord("D")):  # right / D — step forward
+                    # D is detect outside replay; inside replay it steps
                     replay_auto = False
                     replay_idx = min(n_rep - 1, replay_idx + 1)
             elif (

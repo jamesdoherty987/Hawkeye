@@ -45,7 +45,7 @@ datasheet_height = 800
 process_every = 1              # motion every frame while detecting (2 can miss fast balls)
 imgsz = 416                    # YOLO size on laptop decide (--from-pi bumps to ≥416)
 buffer_scale = 0.5             # downscale recorded event frames
-pre_roll_s = 1.2               # seconds kept before ball confirm
+pre_roll_s = 3.5               # seconds kept before REC arm (catches early ball motion)
 lost_s = 1.5                   # hang after last motion before ending REC (bridges brief gaps)
 confirm_s = 1.4                # motion without ball → back to WATCH
 yolo_conf = 0.18               # 0.30 was missing small/dark balls on NOIR; laptop can afford this
@@ -65,7 +65,7 @@ diff_threshold = 40             # higher = less sensitive to IR flicker / bright
 motion_scale = 0.5              # run detector at this image scale
 cooldown_s = 0.6                # short pause after a clip so a continued flight can re-arm
 max_mask_frac = 0.040           # if >4% of frame moves → treat as camera shake
-hit_frames = 2                  # both-cam streak before REC (keep low — fast balls are brief)
+hit_frames = 1                  # arm REC ASAP once motion is solid (preroll holds history)
 
 # ── Stereo decide / triangulation ────────────────────────────────────────────
 [decide]

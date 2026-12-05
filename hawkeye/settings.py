@@ -46,7 +46,7 @@ class AppSettings:
     process_every: int = 1
     imgsz: int = 416
     buffer_scale: float = 0.5
-    pre_roll_s: float = 1.2
+    pre_roll_s: float = 3.5  # keep enough history so early motion is in the clip
     lost_s: float = 1.5  # hang after last motion before ending REC
     confirm_s: float = 1.4
     yolo_conf: float = 0.18
@@ -65,7 +65,7 @@ class AppSettings:
     motion_scale: float = 0.5
     motion_cooldown_s: float = 0.6  # short — don't drop the second half of a flight
     motion_max_mask_frac: float = 0.040  # >this fraction moving = camera shake
-    motion_hit_frames: int = 2  # both-cam streak before REC (fast balls are brief)
+    motion_hit_frames: int = 1  # arm REC ASAP; preroll covers the lead-in
 
     # decide
     plane_cross_m: float = 0.05

@@ -1095,7 +1095,10 @@ def main() -> int:
                         )
                         if shell is not None:
                             shell.set_call_frame(canvas0)
-                            shell.show_call(copy.short, copy.meaning, color=copy.color)
+                            shell.show_call(
+                                copy.short, copy.meaning,
+                                color=copy.color, replay=True,
+                            )
                     except Exception as exc:  # noqa: BLE001
                         print(f"  ! Could not open Call window for replay: {exc}")
                 else:
@@ -1122,7 +1125,9 @@ def main() -> int:
                     print("  Replay empty → WATCH")
                     continue
                 replay_idx = int(np.clip(replay_idx, 0, n_rep - 1))
-                step_s = (1.0 / 12.0) / max(0.15, float(replay_speed))
+                clip_fps = float(getattr(last_event, "clip_fps", 0) or 0) or max(fps_ema, 12.0)
+                clip_fps = float(np.clip(clip_fps, 8.0, 60.0))
+                step_s = (1.0 / clip_fps) / max(0.15, float(replay_speed))
                 if replay_auto and (time.time() - replay_last_advance) >= step_s:
                     replay_last_advance = time.time()
                     if replay_idx < n_rep - 1:
@@ -1608,6 +1613,7 @@ def main() -> int:
                         copy.short or banner or "CALL",
                         event_label or copy.meaning,
                         color=copy.color,
+                        replay=(mode == Mode.REPLAY),
                     )
                 except Exception as exc:  # noqa: BLE001
                     print(f"  ! Call window update failed: {exc}")

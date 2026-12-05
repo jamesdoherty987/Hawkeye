@@ -220,8 +220,8 @@ def main(argv: list[str] | None = None) -> int:
         max_mask_frac=settings.motion_max_mask_frac,
     )
     hit_need = max(1, int(settings.motion_hit_frames))
-    # One-cam ball is common looking up — slightly longer streak than both-cam
-    hit_need_one = max(hit_need + 1, 3)
+    # One-cam: still a tiny streak so IR flicker alone does not arm REC
+    hit_need_one = max(hit_need + 1, 2)
     motion_hits = 0
     both_hits = 0
     one_hits = 0

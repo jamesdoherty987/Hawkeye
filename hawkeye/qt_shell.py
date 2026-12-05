@@ -294,10 +294,20 @@ class CallWindow(QWidget):
         )
 
         row = QHBoxLayout()
+        self.btn_play = QPushButton("Play / Pause  (Space)")
+        self.btn_slow = QPushButton("Slow-mo  (S)")
+        self.btn_restart = QPushButton("Restart  (R)")
         self.btn_close = QPushButton("Close  (Enter)")
         self.btn_replay = QPushButton("Replay  (I)")
-        row.addWidget(self.btn_close)
-        row.addWidget(self.btn_replay)
+        for b in (
+            self.btn_play, self.btn_slow, self.btn_restart,
+            self.btn_close, self.btn_replay,
+        ):
+            # Space must not activate focused buttons — it is play/pause
+            b.setAutoDefault(False)
+            b.setDefault(False)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            row.addWidget(b)
         row.addStretch(1)
 
         layout.addWidget(self.title)
@@ -305,12 +315,20 @@ class CallWindow(QWidget):
         layout.addWidget(self.image, 1)
         layout.addLayout(row)
 
+        self.btn_play.clicked.connect(lambda: self.key_pressed.emit(ord(" ")))
+        self.btn_slow.clicked.connect(lambda: self.key_pressed.emit(ord("s")))
+        self.btn_restart.clicked.connect(lambda: self.key_pressed.emit(ord("r")))
         self.btn_close.clicked.connect(self._request_close)
         self.btn_replay.clicked.connect(lambda: self.key_pressed.emit(ord("i")))
 
     def _request_close(self) -> None:
         """Enter / Close button — always forward to the app loop."""
         self.key_pressed.emit(13)
+
+    def set_replay_transport_visible(self, visible: bool) -> None:
+        """Show play/slow/restart only during instant replay."""
+        for b in (self.btn_play, self.btn_slow, self.btn_restart):
+            b.setVisible(bool(visible))
 
     def closeEvent(self, event) -> None:  # noqa: N802
         # Window X must close the replay in-app, not just hide the Qt window
@@ -331,6 +349,12 @@ class CallWindow(QWidget):
             self._request_close()
         elif key == Qt.Key.Key_Escape:
             self.key_pressed.emit(27)
+        elif key == Qt.Key.Key_Space:
+            self.key_pressed.emit(ord(" "))
+        elif key in (Qt.Key.Key_Left, Qt.Key.Key_A):
+            self.key_pressed.emit(81)  # step back (matches OpenCV left)
+        elif key in (Qt.Key.Key_Right, Qt.Key.Key_D):
+            self.key_pressed.emit(83)  # step forward
         elif text and len(text) == 1 and text.isprintable():
             self.key_pressed.emit(ord(text.lower()))
         else:
@@ -813,6 +837,7 @@ class HawkeyeShell:
         detail: str = "",
         *,
         color: tuple[int, int, int] | None = None,
+        replay: bool = False,
     ) -> None:
         self.state.call_visible = True
         self.state.call_title = title
@@ -832,11 +857,13 @@ class HawkeyeShell:
             elif any(k in t for k in ("NO DEPTH", "NO CROSS", "SHORT", "POST", "CHECK")):
                 css = "#f0aa50"
         self.win.call.show_call(title, detail, css)
+        self.win.call.set_replay_transport_visible(bool(replay))
         self._sync()
 
     def hide_call(self) -> None:
         self.state.call_visible = False
         if self.win is not None:
+            self.win.call.set_replay_transport_visible(False)
             self.win.call.hide()
             self.win.raise_()
             self.win.activateWindow()

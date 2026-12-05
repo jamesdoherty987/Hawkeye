@@ -87,6 +87,7 @@ class EventResult:
     dets: list[FrameDet] = field(default_factory=list)
     saved_path: str | None = None
     message: str = ""
+    clip_fps: float = 0.0  # source capture rate for replay timing
 
 
 def shrink(frame: np.ndarray, scale: float) -> np.ndarray:
@@ -473,6 +474,7 @@ class DecideWorker:
                 result.frames_r = job.frames_r
                 result.dets = job.dets
                 result.n_frames = len(job.frames_l)
+                result.clip_fps = float(job.fps)
                 if len(job.frames_l) < MIN_TRACK_FRAMES:
                     result.call = EventCall.SHORT
                     result.banner = "TOO SHORT"
@@ -745,6 +747,7 @@ def decide_from_video_files(
     result.frames_r = frames_r
     result.dets = dets
     result.n_frames = n
+    result.clip_fps = float(fps)
     n_hits = sum(
         1 for fd in dets
         if fd.det_l is not None or fd.det_r is not None

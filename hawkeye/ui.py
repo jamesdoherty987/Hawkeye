@@ -1083,8 +1083,8 @@ def draw_replay_chrome(
     state = "PLAY" if playing else "PAUSE"
     spd = "SLOW" if slow else "1x"
     transport = (
-        f"{state}  {spd}  {i + 1}/{n}   "
-        "Space play/pause   S slow   R restart   Enter close"
+        f"{state} · {spd} · {i + 1}/{n}   "
+        "Space pause   S slow-mo   R restart   ←/→ step   Enter close"
     )
     tw, th = _text_size(transport, 0.36, 1)
     while transport and tw > w - 40:
