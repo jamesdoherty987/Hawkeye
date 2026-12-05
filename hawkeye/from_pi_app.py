@@ -341,6 +341,7 @@ def run_from_pi(
     preview_decode: dict = {}
     preview_ok = False
     preview_lost_logged = False
+    preview_miss_since = 0.0
     preview_hz = 0.0
     preview_last_mt = 0.0
     # Detect starts OFF — LIVE only until D arms Pi motion + laptop YOLO
@@ -410,7 +411,7 @@ def run_from_pi(
             t_prev = now
             fps_ema = 0.9 * fps_ema + 0.1 * (1.0 / dt)
 
-            # Start page (Dear PyGui)
+            # Start page
             if mode == Mode.START and not started:
                 shell.render()
                 key = shell.poll_key()
@@ -555,6 +556,7 @@ def run_from_pi(
                         dt_prev = max(1e-3, now - preview_last_mt)
                         preview_hz = 0.7 * preview_hz + 0.3 * (1.0 / dt_prev)
                     preview_last_mt = now
+                preview_miss_since = 0.0
                 if not preview_ok:
                     print("  OK Live preview connected  (main window = LIVE 24/7)")
                     preview_ok = True
@@ -585,10 +587,15 @@ def run_from_pi(
                             _flash("Live cameras on - A re-lines posts, D watches shots", 2.5)
                     elif aligned:
                         _flash("Live cameras on - press D when ready to watch for shots", 2.5)
-            elif preview_ok and not preview_lost_logged:
-                print("  ! Live preview stale - is Pi edge still running / mounted?")
-                preview_lost_logged = True
-                preview_ok = False
+            else:
+                # Debounce: Pi JPEGs can miss a few frames during analyze without being dead
+                if preview_miss_since <= 0.0:
+                    preview_miss_since = now
+                elif preview_ok and (now - preview_miss_since) >= 2.5:
+                    if not preview_lost_logged:
+                        print("  ! Live preview stale - is Pi edge still running / mounted?")
+                        preview_lost_logged = True
+                    preview_ok = False
 
             def _live_pair() -> tuple[np.ndarray, np.ndarray]:
                 if preview_cache_l is not None and preview_cache_r is not None:
@@ -598,16 +605,16 @@ def run_from_pi(
                     plane.draw_camera_hud(b, "R", event_rotate, show_north=False)
                     if detect_armed:
                         badge = (
-                            f"WATCHING FOR SHOTS  -  {preview_hz:.1f} Hz"
+                            f"WATCHING  {preview_hz:.0f} Hz"
                             if preview_ok
-                            else "CAMERA FEED STALE  -  detect still on"
+                            else "FEED STALE"
                         )
                         badge_col = ui.PLAY if preview_ok else ui.WARN
                     else:
                         badge = (
-                            f"LIVE VIEW ONLY  -  press D to watch shots  -  {preview_hz:.1f} Hz"
+                            f"VIEW ONLY  {preview_hz:.0f} Hz"
                             if preview_ok
-                            else "NO LIVE FEED  -  is the Pi edge running?"
+                            else "NO LIVE FEED"
                         )
                         badge_col = ui.ACCENT if preview_ok else ui.WARN
                     ui.draw_live_badge(a, badge, badge_col, pulse=pulse)
@@ -780,7 +787,7 @@ def run_from_pi(
                 shell.render()
                 continue
 
-            # Build optional Call canvas (shown in DPG Call panel)
+            # Build optional Call canvas (second window)
             call_canvas = None
             call_title = ""
             call_detail = ""
@@ -842,61 +849,49 @@ def run_from_pi(
             )
             if phase == FromPiPhase.WAIT:
                 if now < live_grace_until:
-                    primary = "Starting live view - press D later to watch for shots"
+                    primary = "Starting live view"
+                elif not preview_ok:
+                    primary = (
+                        "Live feed stale - is the Pi edge running?"
+                        if preview_cache_l is not None
+                        else "Waiting for live cameras from the Pi"
+                    )
+                elif detect_armed:
+                    primary = f"Watching for shots  ({preview_hz:.0f} Hz)"
                 else:
-                    if not preview_ok:
-                        live_state = (
-                            "Feed stale" if preview_cache_l is not None else "No live feed"
-                        )
-                    else:
-                        live_state = "Live cameras"
-                    if detect_armed:
-                        primary = (
-                            f"{live_state}  -  watching for shots  -  "
-                            f"{preview_hz:.1f} Hz  -  Call window on a clip"
-                        )
-                    else:
-                        primary = (
-                            f"{live_state}  -  view only  -  "
-                            f"{preview_hz:.1f} Hz  -  press D to watch for shots"
-                        )
+                    primary = f"View only  ({preview_hz:.0f} Hz)  -  press D to watch for shots"
                 keys = [
-                    "D watch shots" if not detect_armed else "D stop watching",
-                    "I last replay", "A re-line posts", "Q quit",
+                    "D watch" if not detect_armed else "D stop",
+                    "A re-line", "I replay", "Q quit",
                 ]
             elif mode == Mode.ALIGN:
                 if aligned:
                     primary = (
-                        "Yellow posts locked - drag to nudge, Enter to check this clip"
+                        "Posts locked - drag to nudge, Enter to check clip"
                         if current_pkg is not None and not align_from_live
-                        else "Yellow posts locked - drag to nudge, Enter back to live view"
+                        else "Posts locked - drag to nudge, Enter for live view"
                     )
                     keys = (
-                        ["Drag nudge", "Z undo", "Enter check clip", "Q quit"]
+                        ["Drag", "Z undo", "Enter check", "Q quit"]
                         if current_pkg is not None and not align_from_live
-                        else ["Drag nudge", "Z undo", "Enter live", "Q quit"]
+                        else ["Drag", "Z undo", "Enter live", "Q quit"]
                     )
                 else:
-                    primary = "Click BOTTOM then TOP of the far post on the bright camera"
-                    keys = ["Click mark", "Z undo", "C restart", "Q quit"]
+                    primary = "Click BOTTOM then TOP of the far post"
+                    keys = ["Click", "Z undo", "C restart", "Q quit"]
             elif phase == FromPiPhase.PROCESS:
-                primary = "Live cameras stay here - Call window is checking the shot"
+                primary = "Checking shot in Call window - live view stays here"
                 keys = ["Q quit"]
             elif mode == Mode.RESULT:
                 eta = max(0.0, result_until - now) if result_until > now else 0.0
                 copy = _explain(last_event)
-                primary = (
-                    f"{copy.short}  -  {copy.meaning}  -  closes in {eta:.1f}s"
-                )
-                keys = ["Enter close now", "I replay", "Q quit"]
+                primary = f"{copy.short}  -  {copy.meaning}  ({eta:.0f}s)"
+                keys = ["Enter close", "I replay", "Q quit"]
             elif mode == Mode.REPLAY:
                 nrep = max(len(last_event.frames_l) if last_event else 1, 1)
                 copy = _explain(last_event)
-                primary = (
-                    f"Replay {replay_idx + 1}/{nrep}  -  {copy.short}  -  {copy.meaning}"
-                )
-                keys = ["Space pause", "Enter close Call", "Q quit"]
-
+                primary = f"Replay {replay_idx + 1}/{nrep}  -  {copy.short}"
+                keys = ["Space pause", "Enter close", "Q quit"]
             phase_chip = {
                 FromPiPhase.WAIT: ("WATCHING" if detect_armed else "VIEW ONLY"),
                 FromPiPhase.ALIGN_EVENT: "LINE UP",
@@ -904,7 +899,6 @@ def run_from_pi(
                 FromPiPhase.REPLAY: "REPLAY",
                 FromPiPhase.RESULT: "CALL",
             }.get(phase, phase.name)
-            # Dear PyGui: cameras + HUD (no OpenCV chrome)
             align_title = ""
             align_detail = ""
             if mode == Mode.ALIGN:
@@ -936,14 +930,20 @@ def run_from_pi(
             )
             if call_canvas is not None:
                 shell.set_call_frame(call_canvas)
-                shell.show_call(call_title or "CALL", call_detail)
-                if not call_window_open:
-                    call_window_open = True
-                    print("  -> Call panel open")
+                call_col = None
+                if last_event is not None and phase in (
+                    FromPiPhase.REPLAY, FromPiPhase.RESULT,
+                ):
+                    call_col = _explain(last_event).color
+                shell.show_call(
+                    call_title or "CALL",
+                    call_detail,
+                    color=call_col,
+                )
+                call_window_open = True
             elif call_window_open and phase == FromPiPhase.WAIT:
                 close_call_window()
 
-            # Align mouse via DPG (frame-space coords)
             mouse_events = shell.poll_mouse()
             if mode == Mode.ALIGN and view_l is not None and view_r is not None:
                 for mev in mouse_events:

@@ -1397,7 +1397,7 @@ def main() -> int:
             if mode in (Mode.RESULT, Mode.REPLAY) and banner:
                 call_pair = plane.side_by_side_full(disp_l, disp_r)[0]
                 shell.set_call_frame(call_pair)
-                shell.show_call(banner, event_label)
+                shell.show_call(banner, event_label, color=color)
             elif mode not in (Mode.RESULT, Mode.REPLAY):
                 shell.hide_call()
 
