@@ -308,23 +308,27 @@ def event_ball_evidence(result) -> str:
     return ""
 
 
-def should_open_instant_replay(result) -> bool:
-    """
-    Open instant replay only when the clip has frames and ball evidence.
-
-    Evidence = YOLO on either cam, or stereo path / plane crossing.
-    Pure motion with zero detections stays on LIVE (no empty NO DEPTH Call).
-    """
+def can_replay(result) -> bool:
+    """True when the clip has L/R frames — Replay (I) can open."""
     frames_l = getattr(result, "frames_l", None) or []
     frames_r = getattr(result, "frames_r", None) or []
-    if not frames_l or not frames_r:
+    return bool(frames_l) and bool(frames_r)
+
+
+def should_open_instant_replay(result) -> bool:
+    """
+    Auto-open Call after decide when frames exist and there is ball evidence.
+
+    Replay button / I still uses can_replay() so motion clips remain reviewable.
+    """
+    if not can_replay(result):
         return False
     return bool(event_ball_evidence(result))
 
 
 # Rebuilt only when clip size / align changes — stamping every replay frame
 # used to rebuild the full plane and made Call play at ~1 fps.
-_REPLAY_OV_CACHE: dict = {"key": None, "l": None, "r": None, "ver": 3}
+_REPLAY_OV_CACHE: dict = {"key": None, "l": None, "r": None, "ver": 4}
 
 
 def stamp_replay_planes(

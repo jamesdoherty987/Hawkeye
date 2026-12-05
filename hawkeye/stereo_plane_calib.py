@@ -1275,16 +1275,15 @@ def draw_mouth_sheet_2d(
     pin2_uv: tuple[tuple[float, float], tuple[float, float]],
     *,
     bar_thick: int = 2,
-    rungs: int = 8,
+    rungs: int = 12,
     vp: tuple[float, float] | None = None,
     blend: float = 0.22,
 ) -> None:
     """
-    Fill the mouth triangle formed by the two yellow posts, and everything
-    under it (same wedge continued to the far frame edge).
+    See-through mouth net: cross-strings only (no solid fill).
 
-    Geometry: apex = vanishing point (or sky-side meet), base = where the two
-    post lines leave the frame on the ground side → one filled triangle.
+    Covers the full wedge between the two yellow posts from the vanishing
+    point all the way to the frame edge (ground side).
     """
     _ = (bar_thick, blend)
     h, w = img.shape[:2]
@@ -1292,16 +1291,10 @@ def draw_mouth_sheet_2d(
     t0 = np.array([float(pin_uv[1][0]), float(pin_uv[1][1])], dtype=np.float64)
     b1 = np.array([float(pin2_uv[0][0]), float(pin2_uv[0][1])], dtype=np.float64)
     t1 = np.array([float(pin2_uv[1][0]), float(pin2_uv[1][1])], dtype=np.float64)
-    d0 = t0 - b0
-    d1 = t1 - b1
-    if float(np.linalg.norm(d0)) < 1.0 or float(np.linalg.norm(d1)) < 1.0:
+    if float(np.linalg.norm(t0 - b0)) < 1.0 or float(np.linalg.norm(t1 - b1)) < 1.0:
         return
 
-    def _pt(a: np.ndarray) -> tuple[int, int]:
-        return int(round(float(a[0]))), int(round(float(a[1])))
-
     def _border_past(origin: np.ndarray, through: np.ndarray) -> np.ndarray:
-        """From origin through `through`, continue to the image border."""
         d = through - origin
         n = float(np.linalg.norm(d))
         if n < 1e-6:
@@ -1317,7 +1310,15 @@ def draw_mouth_sheet_2d(
             return through.copy()
         return np.array([float(clipped[1][0]), float(clipped[1][1])], dtype=np.float64)
 
-    # Apex of the yellow-post triangle
+    def _seg(p0: np.ndarray, p1: np.ndarray, color=COL_MOUTH_GRID, thick: int = 1) -> None:
+        clipped = _clip_segment_to_image(
+            (float(p0[0]), float(p0[1])),
+            (float(p1[0]), float(p1[1])),
+            w, h,
+        )
+        if clipped is not None:
+            cv2.line(img, clipped[0], clipped[1], color, thick, cv2.LINE_AA)
+
     if vp is not None:
         apex = np.array([float(vp[0]), float(vp[1])], dtype=np.float64)
     else:
@@ -1331,29 +1332,26 @@ def draw_mouth_sheet_2d(
             else (t0 + t1) * 0.5
         )
 
-    # Ground corners: past the bar clicks, away from the apex, to the frame edge
+    # Far edge of the mouth = post lines continued to the frame border
     g0 = _border_past(apex, b0)
     g1 = _border_past(apex, b1)
 
-    # One triangle = mouth + everything under the bar between the posts
-    poly = np.array([_pt(apex), _pt(g0), _pt(g1)], dtype=np.int32)
-    cv2.fillConvexPoly(img, poly, COL_MOUTH_FILL, cv2.LINE_AA)
+    # Outer post edges (light) so the net reads to the screen edge
+    _seg(apex, g0, COL_MOUTH_GRID, 1)
+    _seg(apex, g1, COL_MOUTH_GRID, 1)
 
-    # Light rungs across the wedge
-    n = max(3, int(rungs))
+    # Radial strings between the posts → full wedge to the border
+    n_long = 7
+    for i in range(1, n_long):
+        t = i / float(n_long)
+        through = b0 + t * (b1 - b0)
+        _seg(apex, _border_past(apex, through), COL_MOUTH_GRID, 1)
+
+    # Cross-strings (rungs) from near the VP out to the far edge
+    n = max(6, int(rungs))
     for i in range(1, n + 1):
         f = i / float(n)
-        p0 = apex + f * (g0 - apex)
-        p1 = apex + f * (g1 - apex)
-        if float(np.linalg.norm(p0 - p1)) < 2.0:
-            continue
-        clipped = _clip_segment_to_image(
-            (float(p0[0]), float(p0[1])),
-            (float(p1[0]), float(p1[1])),
-            w, h,
-        )
-        if clipped is not None:
-            cv2.line(img, clipped[0], clipped[1], COL_MOUTH_GRID, 1, cv2.LINE_AA)
+        _seg(apex + f * (g0 - apex), apex + f * (g1 - apex), COL_MOUTH_GRID, 1)
 
 
 def draw_post_ray(
@@ -1476,7 +1474,7 @@ def draw_goal_plane(
         draw_mouth_sheet_2d(
             img, pin_uv, pin2_uv,
             bar_thick=thick,
-            rungs=6 if compact else 8,
+            rungs=10 if compact else 14,
             vp=pin_vp,
             blend=0.22,
         )
@@ -1571,7 +1569,11 @@ def stamp_plane_overlay(
     (replay mouth fill) so the plane reads as a light tint.
     """
     if overlay.shape[:2] != frame.shape[:2]:
-        return
+        # Keep posts locked when LIVE preview size blips — scale, don't drop
+        overlay = cv2.resize(
+            overlay, (frame.shape[1], frame.shape[0]),
+            interpolation=cv2.INTER_NEAREST,
+        )
     mask = overlay.any(axis=2)
     if not mask.any():
         return

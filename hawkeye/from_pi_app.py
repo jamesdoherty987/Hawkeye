@@ -31,6 +31,7 @@ from hawkeye.app_common import (
     pin_from_clicks,
     print_mode_banner,
     event_ball_evidence,
+    can_replay,
     should_open_instant_replay,
     bake_replay_planes,
     stamp_replay_planes,
@@ -924,10 +925,11 @@ def run_from_pi(
                     # Queue is global — show on the right panel so it stays visible
                     if queue_waiting > 0:
                         ui.draw_queue_badge(b if b is not None else a, queue_waiting, pulse=pulse)
-                    # Posts overlay when Align is locked — cached (rebuild was ~1–2 fps)
+                    # Posts overlay when Align is locked — built in align pixel
+                    # space, scaled on stamp so LIVE size blips don't move posts.
                     if snap_l is not None or snap_r is not None:
                         ov_key = (
-                            a.shape[0], a.shape[1], b.shape[0], b.shape[1],
+                            int(img_h), int(img_w),
                             round(float(baseline), 4),
                             None if snap_l is None else id(snap_l),
                             None if snap_r is None else id(snap_r),
@@ -946,6 +948,7 @@ def run_from_pi(
                             vp_r = plane.resolve_post_vp(
                                 Po2, clicks.far_r, clicks.near_r,
                             )
+                            shape_ref = (int(img_h), int(img_w))
                             ov_l = ov_r = None
                             if snap_l is not None:
                                 pin_l = pin_xl = pin2_l = pin2_xl = None
@@ -958,7 +961,7 @@ def run_from_pi(
                                         Po1, clicks.near_l, baseline, extend_up, -half,
                                     )
                                 ov_l = plane.build_plane_overlay(
-                                    a.shape[:2], Po1, baseline, extend_up,
+                                    shape_ref, Po1, baseline, extend_up,
                                     pos_ol, pos_or, "L", affine=snap_l,
                                     posts_only=True,
                                     pin_uv=pin_l, pin_post_x=pin_xl, pin_vp=vp_l,
@@ -975,7 +978,7 @@ def run_from_pi(
                                         Po2, clicks.near_r, baseline, extend_up, +half,
                                     )
                                 ov_r = plane.build_plane_overlay(
-                                    b.shape[:2], Po2, baseline, extend_up,
+                                    shape_ref, Po2, baseline, extend_up,
                                     pos_ol, pos_or, "R", affine=snap_r,
                                     posts_only=True,
                                     pin_uv=pin_r, pin_post_x=pin_xr, pin_vp=vp_r,
@@ -1710,20 +1713,28 @@ def run_from_pi(
                     # D is detect outside replay; inside replay it steps
                     replay_auto = False
                     replay_idx = min(n_rep - 1, replay_idx + 1)
-            elif (
-                key in (ord("i"), ord("I"))
-                and last_event
-                and should_open_instant_replay(last_event)
-                and mode not in (Mode.ALIGN, Mode.START, Mode.REPLAY)
-            ):
-                mode = Mode.REPLAY
-                phase = FromPiPhase.REPLAY
-                popup_until = 0.0
-                replay_idx = 0
-                replay_auto = True
-                replay_speed = 1.0
-                replay_last_advance = now
-                _flash("Instant replay — Space pause · S slow · Enter close", 3.0)
+            elif key in (ord("i"), ord("I")) and mode not in (Mode.ALIGN, Mode.START, Mode.REPLAY):
+                if last_event is not None and can_replay(last_event):
+                    mode = Mode.REPLAY
+                    phase = FromPiPhase.REPLAY
+                    popup_until = 0.0
+                    replay_idx = 0
+                    replay_auto = True
+                    replay_speed = 1.0
+                    replay_last_advance = now
+                    if shell is not None:
+                        copy = _explain(last_event)
+                        shell.show_call(
+                            copy.short,
+                            copy.meaning,
+                            color=copy.color,
+                            replay=True,
+                            queue_waiting=queue_waiting,
+                        )
+                    _flash("Instant replay — Space pause · S slow · Enter close", 3.0)
+                    print("  -> Replay (I)")
+                else:
+                    _flash("No clip to replay yet — wait for a motion recording", 2.5)
 
     finally:
         if stream_client is not None:

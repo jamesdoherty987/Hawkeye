@@ -578,9 +578,9 @@ def main(argv: list[str] | None = None) -> int:
             elif status_reason != last_status_reason:
                 last_status_reason = status_reason
 
-            # LIVE HUD (TCP). Keep a useful Align size idle; shrink only in REC.
+            # LIVE HUD (TCP) — fixed size so yellow posts don't jump when REC starts.
             # Detection still uses recorded clips, not this stream.
-            preview_h, preview_q = (240, 32) if recording else (480, 45)
+            preview_h, preview_q = 480, 45
             if (now - last_endpoint_t) >= 5.0:
                 last_endpoint_t = now
                 pstream.write_endpoint(
