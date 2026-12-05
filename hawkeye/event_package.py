@@ -128,7 +128,13 @@ def write_live_preview(
     quality: int = 55,
     write_meta: bool = False,
 ) -> None:
-    """Atomically refresh preview JPEGs the laptop can show as a live feed."""
+    """
+    Atomically refresh preview JPEGs the laptop can show as a live feed.
+
+    Encodes in-memory then writes bytes — cv2.imwrite() to CIFS often fails with
+    "permission denied" even when the share is writable.
+    """
+    import os
     import cv2  # local: keep event_package import light for non-cv callers
 
     def _scale(img: Any) -> Any:
@@ -139,15 +145,28 @@ def write_live_preview(
         return cv2.resize(img, (max(1, int(w * scale)), max_h), interpolation=cv2.INTER_AREA)
 
     def _atomic_jpg(path: Path, img: Any) -> None:
-        tmp = path.with_name(path.stem + ".tmp.jpg")
-        ok = cv2.imwrite(str(tmp), img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        ok, buf = cv2.imencode(
+            ".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)],
+        )
         if not ok:
             return
+        data = buf.tobytes()
+        tmp = path.with_name(f".{path.stem}.{os.getpid()}.tmp")
         try:
-            tmp.replace(path)
+            tmp.write_bytes(data)
+            try:
+                tmp.replace(path)
+            except OSError:
+                # CIFS sometimes blocks rename-over; overwrite in place
+                path.write_bytes(data)
+                tmp.unlink(missing_ok=True)
         except OSError:
             try:
-                path.write_bytes(tmp.read_bytes())
+                # Last resort: direct overwrite (may tear briefly on laptop)
+                path.write_bytes(data)
+            except OSError:
+                pass
+            try:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
