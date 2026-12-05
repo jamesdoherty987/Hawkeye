@@ -291,6 +291,7 @@ def event_has_ball(result) -> bool:
 
 def event_ball_evidence(result) -> str:
     """Short reason the clip counts as a ball event (or empty if none)."""
+    # Prefer real detector hits — motion-only Pi clips must not open Call
     if event_has_ball(result):
         n = 0
         for fd in getattr(result, "dets", None) or []:
@@ -304,20 +305,15 @@ def event_ball_evidence(result) -> str:
     path = getattr(result, "path_xyz", None) or []
     if path:
         return f"path pts={len(path)}"
-    call = getattr(result, "call", None)
-    val = getattr(call, "value", call)
-    if val in ("goal", "wide", "post"):
-        return f"call={val}"
     return ""
 
 
 def should_open_instant_replay(result) -> bool:
     """
-    Open instant replay when the motion clip has frames and any ball evidence.
+    Open instant replay only when the clip has frames and ball evidence.
 
-    Ball evidence = YOLO hit on either cam, stereo lock, crossing, or a
-    decisive GOAL/WIDE/POST call (offline YOLO can miss boxes but still
-    triangulate / call from sparse hits).
+    Evidence = YOLO on either cam, or stereo path / plane crossing.
+    Pure motion with zero detections stays on LIVE (no empty NO DEPTH Call).
     """
     frames_l = getattr(result, "frames_l", None) or []
     frames_r = getattr(result, "frames_r", None) or []

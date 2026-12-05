@@ -364,10 +364,16 @@ def main(argv: list[str] | None = None) -> int:
                 if res_l.shake or res_r.shake:
                     motion_hits = 0
                     motion = False
-                elif hit_l or hit_r:
+                elif hit_l and hit_r:
+                    # Both cams — cuts single-cam IR flicker / person-walk ghosts
                     motion_hits += 1
                     motion_seen = True
                     motion = motion_hits >= hit_need
+                elif hit_l or hit_r:
+                    # One cam only: show LIVE badge but do not start REC yet
+                    motion_seen = True
+                    motion_hits = 0
+                    motion = False
                 else:
                     motion_hits = 0
                     motion = False

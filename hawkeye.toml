@@ -43,12 +43,12 @@ datasheet_height = 800
 # ── Live pipeline (Pi / laptop efficiency) ───────────────────────────────────
 [pipeline]
 process_every = 2              # WATCH: run motion every Nth frame (1 = every frame)
-imgsz = 256                    # YOLO input size (256 faster Pi default; 320/416 more accurate)
+imgsz = 416                    # YOLO size on laptop decide (--from-pi bumps to ≥416)
 buffer_scale = 0.5             # downscale recorded event frames
 pre_roll_s = 1.2               # seconds kept before ball confirm
 lost_s = 0.8                   # both cams miss ball → end REC
 confirm_s = 1.4                # motion without ball → back to WATCH
-yolo_conf = 0.30
+yolo_conf = 0.18               # 0.30 was missing small/dark balls on NOIR; laptop can afford this
 yolo_stride_check = 3          # CHECK: YOLO every N frames
 yolo_stride_rec = 4            # REC: YOLO every N frames (3–4 for Pi)
 min_track_frames = 6           # discard shorter clips
@@ -59,13 +59,13 @@ crop_yolo = false              # motion-crop YOLO (heavier; leave off on Pi)
 # ── Motion gate (stricter = fewer false clips from camera nudges) ────────────
 [motion]
 warmup_frames = 12
-min_blob_area = 120.0           # ignore tiny speckles (at motion_scale)
+min_blob_area = 160.0           # ignore tiny speckles (at motion_scale)
 max_blob_area = 14000.0
-diff_threshold = 36             # higher = less sensitive to tiny brightness change
+diff_threshold = 40             # higher = less sensitive to IR flicker / brightness pop
 motion_scale = 0.5              # run detector at this image scale
-cooldown_s = 1.5                # ignore motion after empty CHECK / clip
-max_mask_frac = 0.045           # if >4.5% of frame moves → treat as camera shake
-hit_frames = 3                  # need this many hits in a row before REC/CHECK
+cooldown_s = 2.0                # ignore motion after empty CHECK / clip
+max_mask_frac = 0.040           # if >4% of frame moves → treat as camera shake
+hit_frames = 4                  # need this many hits in a row before REC/CHECK
 
 # ── Stereo decide / triangulation ────────────────────────────────────────────
 [decide]

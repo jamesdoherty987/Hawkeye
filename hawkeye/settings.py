@@ -44,12 +44,12 @@ class AppSettings:
 
     # pipeline
     process_every: int = 2
-    imgsz: int = 256
+    imgsz: int = 416
     buffer_scale: float = 0.5
     pre_roll_s: float = 1.2
     lost_s: float = 0.8
     confirm_s: float = 1.4
-    yolo_conf: float = 0.30
+    yolo_conf: float = 0.18
     yolo_stride_check: int = 3
     yolo_stride_rec: int = 4
     min_track_frames: int = 6
@@ -57,15 +57,15 @@ class AppSettings:
     show_plane: bool = True
     crop_yolo: bool = False
 
-    # motion (stricter defaults — ignore tiny camera nudges)
+    # motion (stricter defaults — ignore tiny camera nudges / IR flicker)
     motion_warmup_frames: int = 12
-    motion_min_blob_area: float = 120.0
+    motion_min_blob_area: float = 160.0
     motion_max_blob_area: float = 14000.0
-    motion_diff_threshold: int = 36
+    motion_diff_threshold: int = 40
     motion_scale: float = 0.5
-    motion_cooldown_s: float = 1.5
-    motion_max_mask_frac: float = 0.045  # >this fraction moving = camera shake
-    motion_hit_frames: int = 3  # consecutive hits before WATCH→REC / CHECK
+    motion_cooldown_s: float = 2.0
+    motion_max_mask_frac: float = 0.040  # >this fraction moving = camera shake
+    motion_hit_frames: int = 4  # consecutive hits before WATCH→REC / CHECK
 
     # decide
     plane_cross_m: float = 0.05

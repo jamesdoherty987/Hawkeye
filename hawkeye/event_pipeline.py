@@ -13,6 +13,7 @@ live — no full YOLO re-pass by default) and returns GOAL / WIDE / POST / NO_CR
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from collections import deque
@@ -37,8 +38,10 @@ CONFIRM_ARM_S = 1.4
 MIN_TRACK_FRAMES = 6
 MAX_BUFFER_S = 12.0
 BUFFER_SCALE = 0.5
-DEFAULT_IMGSZ = 256
+DEFAULT_IMGSZ = 416  # laptop from-Pi decide; edge Pi does not run YOLO
 MIN_STEREO_FOR_CALL = 2
+# Cap YOLO passes on long Pi clips so the UI does not freeze for minutes
+MAX_YOLO_PASSES = 48
 
 
 class PlayPhase(Enum):
@@ -503,7 +506,7 @@ def decide_from_video_files(
     pos_r: np.ndarray,
     baseline: float,
     imgsz: int = DEFAULT_IMGSZ,
-    conf: float = 0.30,
+    conf: float = 0.18,
     yolo_stride: int = 1,
     max_frames: int = 600,
     rotate_deg: int = 0,
@@ -529,11 +532,11 @@ def decide_from_video_files(
     frames_l: list[np.ndarray] = []
     frames_r: list[np.ndarray] = []
     dets: list[FrameDet] = []
-    stride = max(1, int(yolo_stride))
     # Hold last YOLO result only across stride gaps — clear on a real miss.
     last_det_l = last_det_r = None
     fps = float(cap_l.get(cv2.CAP_PROP_FPS) or 0.0) or 25.0
-
+    # First pass: decode only (fast). Second: YOLO on a stride so long clips
+    # do not lock the GIL / freeze Qt for minutes.
     try:
         i = 0
         while i < max_frames:
@@ -541,51 +544,71 @@ def decide_from_video_files(
             ok_r, fr_r = cap_r.read()
             if not ok_l or fr_l is None or not ok_r or fr_r is None:
                 break
-            view_l = plane.orient_frame(fr_l, rotate_deg)
-            view_r = plane.orient_frame(fr_r, rotate_deg)
-            frames_l.append(view_l)
-            frames_r.append(view_r)
-            if i % stride == 0:
-                try:
-                    last_det_l, last_det_r = plane.detect_both(
-                        model, view_l, view_r, conf, ball_classes, imgsz=imgsz,
-                    )
-                except Exception:  # noqa: BLE001
-                    # Keep prior hit across a single predict glitch; clear only on
-                    # a clean empty result from detect_both.
-                    pass
-            dets.append(FrameDet(det_l=last_det_l, det_r=last_det_r))
+            frames_l.append(plane.orient_frame(fr_l, rotate_deg))
+            frames_r.append(plane.orient_frame(fr_r, rotate_deg))
             i += 1
     finally:
         cap_l.release()
         cap_r.release()
 
-    if len(frames_l) < MIN_TRACK_FRAMES:
+    n = len(frames_l)
+    if n < MIN_TRACK_FRAMES:
         return EventResult(
             call=EventCall.SHORT,
             banner="TOO SHORT",
-            n_frames=len(frames_l),
+            n_frames=n,
             frames_l=frames_l,
             frames_r=frames_r,
-            dets=dets,
-            message=f"clip too short ({len(frames_l)} frames)",
+            dets=[FrameDet() for _ in range(n)],
+            message=f"clip too short ({n} frames)",
         )
+
+    stride = max(1, int(yolo_stride))
+    if n / stride > MAX_YOLO_PASSES:
+        stride = max(stride, int(math.ceil(n / MAX_YOLO_PASSES)))
+    imgsz = max(320, int(imgsz))
+    conf = float(conf)
+
+    hits_l = hits_r = hits_both = 0
+    for i, (view_l, view_r) in enumerate(zip(frames_l, frames_r)):
+        if i % stride == 0:
+            try:
+                last_det_l, last_det_r = plane.detect_both(
+                    model, view_l, view_r, conf, ball_classes, imgsz=imgsz,
+                )
+            except Exception:  # noqa: BLE001
+                # Keep prior hit across a single predict glitch.
+                pass
+            # Yield so Qt can paint LIVE while this worker runs
+            time.sleep(0)
+            if last_det_l is not None:
+                hits_l += 1
+            if last_det_r is not None:
+                hits_r += 1
+            if last_det_l is not None and last_det_r is not None:
+                hits_both += 1
+        dets.append(FrameDet(det_l=last_det_l, det_r=last_det_r))
 
     result = decide_from_dets(dets, P1, P2, pos_l, pos_r, baseline)
     result.frames_l = frames_l
     result.frames_r = frames_r
     result.dets = dets
-    result.n_frames = len(frames_l)
+    result.n_frames = n
     n_hits = sum(
         1 for fd in dets
         if fd.det_l is not None or fd.det_r is not None
     )
     result.message = (
         f"{result.message}; offline fps≈{fps:.1f} stride={stride} "
-        f"yolo_hits={n_hits}/{len(dets)}"
+        f"imgsz={imgsz} conf={conf:.2f} "
+        f"yolo_hits={n_hits}/{n} (L={hits_l} R={hits_r} both={hits_both})"
     )
-    try:
-        save_event(result, fps)
-    except Exception as exc:  # noqa: BLE001
-        result.message = f"{result.message}; save failed: {exc}"
+
+    def _save_bg(res: EventResult = result, clip_fps: float = fps) -> None:
+        try:
+            save_event(res, clip_fps)
+        except Exception as exc:  # noqa: BLE001
+            print(f"  ! Event save failed: {exc}")
+
+    threading.Thread(target=_save_bg, daemon=True).start()
     return result

@@ -475,6 +475,12 @@ def main() -> int:
     # flip_ud: CLI overrides cfg.FLIP_UD; default None means use cfg value
     flip_ud: bool = bool(cfg.FLIP_UD) if args.flip_ud is None else bool(args.flip_ud)
     yolo_imgsz = max(160, int(args.imgsz))
+    # Laptop --from-pi decide needs a sharper YOLO pass than the Pi live default
+    from_pi_conf = float(args.conf)
+    if want_from_pi:
+        yolo_imgsz = max(yolo_imgsz, 416)
+        if from_pi_conf > 0.20:
+            from_pi_conf = 0.18
     enable_crop = bool(args.crop)
     ae_enabled = not bool(args.no_ae)
     buf_scale = float(np.clip(args.buffer_scale, 0.25, 1.0))
@@ -508,6 +514,10 @@ def main() -> int:
             )
         else:
             print(f"  ✓ Live preview readable from {events_dir}")
+        print(
+            f"  From-Pi YOLO  imgsz={yolo_imgsz}  conf={from_pi_conf:.2f}  "
+            f"(laptop decide; Pi only records motion)"
+        )
         return run_from_pi(
             events_dir=events_dir,
             settings=settings,
@@ -521,7 +531,7 @@ def main() -> int:
             rotate_deg=rotate_deg,
             yolo_imgsz=yolo_imgsz,
             model_path=model_path,
-            conf=float(args.conf),
+            conf=from_pi_conf,
             no_help=bool(args.no_help),
         )
 

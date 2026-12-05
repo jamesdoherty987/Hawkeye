@@ -1692,6 +1692,30 @@ def load_ball_model(model_str: str) -> tuple[YOLO, list[int] | None]:
     return model, ([SPORTS_BALL_CLASS] if is_coco else None)
 
 
+def _plausible_ball_xyxy(
+    xyxy,
+    shape_hw: tuple[int, int],
+    *,
+    min_frac: float = 0.00035,
+    max_frac: float = 0.085,
+    max_aspect: float = 2.8,
+) -> bool:
+    """Reject tiny speckles and giant furniture / whole-frame false positives."""
+    h, w = int(shape_hw[0]), int(shape_hw[1])
+    if h < 2 or w < 2:
+        return False
+    x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
+    bw = max(0.0, x2 - x1)
+    bh = max(0.0, y2 - y1)
+    if bw < 2.0 or bh < 2.0:
+        return False
+    frac = (bw * bh) / float(w * h)
+    if frac < min_frac or frac > max_frac:
+        return False
+    aspect = max(bw, bh) / max(min(bw, bh), 1e-6)
+    return aspect <= max_aspect
+
+
 def detect_both(
     model: YOLO,
     frame_l,
@@ -1706,24 +1730,32 @@ def detect_both(
         imgsz=int(imgsz),
         verbose=False,
         device=device,
-        max_det=1,
+        max_det=3,
     )
     if classes:
         kw["classes"] = classes
     results = model.predict([frame_l, frame_r], **kw)
 
-    def best(res):
+    def best(res, shape_hw):
         if res.boxes is None or len(res.boxes) == 0:
             return None
         boxes = res.boxes
-        i = int(boxes.conf.argmax())
-        xyxy = boxes.xyxy[i].cpu().numpy()
-        c = float(boxes.conf[i])
-        cx = 0.5 * (xyxy[0] + xyxy[2])
-        cy = 0.5 * (xyxy[1] + xyxy[3])
-        return cx, cy, c, xyxy
+        order = boxes.conf.argsort(descending=True)
+        for idx in order:
+            i = int(idx)
+            xyxy = boxes.xyxy[i].cpu().numpy()
+            if not _plausible_ball_xyxy(xyxy, shape_hw):
+                continue
+            c = float(boxes.conf[i])
+            cx = 0.5 * (xyxy[0] + xyxy[2])
+            cy = 0.5 * (xyxy[1] + xyxy[3])
+            return cx, cy, c, xyxy
+        return None
 
-    return best(results[0]), best(results[1])
+    return (
+        best(results[0], frame_l.shape[:2]),
+        best(results[1], frame_r.shape[:2]),
+    )
 
 
 class BallDetectScheduler:

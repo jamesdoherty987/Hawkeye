@@ -477,7 +477,7 @@ def run_from_pi(
         f"  Plane     {'ready' if aligned else 'Align on LIVE feed (no D needed)'}\n"
         f"  Live      main window = LIVE dual feed (preview JPEGs from Pi)\n"
         f"  Detect    OFF until you press D  (writes DETECT_ON -> Pi motion/REC)\n"
-        f"  Call      Hawkeye Call window for analyze / replay / decision (auto-closes)\n"
+        f"  Call      Hawkeye Call window for analyze / replay (Enter closes)\n"
         f"  Keys      A align  ·  D detect  ·  I replay  ·  Q quit\n"
         f"  Pi runs:  python -m hawkeye.edge --out /mnt/share/pi_events\n"
         f"  Folder    {events_dir}\n"
