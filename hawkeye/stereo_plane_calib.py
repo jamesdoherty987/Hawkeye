@@ -1151,12 +1151,18 @@ def resolve_post_vp(
     far_pts: list[tuple[int, int]] | None = None,
     near_pts: list[tuple[int, int]] | None = None,
 ) -> tuple[float, float] | None:
-    """Camera vertical VP first; fall back to far∩near click intersection."""
+    """
+    Shared VP for drawing: far∩near click-lines first (passes through marks).
+
+    Camera vertical VP is only a last resort when click lines are parallel /
+    missing — it must never redefine a post away from the two clicks.
+    """
+    vp = _vanishing_from_posts(far_pts or [], near_pts or [])
+    if vp is not None:
+        return vp
     if P is not None:
-        vp = vertical_vanishing_point(P)
-        if vp is not None:
-            return vp
-    return _vanishing_from_posts(far_pts or [], near_pts or [])
+        return vertical_vanishing_point(P)
+    return None
 
 
 def draw_post_ray(
@@ -1169,43 +1175,38 @@ def draw_post_ray(
     extend: float = 50.0,
 ) -> None:
     """
-    Draw one upright through the bar click, VP-aware:
+    Draw one upright through BOTH clicks:
 
-      frame edge  ←  bar (1st click)  →  shared vertical VP
+      frame edge  ←  bar (1st)  →  sky (2nd)  →  shared VP (if known)
 
-    When vp is set (from camera pitch or far∩near), the line is the true
-    image of a world-vertical through the bar mark — both posts converge.
-    Otherwise falls back to the bar→sky click chord extended to the borders.
+    Direction always follows the marked segment so the line hits both points.
+    When vp lies on the sky side of that segment (far∩near), the sky end
+    stops at / aims at that VP so both posts converge — not a full-frame chord
+    past the VP. Past the bar always runs back to the frame border.
     """
     b = np.array([float(bot[0]), float(bot[1])], dtype=np.float64)
     t = np.array([float(top[0]), float(top[1])], dtype=np.float64)
     d = t - b
     n = float(np.linalg.norm(d))
-    if n < 2.0 and vp is None:
+    if n < 2.0:
         return
+    u = d / n
 
-    if vp is not None:
-        # Physical upright: through bar click toward vertical vanishing point
-        u = np.array([float(vp[0]), float(vp[1])], dtype=np.float64) - b
-        un = float(np.linalg.norm(u))
-        if un < 1e-6:
-            if n < 2.0:
-                return
-            u = d
-            un = n
-    else:
-        if n < 2.0:
-            return
-        u = d
-        un = n
-    u = u / un
-
-    span = max(float(img.shape[0]), float(img.shape[1]), n if n > 1 else un) * max(
-        extend, 8.0
-    )
-    # Both ways: back to frame edge past bar; forward to VP (may be off-frame)
+    span = max(float(img.shape[0]), float(img.shape[1]), n) * max(extend, 8.0)
+    # Always back past the bar to the frame edge (along the click line)
     start = b - span * u
-    end = b + span * u
+
+    # Sky side: stop at shared VP when it sits on this click-line past the sky mark
+    end = t + span * u
+    if vp is not None:
+        v = np.array([float(vp[0]), float(vp[1])], dtype=np.float64)
+        # On the sky side of the bar, and not behind the bar along the segment
+        along = float(np.dot(v - b, u))
+        # Must lie close to the click line (same upright), else ignore
+        perp = float(np.linalg.norm((v - b) - along * u))
+        if along >= n * 0.5 and perp <= 12.0:
+            end = v
+
     clipped = _clip_segment_to_image(
         (float(start[0]), float(start[1])),
         (float(end[0]), float(end[1])),
