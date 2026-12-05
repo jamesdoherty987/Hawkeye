@@ -96,6 +96,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Ignore DETECT_ON file (always motion/REC) — debug only",
     )
+    parser.add_argument(
+        "--preview-fps",
+        type=float,
+        default=15.0,
+        help="LIVE JPEG rate to the laptop over the share (default 15; "
+             "30 is heavy on Pi CPU + CIFS, try 15 first)",
+    )
     parser.add_argument("--preview", action="store_true", help="Show OpenCV preview")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--config", type=str, default=None)
@@ -182,12 +189,15 @@ def main(argv: list[str] | None = None) -> int:
     last_detect_check_t = 0.0
     publish_lock = threading.Lock()
     publish_busy = False
+    preview_fps = float(np.clip(args.preview_fps, 1.0, 30.0))
+    preview_every_s = 1.0 / preview_fps
 
     print(
         f"\n  Hawkeye Pi capture\n"
         f"  Cams     L={cam_l}  R={cam_r}  rotate={rotate_deg}\n"
         f"  Saving to {events_dir}\n"
-        f"  LIVE     fast JPEG preview always (does not pause for clips)\n"
+        f"  LIVE     JPEG preview ~{preview_fps:.0f} fps over share "
+        f"(--preview-fps; 30 is max, often too heavy)\n"
         f"  Detect   OFF until laptop presses D (writes {pkg.DETECT_ON_NAME})\n"
         f"  Motion every {process_every} frame(s)  "
         f"pre-roll={pre_roll_s:.1f}s  lost={lost_s:.1f}s  max={max_s:.1f}s\n"
@@ -287,10 +297,10 @@ def main(argv: list[str] | None = None) -> int:
                     motion_l.reset()
                     motion_r.reset()
 
-            # LIVE preview: faster when detect off (no clip I/O competing)
-            preview_every_s = 0.10 if not detect_armed else 0.25
-            preview_h = 288 if not detect_armed else 320
-            preview_q = 50 if not detect_armed else 45
+            # LIVE JPEG stream (rate from --preview-fps). Same on/off detect.
+            preview_h = 240 if preview_fps >= 20 else 288
+            # Slightly lower JPEG quality while REC so CIFS + clip encode stay happy
+            preview_q = 35 if recording else (40 if preview_fps >= 20 else 50)
             if now - last_preview_t >= preview_every_s:
                 try:
                     pkg.write_live_preview(
@@ -299,14 +309,23 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     last_preview_t = now
                     if not preview_logged:
+                        pl = events_dir / pkg.PREVIEW_LEFT
+                        pr = events_dir / pkg.PREVIEW_RIGHT
                         print(
-                            "  Live preview writing → shared folder "
-                            f"(~{1.0 / preview_every_s:.0f} fps JPEG)"
+                            "  ✓ Live preview writing → shared folder "
+                            f"(~{1.0 / preview_every_s:.0f} fps)  "
+                            f"{pl.name}={pl.stat().st_size}B  {pr.name}={pr.stat().st_size}B"
                         )
                         preview_logged = True
                 except Exception as exc:  # noqa: BLE001
-                    if frame_i % 120 == 0:
-                        print(f"  preview write skipped: {exc}", file=sys.stderr)
+                    # Always show the first failures — silent CIFS denials look like “no LIVE”
+                    if (not preview_logged) or frame_i % 60 == 0:
+                        print(f"  ✗ preview write failed: {exc}", file=sys.stderr)
+                        print(
+                            f"     Tried {events_dir} — on Pi run: "
+                            f"echo test > {events_dir}/write_test.txt",
+                            file=sys.stderr,
+                        )
 
             motion = False
             if detect_armed and frame_i % process_every == 0:

@@ -684,6 +684,10 @@ def run_from_pi(
                 replay_idx = int(np.clip(replay_idx, 0, n - 1))
                 call_l = last_event.frames_l[replay_idx].copy()
                 call_r = last_event.frames_r[replay_idx].copy()
+                if last_event.dets and replay_idx < len(last_event.dets):
+                    fd = last_event.dets[replay_idx]
+                    ui.paint_ball_det(call_l, fd.det_l)
+                    ui.paint_ball_det(call_r, fd.det_r)
                 if last_event.frame_xyz and replay_idx < len(last_event.frame_xyz):
                     distance_xyz = last_event.frame_xyz[replay_idx]
                     if distance_xyz:
@@ -710,6 +714,10 @@ def run_from_pi(
                 if last_event.frames_l:
                     call_l = last_event.frames_l[-1].copy()
                     call_r = last_event.frames_r[-1].copy()
+                    if last_event.dets:
+                        fd = last_event.dets[-1]
+                        ui.paint_ball_det(call_l, fd.det_l)
+                        ui.paint_ball_det(call_r, fd.det_r)
                 else:
                     call_l, call_r = _live_pair()
                 ball_call, banner, color = _call_style(last_event)
@@ -903,10 +911,30 @@ def run_from_pi(
                 if not call_window_open:
                     cv2.namedWindow(CALL_WINDOW, cv2.WINDOW_NORMAL)
                     cv2.resizeWindow(CALL_WINDOW, 1100, 620)
-                    cv2.moveWindow(CALL_WINDOW, 120, 120)
+                    # Place above / overlapping main so it isn't buried behind
+                    main_pos = None
+                    try:
+                        main_pos = cv2.getWindowImageRect(WINDOW)
+                    except cv2.error:
+                        main_pos = None
+                    if main_pos and len(main_pos) >= 2:
+                        cv2.moveWindow(CALL_WINDOW, int(main_pos[0]) + 40, int(main_pos[1]) + 40)
+                    else:
+                        cv2.moveWindow(CALL_WINDOW, 80, 60)
+                    try:
+                        cv2.setWindowProperty(
+                            CALL_WINDOW, cv2.WND_PROP_TOPMOST, 1,
+                        )
+                    except cv2.error:
+                        pass
                     call_window_open = True
-                    print("  → opened Hawkeye Call window")
+                    print("  -> opened Hawkeye Call window (on top)")
                 cv2.imshow(CALL_WINDOW, call_canvas)
+                # Re-assert topmost so Windows doesn't bury it under LIVE
+                try:
+                    cv2.setWindowProperty(CALL_WINDOW, cv2.WND_PROP_TOPMOST, 1)
+                except cv2.error:
+                    pass
             elif call_window_open and phase == FromPiPhase.WAIT:
                 try:
                     cv2.destroyWindow(CALL_WINDOW)

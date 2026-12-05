@@ -63,6 +63,32 @@ def _fill_round(
     cv2.addWeighted(overlay, alpha, roi, 1.0 - alpha, 0, roi)
 
 
+# OpenCV Hershey fonts are ASCII-only — Unicode shows up as "???"
+_ASCII_MAP = str.maketrans({
+    "\u2014": "-",   # —
+    "\u2013": "-",   # –
+    "\u00b7": "-",   # ·
+    "\u2022": "-",   # •
+    "\u2026": "...", # …
+    "\u2192": "->",  # →
+    "\u2190": "<-",  # ←
+    "\u2713": "OK",  # ✓
+    "\u2717": "X",   # ✗
+    "\u2605": "*",   # ★
+    "\u25c6": "*",   # ◆
+    "\u201c": '"',   # “
+    "\u201d": '"',   # ”
+    "\u2018": "'",   # ‘
+    "\u2019": "'",   # ’
+    "\u2248": "~",   # ≈
+})
+
+
+def _ascii(s: str) -> str:
+    t = str(s).translate(_ASCII_MAP)
+    return t.encode("ascii", "replace").decode("ascii")
+
+
 def _text(
     img: np.ndarray,
     s: str,
@@ -71,12 +97,34 @@ def _text(
     color: tuple[int, int, int],
     thick: int = 1,
 ) -> None:
-    cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA)
+    cv2.putText(
+        img, _ascii(s), org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA,
+    )
 
 
 def _text_size(s: str, scale: float, thick: int = 1) -> tuple[int, int]:
-    (tw, th), _ = cv2.getTextSize(s, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
+    (tw, th), _ = cv2.getTextSize(
+        _ascii(s), cv2.FONT_HERSHEY_SIMPLEX, scale, thick,
+    )
     return tw, th
+
+
+def paint_ball_det(
+    img: np.ndarray,
+    det,
+    color: tuple[int, int, int] = (0, 255, 255),
+) -> None:
+    """Draw YOLO ball box + centre from (cx, cy, conf, xyxy)."""
+    if det is None or img is None:
+        return
+    try:
+        x1, y1, x2, y2 = map(int, det[3])
+        cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+        cv2.circle(img, (int(det[0]), int(det[1])), 5, color, -1)
+        conf = float(det[2])
+        _text(img, f"ball {conf:.2f}", (x1, max(18, y1 - 6)), 0.45, color, 1)
+    except (TypeError, ValueError, IndexError):
+        return
 
 
 def _chip(

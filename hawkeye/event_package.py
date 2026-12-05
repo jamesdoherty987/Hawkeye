@@ -160,12 +160,15 @@ def write_live_preview(
                 # CIFS sometimes blocks rename-over; overwrite in place
                 path.write_bytes(data)
                 tmp.unlink(missing_ok=True)
-        except OSError:
+        except OSError as exc:
             try:
                 # Last resort: direct overwrite (may tear briefly on laptop)
                 path.write_bytes(data)
-            except OSError:
-                pass
+            except OSError as exc2:
+                raise OSError(
+                    f"preview write failed for {path.name}: {exc2} "
+                    f"(tmp also failed: {exc})"
+                ) from exc2
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
@@ -174,6 +177,12 @@ def write_live_preview(
     events_dir.mkdir(parents=True, exist_ok=True)
     _atomic_jpg(events_dir / PREVIEW_LEFT, _scale(frame_l))
     _atomic_jpg(events_dir / PREVIEW_RIGHT, _scale(frame_r))
+    # Confirm bytes landed — CIFS can "succeed" poorly; missing files break LIVE
+    if not (events_dir / PREVIEW_LEFT).is_file() or not (events_dir / PREVIEW_RIGHT).is_file():
+        raise OSError(
+            f"preview files missing after write in {events_dir} "
+            "(check CIFS mount permissions / remount)"
+        )
     # Meta is optional — skipping it avoids an extra CIFS write every frame
     if write_meta:
         try:
