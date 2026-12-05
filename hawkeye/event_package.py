@@ -124,8 +124,8 @@ def write_live_preview(
     frame_l: Any,
     frame_r: Any,
     *,
-    max_h: int = 360,
-    quality: int = 55,
+    max_h: int = 480,
+    quality: int = 70,
     write_meta: bool = False,
 ) -> None:
     """

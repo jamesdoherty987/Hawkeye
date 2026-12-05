@@ -377,10 +377,6 @@ def run_from_pi(
         int(settings.window_width),
         int(settings.window_height),
         title="Hawkeye",
-        cam_w=720,
-        cam_h=540,
-        call_w=1100,
-        call_h=400,
     )
     shell.build(
         start_info={

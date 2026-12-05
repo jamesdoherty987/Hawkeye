@@ -305,9 +305,13 @@ def main(argv: list[str] | None = None) -> int:
                     motion_r.reset()
 
             # LIVE JPEG stream (rate from --preview-fps). Same on/off detect.
-            preview_h = 240 if preview_fps >= 20 else 288
-            # Slightly lower JPEG quality while REC so CIFS + clip encode stay happy
-            preview_q = 35 if recording else (40 if preview_fps >= 20 else 50)
+            # Keep preview tall enough that the laptop UI stays sharp (avoid 240→upscale mush).
+            if recording:
+                preview_h, preview_q = 360, 45
+            elif preview_fps >= 20:
+                preview_h, preview_q = 420, 60
+            else:
+                preview_h, preview_q = 480, 70
             if now - last_preview_t >= preview_every_s:
                 try:
                     pkg.write_live_preview(
