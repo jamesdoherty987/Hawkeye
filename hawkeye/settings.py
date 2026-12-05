@@ -43,7 +43,7 @@ class AppSettings:
     datasheet_height: int = 800
 
     # pipeline
-    process_every: int = 2
+    process_every: int = 1
     imgsz: int = 416
     buffer_scale: float = 0.5
     pre_roll_s: float = 1.2
@@ -65,7 +65,7 @@ class AppSettings:
     motion_scale: float = 0.5
     motion_cooldown_s: float = 2.0
     motion_max_mask_frac: float = 0.040  # >this fraction moving = camera shake
-    motion_hit_frames: int = 4  # consecutive hits before WATCH→REC / CHECK
+    motion_hit_frames: int = 2  # both-cam streak before REC (fast balls are brief)
 
     # decide
     plane_cross_m: float = 0.05

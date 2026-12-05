@@ -128,6 +128,11 @@ def write_live_status(
     motion: bool = False,
     recording: bool = False,
     hits: int = 0,
+    need: int = 0,
+    hit_l: bool = False,
+    hit_r: bool = False,
+    reason: str = "",
+    note: str = "",
 ) -> None:
     """Lightweight Pi→laptop live state (motion / REC) next to the preview JPEGs."""
     path = Path(events_dir) / PREVIEW_STATUS
@@ -137,6 +142,11 @@ def write_live_status(
         "motion": bool(motion),
         "recording": bool(recording),
         "hits": int(hits),
+        "need": int(need),
+        "hit_l": bool(hit_l),
+        "hit_r": bool(hit_r),
+        "reason": str(reason or ""),
+        "note": str(note or ""),
     }
     try:
         path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
@@ -246,6 +256,11 @@ def write_live_preview(
             motion=bool(status.get("motion")),
             recording=bool(status.get("recording")),
             hits=int(status.get("hits") or 0),
+            need=int(status.get("need") or 0),
+            hit_l=bool(status.get("hit_l")),
+            hit_r=bool(status.get("hit_r")),
+            reason=str(status.get("reason") or ""),
+            note=str(status.get("note") or ""),
         )
 
 

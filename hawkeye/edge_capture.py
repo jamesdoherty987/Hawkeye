@@ -213,7 +213,11 @@ def main(argv: list[str] | None = None) -> int:
         max_mask_frac=settings.motion_max_mask_frac,
     )
     hit_need = max(1, int(settings.motion_hit_frames))
+    # One-cam ball is common looking up — slightly longer streak than both-cam
+    hit_need_one = max(hit_need + 1, 3)
     motion_hits = 0
+    both_hits = 0
+    one_hits = 0
 
     preroll_n = 30
     preroll_l: deque[np.ndarray] = deque(maxlen=preroll_n)
@@ -233,6 +237,8 @@ def main(argv: list[str] | None = None) -> int:
     preview_logged = False
     detect_armed = False
     last_detect_check_t = 0.0
+    last_status_reason = ""
+    last_reason_log_t = 0.0
     publish_lock = threading.Lock()
     publish_busy = False
     preview_fps = float(np.clip(args.preview_fps, 1.0, 30.0))
@@ -246,7 +252,8 @@ def main(argv: list[str] | None = None) -> int:
         f"(--preview-fps; 30 is max, often too heavy)\n"
         f"  Detect   OFF until laptop presses D (writes {pkg.DETECT_ON_NAME})\n"
         f"  Motion every {process_every} frame(s)  "
-        f"need {hit_need} hits  thr={settings.motion_diff_threshold}  "
+        f"need both-cams×{hit_need} or one-cam×{hit_need_one}  "
+        f"thr={settings.motion_diff_threshold}  "
         f"min_area={settings.motion_min_blob_area:.0f}  "
         f"pre-roll={pre_roll_s:.1f}s  lost={lost_s:.1f}s  max={max_s:.1f}s\n"
         f"  Laptop:  python hawkeye.py --from-pi\n"
@@ -331,7 +338,7 @@ def main(argv: list[str] | None = None) -> int:
 
             if want_detect != detect_armed:
                 detect_armed = want_detect
-                motion_hits = 0
+                motion_hits = both_hits = one_hits = 0
                 if detect_armed:
                     print("  -> DETECT ON (laptop armed) - motion clips enabled")
                     motion_l.reset()
@@ -349,6 +356,20 @@ def main(argv: list[str] | None = None) -> int:
             # Motion before preview so LIVE status can flash on the laptop while it happens
             motion = False
             motion_seen = False
+            hit_l = hit_r = False
+            status_reason = "watch"
+            status_note = "Watching for motion on both cameras"
+            status_need = hit_need
+            if not detect_armed:
+                status_reason = "detect_off"
+                status_note = "Detect OFF — press D on the laptop"
+            elif now < cooldown_until:
+                status_reason = "cooldown"
+                left = max(0.0, cooldown_until - now)
+                status_note = f"Cooldowning after last clip ({left:.1f}s)"
+            elif recording:
+                status_reason = "recording"
+                status_note = "Recording motion clip…"
             if detect_armed and frame_i % process_every == 0:
                 scale = float(settings.motion_scale)
                 if scale < 0.99:
@@ -362,25 +383,61 @@ def main(argv: list[str] | None = None) -> int:
                 hit_l = res_l.ready and is_significant_motion(res_l)
                 hit_r = res_r.ready and is_significant_motion(res_r)
                 if res_l.shake or res_r.shake:
-                    motion_hits = 0
+                    motion_hits = both_hits = one_hits = 0
                     motion = False
+                    status_reason = "shake"
+                    status_note = "Ignored — whole-frame shake / light pop"
                 elif hit_l and hit_r:
-                    # Both cams — cuts single-cam IR flicker / person-walk ghosts
-                    motion_hits += 1
+                    one_hits = 0
+                    both_hits += 1
+                    motion_hits = both_hits
                     motion_seen = True
-                    motion = motion_hits >= hit_need
+                    status_need = hit_need
+                    status_reason = "both"
+                    status_note = (
+                        f"Motion both cams {both_hits}/{hit_need} — recording soon"
+                    )
+                    motion = both_hits >= hit_need
                 elif hit_l or hit_r:
-                    # One cam only: show LIVE badge but do not start REC yet
+                    # One cam can still start REC (ball often only strong on one side)
+                    both_hits = 0
+                    one_hits += 1
+                    motion_hits = one_hits
                     motion_seen = True
-                    motion_hits = 0
-                    motion = False
+                    side = "left" if hit_l else "right"
+                    status_need = hit_need_one
+                    status_reason = "one_cam"
+                    status_note = (
+                        f"Motion on {side} only {one_hits}/{hit_need_one} "
+                        f"— need longer streak or both cams"
+                    )
+                    motion = one_hits >= hit_need_one
                 else:
-                    motion_hits = 0
-                    motion = False
+                    motion_hits = both_hits = one_hits = 0
+                    if detect_armed and now >= cooldown_until and not recording:
+                        status_reason = "watch"
+                        status_note = "Watching for motion on both cameras"
             if motion_seen or motion:
                 motion_hold_until = now + 0.45
             live_motion = bool(detect_armed and (now < motion_hold_until or recording))
+            if recording:
+                status_reason = "recording"
+                status_note = "Recording motion clip…"
+            elif motion and detect_armed and now >= cooldown_until:
+                status_reason = "arming"
+                status_note = "Motion confirmed — starting clip"
             frame_i += 1
+
+            if (
+                status_reason != last_status_reason
+                and status_reason in ("one_cam", "shake", "both", "arming")
+                and (now - last_reason_log_t) >= 0.8
+            ):
+                print(f"  · {status_note}")
+                last_status_reason = status_reason
+                last_reason_log_t = now
+            elif status_reason != last_status_reason:
+                last_status_reason = status_reason
 
             # LIVE JPEG stream (rate from --preview-fps). Same on/off detect.
             # Keep preview tall enough that the laptop UI stays sharp (avoid 240→upscale mush).
@@ -395,6 +452,11 @@ def main(argv: list[str] | None = None) -> int:
                 "motion": live_motion,
                 "recording": bool(recording),
                 "hits": int(motion_hits),
+                "need": int(status_need),
+                "hit_l": bool(hit_l),
+                "hit_r": bool(hit_r),
+                "reason": status_reason,
+                "note": status_note,
             }
             if now - last_preview_t >= preview_every_s:
                 try:
@@ -422,14 +484,19 @@ def main(argv: list[str] | None = None) -> int:
                             f"echo test > {events_dir}/write_test.txt",
                             file=sys.stderr,
                         )
-            elif live_motion or recording:
-                # Keep MOTION/REC flag fresh even between JPEG ticks
+            elif live_motion or recording or status_reason in ("one_cam", "shake", "cooldown"):
+                # Keep MOTION/REC / reason fresh even between JPEG ticks
                 pkg.write_live_status(
                     events_dir,
                     detect=detect_armed,
                     motion=live_motion,
                     recording=bool(recording),
                     hits=int(motion_hits),
+                    need=int(status_need),
+                    hit_l=bool(hit_l),
+                    hit_r=bool(hit_r),
+                    reason=status_reason,
+                    note=status_note,
                 )
 
             if detect_armed and recording:
@@ -444,7 +511,7 @@ def main(argv: list[str] | None = None) -> int:
                     frames_l, frames_r = rec_l[:n], rec_r[:n]
                     recording = False
                     rec_l, rec_r = [], []
-                    motion_hits = 0
+                    motion_hits = both_hits = one_hits = 0
                     cooldown_until = now + cooldown_s
                     motion_l.reset()
                     motion_r.reset()
@@ -473,12 +540,17 @@ def main(argv: list[str] | None = None) -> int:
                     recording = True
                     rec_started = now
                     last_motion_t = now
-                    motion_hits = 0
+                    how = (
+                        f"both-cams×{hit_need}"
+                        if both_hits >= hit_need
+                        else f"one-cam×{hit_need_one}"
+                    )
+                    motion_hits = both_hits = one_hits = 0
                     rec_l = list(preroll_l)
                     rec_r = list(preroll_r)
                     print(
                         f"  * Motion -> REC  "
-                        f"(pre-roll {len(rec_l)} frames, {hit_need} hits)"
+                        f"(pre-roll {len(rec_l)} frames, {how})"
                     )
 
             if args.preview:

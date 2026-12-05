@@ -42,7 +42,7 @@ datasheet_height = 800
 
 # ── Live pipeline (Pi / laptop efficiency) ───────────────────────────────────
 [pipeline]
-process_every = 2              # WATCH: run motion every Nth frame (1 = every frame)
+process_every = 1              # motion every frame while detecting (2 can miss fast balls)
 imgsz = 416                    # YOLO size on laptop decide (--from-pi bumps to ≥416)
 buffer_scale = 0.5             # downscale recorded event frames
 pre_roll_s = 1.2               # seconds kept before ball confirm
@@ -65,7 +65,7 @@ diff_threshold = 40             # higher = less sensitive to IR flicker / bright
 motion_scale = 0.5              # run detector at this image scale
 cooldown_s = 2.0                # ignore motion after empty CHECK / clip
 max_mask_frac = 0.040           # if >4% of frame moves → treat as camera shake
-hit_frames = 4                  # need this many hits in a row before REC/CHECK
+hit_frames = 2                  # both-cam streak before REC (keep low — fast balls are brief)
 
 # ── Stereo decide / triangulation ────────────────────────────────────────────
 [decide]

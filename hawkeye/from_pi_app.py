@@ -74,6 +74,27 @@ def _explain(result: ev.EventResult | None) -> ui.CallCopy:
     )
 
 
+def _no_ball_reason(result: ev.EventResult) -> str:
+    """Plain-language why Call/replay was skipped after a Pi motion clip."""
+    msg = (result.message or "").lower()
+    n_frames = int(getattr(result, "n_frames", 0) or len(getattr(result, "frames_l", []) or []))
+    if "yolo_hits=0" in msg or "yolo_hits=0/" in msg.replace(" ", ""):
+        return (
+            f"Motion clip ({n_frames} frames) but no ball found — "
+            "replay skipped (not a shot)"
+        )
+    if "could not open" in msg or result.banner == "NO VIDEO":
+        return "Clip files unreadable — check the share"
+    if n_frames and n_frames < ev.MIN_TRACK_FRAMES:
+        return f"Clip too short ({n_frames} frames) — not a shot"
+    if "no stereo" in msg or result.banner in ("NO 3D", "NO DEPTH"):
+        return (
+            "No ball locked for replay — motion only, "
+            "or ball not visible to the detector"
+        )
+    return "No ball evidence in clip — staying on live"
+
+
 def run_from_pi(
     *,
     events_dir: Path,
@@ -429,11 +450,12 @@ def run_from_pi(
                 print(f"  ! Could not open Call window for replay: {exc}")
             return
         # Motion-only / no ball evidence — stay on live
+        why = _no_ball_reason(result)
         print(
-            f"  * DECISION  {copy.short}  - no ball evidence / no replay  "
+            f"  * DECISION  {copy.short}  - no replay  ({why})  "
             f"[{result.message}]"
         )
-        _flash(f"{copy.short} — no ball in clip, staying on live", 3.0)
+        _flash(f"{copy.short} — {why}", 4.0)
         enter_wait()
 
     def enter_wait() -> None:
@@ -709,9 +731,15 @@ def run_from_pi(
 
             # Pi motion/REC flag (preview_status.json) — hold briefly so the UI doesn't flicker
             live_st = pkg.read_live_status(events_dir, max_age_s=2.5)
+            live_note = ""
+            live_reason = ""
             if live_st is not None:
                 live_recording = bool(live_st.get("recording"))
-                if live_st.get("motion") or live_recording:
+                live_note = str(live_st.get("note") or "").strip()
+                live_reason = str(live_st.get("reason") or "").strip()
+                if live_st.get("motion") or live_recording or live_reason in (
+                    "one_cam", "shake", "cooldown", "both",
+                ):
                     motion_hold_until = now + 0.55
                 live_motion_on = bool(
                     detect_armed and (now < motion_hold_until or live_recording)
@@ -729,6 +757,15 @@ def run_from_pi(
                     if live_recording:
                         badge = "REC"
                         badge_col = ui.WIDE
+                    elif live_reason == "one_cam":
+                        badge = "1-CAM MOTION"
+                        badge_col = ui.WARN
+                    elif live_reason == "shake":
+                        badge = "SHAKE"
+                        badge_col = ui.MUTED
+                    elif live_reason == "cooldown":
+                        badge = "COOLDOWN"
+                        badge_col = ui.MUTED
                     elif live_motion_on:
                         badge = "MOTION"
                         badge_col = ui.WARN
@@ -747,7 +784,9 @@ def run_from_pi(
                         )
                         badge_col = ui.ACCENT if preview_ok else ui.WARN
                     ui.draw_live_badge(a, badge, badge_col, pulse=pulse)
-                    if live_motion_on or live_recording:
+                    if live_motion_on or live_recording or live_reason in (
+                        "one_cam", "shake", "cooldown",
+                    ):
                         ui.draw_live_badge(b, badge, badge_col, pulse=pulse)
                     # Posts overlay whenever Align is locked (both uprights via clicks)
                     if snap_l is not None or snap_r is not None:
@@ -1083,12 +1122,20 @@ def run_from_pi(
                         if preview_cache_l is not None
                         else "Waiting for live cameras from the Pi"
                     )
+                elif live_note:
+                    primary = live_note
                 elif live_recording:
                     primary = f"Recording motion clip  ({preview_hz:.0f} Hz)"
                 elif live_motion_on:
-                    primary = f"Motion seen  ({preview_hz:.0f} Hz)"
+                    primary = (
+                        f"Motion seen — waiting for a solid streak before recording  "
+                        f"({preview_hz:.0f} Hz)"
+                    )
                 elif detect_armed:
-                    primary = f"Watching for shots  ({preview_hz:.0f} Hz)"
+                    primary = (
+                        f"Watching for shots — motion must become a ball for replay  "
+                        f"({preview_hz:.0f} Hz)"
+                    )
                 else:
                     primary = f"View only  ({preview_hz:.0f} Hz)  -  press D to watch for shots"
                 keys = [
