@@ -264,6 +264,11 @@ def main(argv: list[str] | None = None) -> int:
     preview_fps = float(np.clip(args.preview_fps, 1.0, 30.0))
     preview_every_s = 1.0 / preview_fps
     last_endpoint_t = 0.0
+    # Only store NEW camera frames in preroll/REC (loop is much faster than USB)
+    last_cam_seq_l = -1
+    last_cam_seq_r = -1
+    cam_fps_ema = 25.0
+    last_new_frame_t = time.time()
 
     stream = pstream.PreviewServer(port=int(args.preview_port))
     stream.start()
@@ -447,16 +452,28 @@ def main(argv: list[str] | None = None) -> int:
             now = time.time()
             dt = max(1e-3, now - t_prev)
             t_prev = now
-            # Clamp — tiny dt spikes make MPEG-4 VideoWriter reject the clip
-            inst_fps = 1.0 / max(dt, 1.0 / 120.0)
-            fps_ema = float(np.clip(0.9 * fps_ema + 0.1 * inst_fps, 8.0, 60.0))
-            preroll_n = max(8, int(pre_roll_s * max(fps_ema, 10.0)))
+            # Loop Hz ≠ camera Hz. Use unique-frame seq so clips aren't 2000 dupes.
+            seq_l = reader_l.frame_seq()
+            seq_r = reader_r.frame_seq()
+            new_l = seq_l != last_cam_seq_l
+            new_r = seq_r != last_cam_seq_r
+            new_cam = new_l or new_r
+            if new_cam:
+                last_cam_seq_l, last_cam_seq_r = seq_l, seq_r
+                cam_dt = max(1e-3, now - last_new_frame_t)
+                last_new_frame_t = now
+                cam_fps_ema = float(
+                    np.clip(0.9 * cam_fps_ema + 0.1 * (1.0 / cam_dt), 8.0, 40.0)
+                )
+            # Writer / preroll sized from real camera rate (not UI loop rate)
+            fps_ema = cam_fps_ema
+            preroll_n = max(8, min(120, int(pre_roll_s * max(cam_fps_ema, 10.0))))
             if preroll_l.maxlen != preroll_n:
                 preroll_l = deque(preroll_l, maxlen=preroll_n)
                 preroll_r = deque(preroll_r, maxlen=preroll_n)
 
             # raw_* from LatestFrameCam.read() are already copies — don't copy again
-            if not recording:
+            if new_cam and not recording:
                 preroll_l.append(raw_l)
                 preroll_r.append(raw_r)
 
@@ -695,14 +712,17 @@ def main(argv: list[str] | None = None) -> int:
                     ).start()
 
             if detect_armed and recording:
-                rec_l.append(raw_l)
-                rec_r.append(raw_r)
+                if new_cam:
+                    rec_l.append(raw_l)
+                    rec_r.append(raw_r)
                 if motion:
                     last_motion_t = now
                 elapsed = now - rec_started
                 # Hang after last motion so a brief detect blink does not split one flight
                 quiet = (now - last_motion_t) >= lost_s
-                if quiet or elapsed >= max_s:
+                max_rec_frames = max(30, int(max_s * max(cam_fps_ema, 15.0)) + preroll_n)
+                too_long = elapsed >= max_s or len(rec_l) >= max_rec_frames
+                if quiet or too_long:
                     n = min(len(rec_l), len(rec_r))
                     frames_l, frames_r = rec_l[:n], rec_r[:n]
                     recording = False
@@ -720,15 +740,17 @@ def main(argv: list[str] | None = None) -> int:
                             print(f"  Discarded clip ({n} frames) — still publishing prior")
                         else:
                             # Don't block LIVE TCP on share mp4 write
+                            write_fps = float(np.clip(cam_fps_ema, 12.0, 30.0))
                             threading.Thread(
                                 target=_publish_async,
-                                args=(frames_l, frames_r, fps_ema, elapsed),
+                                args=(frames_l, frames_r, write_fps, elapsed),
                                 daemon=True,
                             ).start()
-                            why = "max length" if elapsed >= max_s else f"quiet {lost_s:.1f}s"
+                            why = "max length" if too_long else f"quiet {lost_s:.1f}s"
                             print(
                                 f"  … Publishing clip in background "
-                                f"({n} frames ≈{elapsed:.1f}s, {why}) — LIVE continues"
+                                f"({n} frames ≈{elapsed:.1f}s @~{write_fps:.0f}fps, "
+                                f"{why}) — LIVE continues"
                             )
                     else:
                         print(f"  Discarded short motion ({n} frames)")

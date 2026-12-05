@@ -572,6 +572,7 @@ class LatestFrameCam:
         self._frame: np.ndarray | None = None
         self._ok_reads = 0
         self._fail_reads = 0
+        self._seq = 0  # increments only when the image content changes
         self._last_ok_t = 0.0
         self._started_t = time.time()
         self._warmup_s = 3.0  # don't treat "no frame yet" as dead during USB spin-up
@@ -622,6 +623,7 @@ class LatestFrameCam:
                     else:
                         self._frame = frame
                         self._ok_reads += 1
+                        self._seq += 1
                         self._last_ok_t = now
                         self._last_thumb = thumb
                         self._same_thumb_since = 0.0
@@ -654,6 +656,11 @@ class LatestFrameCam:
         with self._lock:
             frame = None if self._frame is None else self._frame.copy()
         return False, frame
+
+    def frame_seq(self) -> int:
+        """Monotonic id — changes only when a new unique frame is grabbed."""
+        with self._lock:
+            return int(self._seq)
 
     def age_s(self) -> float:
         with self._lock:

@@ -592,15 +592,15 @@ def decide_from_video_files(
     imgsz: int = DEFAULT_IMGSZ,
     conf: float = 0.18,
     yolo_stride: int = 1,
-    max_frames: int = 600,
+    max_frames: int = 2000,
     rotate_deg: int = 0,
     device: str | None = None,
 ) -> EventResult:
     """
-    Offline / from-Pi path: batched L/R YOLO on the laptop GPU, then decide.
+    Offline / from-Pi path: YOLO on the laptop GPU across the *whole* clip.
 
-    One predict per stride (no ROI crop loop) — simpler and faster on CUDA.
-    Dark frames get mild CLAHE for YOLO only; replay frames stay raw.
+    Long/dup-bloated clips are evenly subsampled so replay isn't stuck on the
+    first second. Dark frames get mild CLAHE for YOLO only.
     """
     path_l = Path(path_l)
     path_r = Path(path_r)
@@ -618,11 +618,9 @@ def decide_from_video_files(
     frames_l: list[np.ndarray] = []
     frames_r: list[np.ndarray] = []
     dets: list[FrameDet] = []
-    # Hold last YOLO result only across stride gaps — clear on a real miss.
     last_det_l = last_det_r = None
     fps = float(cap_l.get(cv2.CAP_PROP_FPS) or 0.0) or 25.0
-    # First pass: decode only (fast). Second: YOLO on a stride so long clips
-    # do not lock the GIL / freeze Qt for minutes.
+    fps = float(np.clip(fps, 8.0, 60.0))
     try:
         i = 0
         while i < max_frames:
@@ -637,6 +635,13 @@ def decide_from_video_files(
         cap_l.release()
         cap_r.release()
 
+    n_raw = len(frames_l)
+    # Evenly keep the full timeline (old Pi clips had 2000+ duplicate frames)
+    max_keep = 480
+    if n_raw > max_keep:
+        pick = np.linspace(0, n_raw - 1, max_keep, dtype=np.int32)
+        frames_l = [frames_l[int(i)] for i in pick]
+        frames_r = [frames_r[int(i)] for i in pick]
     n = len(frames_l)
     if n < MIN_TRACK_FRAMES:
         return EventResult(
@@ -649,9 +654,9 @@ def decide_from_video_files(
             message=f"clip too short ({n} frames)",
         )
 
-    stride = max(1, int(yolo_stride))
-    if n / stride > MAX_YOLO_PASSES:
-        stride = max(stride, int(math.ceil(n / MAX_YOLO_PASSES)))
+    # YOLO on evenly spaced frames spanning the whole clip (not just the head)
+    n_yolo = min(n, MAX_YOLO_PASSES)
+    yolo_idxs = set(int(i) for i in np.linspace(0, n - 1, n_yolo, dtype=np.int32))
     imgsz = max(416, int(imgsz))
     conf = float(conf)
     yolo_device = plane.resolve_yolo_device(device)
@@ -673,11 +678,11 @@ def decide_from_video_files(
 
     hits_l = hits_r = hits_both = 0
     miss_l = miss_r = 0
-    hold_miss = max(2, stride)  # keep last box briefly so replay doesn't flicker off
+    hold_miss = 2  # keep last box briefly so replay doesn't flicker off
     for i, (view_l, view_r) in enumerate(zip(frames_l, frames_r)):
         res_l = motion_l.process(view_l)
         res_r = motion_r.process(view_r)
-        if i % stride == 0:
+        if i in yolo_idxs:
             yolo_l = _yolo_light_frame(view_l)
             yolo_r = _yolo_light_frame(view_r)
             det_l = det_r = None
@@ -737,8 +742,9 @@ def decide_from_video_files(
         if fd.det_l is not None or fd.det_r is not None
     )
     result.message = (
-        f"{result.message}; offline fps≈{fps:.1f} stride={stride} "
-        f"imgsz={imgsz} conf={conf:.2f} device={yolo_device} "
+        f"{result.message}; offline fps≈{fps:.1f} keep={n}/{n_raw} "
+        f"yolo_passes={len(yolo_idxs)} imgsz={imgsz} conf={conf:.2f} "
+        f"device={yolo_device} "
         f"yolo_hits={n_hits}/{n} (L={hits_l} R={hits_r} both={hits_both})"
     )
 
