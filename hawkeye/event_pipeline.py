@@ -27,7 +27,11 @@ import numpy as np
 
 from hawkeye import stereo_config as cfg
 from hawkeye import stereo_plane_calib as plane
-from hawkeye.sky_motion import SkyMotionDetector, is_significant_motion
+from hawkeye.sky_motion import (
+    SkyMotionDetector,
+    box_overlaps_motion,
+    is_significant_motion,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 EVENTS_DIR = PROJECT_ROOT / "exports" / "stereo" / "events"
@@ -517,6 +521,26 @@ def _yolo_light_frame(frame: np.ndarray) -> np.ndarray:
         return frame
 
 
+def _gate_det_by_motion(det, motion, *, min_overlap: float = 0.05):
+    """
+    Keep YOLO only when it overlaps a moving blob.
+
+    Stops still background objects (posts, hoop, clutter) from winning the
+    yellow box while the real ball is moving elsewhere.
+    """
+    if det is None:
+        return None
+    if motion is None or not motion.ready:
+        return det
+    if motion.shake or not motion.blobs:
+        return None
+    _cx, _cy, _conf, xyxy = det
+    x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
+    if box_overlaps_motion(x1, y1, x2, y2, motion.blobs) < min_overlap:
+        return None
+    return det
+
+
 def _detect_in_motion_rois(
     model,
     frame: np.ndarray,
@@ -686,7 +710,7 @@ def decide_from_video_files(
             yolo_l = _yolo_light_frame(view_l)
             yolo_r = _yolo_light_frame(view_r)
             det_l = det_r = None
-            # 1) ROI on movers — helps small/far ball
+            # 1) ROI on movers — best for the actual ball
             if is_significant_motion(res_l):
                 det_l = _detect_in_motion_rois(
                     model, yolo_l, res_l, conf, ball_classes, imgsz, yolo_device,
@@ -695,7 +719,8 @@ def decide_from_video_files(
                 det_r = _detect_in_motion_rois(
                     model, yolo_r, res_r, conf, ball_classes, imgsz, yolo_device,
                 )
-            # 2) Full-frame pair (fills gaps ROI missed)
+            # 2) Full-frame only to fill misses — then require motion overlap
+            #    so static clutter doesn't steal the yellow box.
             if det_l is None or det_r is None:
                 try:
                     raw_l, raw_r = plane.detect_both(
@@ -705,9 +730,9 @@ def decide_from_video_files(
                 except Exception:  # noqa: BLE001
                     raw_l = raw_r = None
                 if det_l is None:
-                    det_l = raw_l
+                    det_l = _gate_det_by_motion(raw_l, res_l)
                 if det_r is None:
-                    det_r = raw_r
+                    det_r = _gate_det_by_motion(raw_r, res_r)
             if det_l is not None:
                 last_det_l = det_l
                 miss_l = 0

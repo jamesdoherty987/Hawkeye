@@ -760,15 +760,8 @@ def run_from_pi(
                         process_outcome["done"] = True
 
                 threading.Thread(target=_worker, daemon=True).start()
-                # Open Call immediately so "Analyzing…" is visible (not frozen LIVE)
-                if shell is not None:
-                    shell.show_call(
-                        "ANALYZING",
-                        "YOLO on this laptop — replay opens when done",
-                        color=ui.WARN,
-                        replay=False,
-                        queue_waiting=queue_waiting,
-                    )
+                # Call window opens once from the main loop (PROCESS) — don't
+                # pre-open a second "ANALYZING" popup here.
 
             if (
                 phase == FromPiPhase.PROCESS
@@ -1404,9 +1397,9 @@ def run_from_pi(
                     keys = ["Click", "Z undo", "C restart", "Enter/Esc leave", "Q quit"]
             elif phase == FromPiPhase.PROCESS:
                 primary = (
-                    f"Checking shot — {queue_waiting} more queued"
+                    f"LIVE — Call is analyzing ({queue_waiting} queued)"
                     if queue_waiting > 0
-                    else "Checking shot in Call window - live view stays here"
+                    else "LIVE — Call window is analyzing"
                 )
                 keys = ["Q quit"]
             elif mode == Mode.RESULT:
@@ -1450,9 +1443,9 @@ def run_from_pi(
                     FromPiPhase.WAIT: ("WATCHING" if detect_armed else "VIEW ONLY"),
                     FromPiPhase.ALIGN_EVENT: "LINE UP",
                     FromPiPhase.PROCESS: (
-                        f"CHECKING · {queue_waiting}Q"
+                        f"LIVE · {queue_waiting}Q"
                         if queue_waiting > 0
-                        else "CHECKING"
+                        else "LIVE"
                     ),
                     FromPiPhase.REPLAY: (
                         f"REPLAY · {queue_waiting}Q"
