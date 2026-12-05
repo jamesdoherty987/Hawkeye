@@ -462,6 +462,8 @@ def run_from_pi(
                         replay=True,
                         queue_waiting=qn,
                     )
+                # Reset AFTER Call open — otherwise catch-up skips the whole clip
+                replay_last_advance = time.time()
             except Exception as exc:  # noqa: BLE001
                 print(f"  ! Could not open Call window for replay: {exc}")
             return
@@ -1105,13 +1107,14 @@ def run_from_pi(
                 if n < 1:
                     enter_wait()
                     continue
-                # Catch up by wall clock so a slow UI tick still plays at clip rate
+                # Play at clip rate; cap catch-up so we don't jump to the end
                 clip_fps = float(getattr(last_event, "clip_fps", 0) or 0) or 15.0
                 clip_fps = float(np.clip(clip_fps, 8.0, 60.0))
                 step_s = (1.0 / clip_fps) / max(0.15, float(replay_speed))
                 if replay_auto:
                     elapsed = now - replay_last_advance
-                    steps = int(elapsed / step_s) if step_s > 1e-6 else 1
+                    steps = int(elapsed / step_s) if step_s > 1e-6 else 0
+                    steps = max(0, min(2, steps))  # at most 2 frames per UI tick
                     if steps > 0:
                         replay_idx = min(n - 1, replay_idx + steps)
                         replay_last_advance += steps * step_s

@@ -495,9 +495,11 @@ def main(argv: list[str] | None = None) -> int:
             elif recording:
                 status_reason = "recording"
                 status_note = "Recording motion clip…"
-            # REC: motion on tiny RAW every 3rd frame (no rotate). Idle: normal path.
+            # REC: skip motion for a short beat after arm (capture CPU), then
+            # tiny RAW every 3rd frame. Idle: normal path.
+            rec_motion_grace = recording and (now - rec_started) < 0.35
             motion_stride = 3 if recording else process_every
-            if detect_armed and frame_i % motion_stride == 0:
+            if detect_armed and (not rec_motion_grace) and frame_i % motion_stride == 0:
                 if recording:
                     small_l = cv2.resize(raw_l, (160, 120), interpolation=cv2.INTER_AREA)
                     small_r = cv2.resize(raw_r, (160, 120), interpolation=cv2.INTER_AREA)

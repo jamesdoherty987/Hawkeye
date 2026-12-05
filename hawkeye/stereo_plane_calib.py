@@ -1282,11 +1282,10 @@ def draw_mouth_sheet_2d(
     """
     Draw the goal mouth in IMAGE space between two click-pinned uprights.
 
-    Fills the full strip between the two post lines — from where they meet the
-    frame edge, through the bar, all the way to the vanishing point — not just
-    between the click marks.
+    Fills *every row* between the two infinite post lines (not a chord that
+    cuts off where the yellow posts hit the frame edge).
     """
-    _ = (bar_thick, blend)  # bar intentionally not drawn (stray orange)
+    _ = (bar_thick, blend)  # no orange bar
     h, w = img.shape[:2]
     b0 = np.array([float(pin_uv[0][0]), float(pin_uv[0][1])], dtype=np.float64)
     t0 = np.array([float(pin_uv[1][0]), float(pin_uv[1][1])], dtype=np.float64)
@@ -1300,70 +1299,63 @@ def draw_mouth_sheet_2d(
         return
     u0 = d0 / n0
     u1 = d1 / n1
-    span = max(float(h), float(w), n0, n1) * 40.0
 
     def _pt(a: np.ndarray) -> tuple[int, int]:
         return int(round(float(a[0]))), int(round(float(a[1])))
 
-    def _full_chord(b: np.ndarray, u: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
-        """Both border hits of this upright line (past bar AND past sky)."""
-        clipped = _clip_segment_to_image(
-            (float(b[0] - span * u[0]), float(b[1] - span * u[1])),
-            (float(b[0] + span * u[0]), float(b[1] + span * u[1])),
-            w, h,
-        )
-        if clipped is None:
-            return None
-        p_a = np.array([float(clipped[0][0]), float(clipped[0][1])], dtype=np.float64)
-        p_b = np.array([float(clipped[1][0]), float(clipped[1][1])], dtype=np.float64)
-        # Order: ground side (opposite sky dir) first, sky side second
-        if float(np.dot(p_a - b, u)) <= float(np.dot(p_b - b, u)):
-            return p_a, p_b
-        return p_b, p_a
+    def _x_at_y(b: np.ndarray, u: np.ndarray, y: float) -> float | None:
+        if abs(float(u[1])) < 1e-6:
+            return float(b[0]) if abs(y - float(b[1])) < 1.0 else None
+        t = (y - float(b[1])) / float(u[1])
+        return float(b[0] + t * float(u[0]))
 
-    def _sky_end(b: np.ndarray, t: np.ndarray, u: np.ndarray, n: float) -> np.ndarray:
-        far = t + span * u
-        if vp is None:
-            return far
-        v = np.array([float(vp[0]), float(vp[1])], dtype=np.float64)
-        along = float(np.dot(v - b, u))
-        perp = float(np.linalg.norm((v - b) - along * u))
-        if along >= n * 0.25 and perp <= 60.0:
-            return v
-        return far
+    # Sky limit: stop near VP when known (don't paint past the mouth apex)
+    y_lo, y_hi = 0.0, float(h - 1)
+    if vp is not None:
+        vy = float(vp[1])
+        if 0.0 <= vy < float(h):
+            # Posts go toward smaller y when looking up — clamp that side at VP
+            if float(u0[1]) < 0 or float(u1[1]) < 0:
+                y_lo = max(y_lo, vy)
+            else:
+                y_hi = min(y_hi, vy)
 
-    chord0 = _full_chord(b0, u0)
-    chord1 = _full_chord(b1, u1)
-    if chord0 is None or chord1 is None:
-        return
-    g0, edge_sky0 = chord0
-    g1, edge_sky1 = chord1
-    s0 = _sky_end(b0, t0, u0, n0)
-    s1 = _sky_end(b1, t1, u1, n1)
-    # Prefer VP when both converge; else use each line's sky-side border hit
-    same_vp = float(np.linalg.norm(s0 - s1)) < 4.0
-    if same_vp:
-        top0 = top1 = s0
-        poly = np.array([_pt(g0), _pt(g1), _pt(s0)], dtype=np.int32)
+    # Row fill = true "between the posts" across the whole frame
+    for yi in range(int(y_lo), int(y_hi) + 1):
+        x0 = _x_at_y(b0, u0, float(yi))
+        x1 = _x_at_y(b1, u1, float(yi))
+        if x0 is None or x1 is None:
+            continue
+        xa, xb = sorted((x0, x1))
+        xa = max(0, int(math.floor(xa)))
+        xb = min(w - 1, int(math.ceil(xb)))
+        if xb <= xa:
+            continue
+        img[yi, xa:xb + 1] = COL_MOUTH_FILL
+
+    # Light rungs between the posts (sample along sky direction)
+    span = max(float(h), float(w), n0, n1) * 30.0
+    g0 = b0 - span * u0
+    g1 = b1 - span * u1
+    if vp is not None:
+        s0 = s1 = np.array([float(vp[0]), float(vp[1])], dtype=np.float64)
     else:
-        # Use further of VP-aim vs border so we don't cut off at the post edge
-        def _further(b: np.ndarray, u: np.ndarray, a: np.ndarray, c: np.ndarray) -> np.ndarray:
-            return a if float(np.dot(a - b, u)) >= float(np.dot(c - b, u)) else c
-        top0 = _further(b0, u0, s0, edge_sky0)
-        top1 = _further(b1, u1, s1, edge_sky1)
-        poly = np.array([_pt(g0), _pt(g1), _pt(top1), _pt(top0)], dtype=np.int32)
-
-    cv2.fillConvexPoly(img, poly, COL_MOUTH_FILL, cv2.LINE_AA)
-
-    # Rungs along the FULL strip (frame edge → VP), not just click-to-click
+        s0 = b0 + span * u0
+        s1 = b1 + span * u1
     n = max(4, int(rungs))
     for i in range(1, n + 1):
         f = i / float(n)
-        p0 = g0 + f * (top0 - g0)
-        p1 = g1 + f * (top1 - g1)
+        p0 = g0 + f * (s0 - g0)
+        p1 = g1 + f * (s1 - g1)
         if float(np.linalg.norm(p0 - p1)) < 2.0:
             continue
-        cv2.line(img, _pt(p0), _pt(p1), COL_MOUTH_GRID, 1, cv2.LINE_AA)
+        clipped = _clip_segment_to_image(
+            (float(p0[0]), float(p0[1])),
+            (float(p1[0]), float(p1[1])),
+            w, h,
+        )
+        if clipped is not None:
+            cv2.line(img, clipped[0], clipped[1], COL_MOUTH_GRID, 1, cv2.LINE_AA)
 
 
 def draw_post_ray(

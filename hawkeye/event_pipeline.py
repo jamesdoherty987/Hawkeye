@@ -714,7 +714,9 @@ def decide_from_video_files(
                 )
                 if det_r is not None:
                     roi_hits += 1
-            # 2) Full-frame fallback if ROI missed — still motion-gated
+            # 2) Full-frame fallback if ROI missed.
+            # Offline clips are already motion-triggered — do NOT re-gate YOLO
+            # away (that wiped ball boxes from replay).
             if det_l is None or det_r is None:
                 try:
                     raw_l, raw_r = plane.detect_both(
@@ -722,16 +724,12 @@ def decide_from_video_files(
                     )
                 except Exception:  # noqa: BLE001
                     raw_l = raw_r = None
-                if det_l is None:
-                    gated = _gate_det_by_motion(raw_l, res_l)
-                    if gated is not None:
-                        det_l = gated
-                        full_fallbacks += 1
-                if det_r is None:
-                    gated = _gate_det_by_motion(raw_r, res_r)
-                    if gated is not None:
-                        det_r = gated
-                        full_fallbacks += 1
+                if det_l is None and raw_l is not None:
+                    det_l = raw_l
+                    full_fallbacks += 1
+                if det_r is None and raw_r is not None:
+                    det_r = raw_r
+                    full_fallbacks += 1
             last_det_l, last_det_r = det_l, det_r
             time.sleep(0)
             if last_det_l is not None:
@@ -740,6 +738,7 @@ def decide_from_video_files(
                 hits_r += 1
             if last_det_l is not None and last_det_r is not None:
                 hits_both += 1
+        # Between YOLO strides, keep last box only briefly — clear on real misses
         dets.append(FrameDet(det_l=last_det_l, det_r=last_det_r))
 
     result = decide_from_dets(dets, P1, P2, pos_l, pos_r, baseline)

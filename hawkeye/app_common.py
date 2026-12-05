@@ -324,7 +324,7 @@ def should_open_instant_replay(result) -> bool:
 
 # Rebuilt only when clip size / align changes — stamping every replay frame
 # used to rebuild the full plane and made Call play at ~1 fps.
-_REPLAY_OV_CACHE: dict = {"key": None, "l": None, "r": None}
+_REPLAY_OV_CACHE: dict = {"key": None, "l": None, "r": None, "ver": 2}
 
 
 def stamp_replay_planes(
@@ -351,6 +351,7 @@ def stamp_replay_planes(
         hl, wl = img_l.shape[:2]
         hr, wr = img_r.shape[:2]
         key = (
+            _REPLAY_OV_CACHE.get("ver"),
             hl, wl, hr, wr,
             round(float(baseline), 4),
             round(float(extend_up), 4),
