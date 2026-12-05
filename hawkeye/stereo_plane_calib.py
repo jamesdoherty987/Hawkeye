@@ -1073,6 +1073,111 @@ def _clip_segment_to_image(
     return a, b
 
 
+def _line_intersect(
+    p0: tuple[float, float] | np.ndarray,
+    p1: tuple[float, float] | np.ndarray,
+    q0: tuple[float, float] | np.ndarray,
+    q1: tuple[float, float] | np.ndarray,
+) -> tuple[float, float] | None:
+    """Intersection of lines p0→p1 and q0→q1 (homogeneous cross)."""
+    a = np.array([float(p0[0]), float(p0[1]), 1.0], dtype=np.float64)
+    b = np.array([float(p1[0]), float(p1[1]), 1.0], dtype=np.float64)
+    c = np.array([float(q0[0]), float(q0[1]), 1.0], dtype=np.float64)
+    d = np.array([float(q1[0]), float(q1[1]), 1.0], dtype=np.float64)
+    l1 = np.cross(a, b)
+    l2 = np.cross(c, d)
+    x = np.cross(l1, l2)
+    if abs(float(x[2])) < 1e-12:
+        return None  # parallel / at infinity
+    return float(x[0] / x[2]), float(x[1] / x[2])
+
+
+def _vanishing_from_posts(
+    far_pts: list[tuple[int, int]],
+    near_pts: list[tuple[int, int]],
+    *,
+    max_dist_px: float = 1.0e5,
+) -> tuple[float, float] | None:
+    """
+    Shared vanishing point = intersection of far and near upright click-lines.
+
+    Click order: [0]=bar/bottom, [1]=sky/top. Degenerate / absurdly far
+    intersections are treated as VP-at-infinity (return None).
+    """
+    if len(far_pts) < 2 or len(near_pts) < 2:
+        return None
+    vp = _line_intersect(far_pts[0], far_pts[1], near_pts[0], near_pts[1])
+    if vp is None:
+        return None
+    if not (math.isfinite(vp[0]) and math.isfinite(vp[1])):
+        return None
+    # Reject near-parallel lines whose "VP" is absurdly far from the clicks
+    mid = 0.25 * (
+        float(far_pts[0][0]) + float(far_pts[1][0])
+        + float(near_pts[0][0]) + float(near_pts[1][0])
+    ), 0.25 * (
+        float(far_pts[0][1]) + float(far_pts[1][1])
+        + float(near_pts[0][1]) + float(near_pts[1][1])
+    )
+    dist = math.hypot(vp[0] - mid[0], vp[1] - mid[1])
+    if dist > max_dist_px:
+        return None
+    return vp
+
+
+def draw_post_ray(
+    img: np.ndarray,
+    bot: tuple[float, float] | tuple[int, int],
+    top: tuple[float, float] | tuple[int, int],
+    color: tuple[int, int, int] = COL_POST,
+    thickness: int = 3,
+    vp: tuple[float, float] | None = None,
+    extend: float = 50.0,
+) -> None:
+    """
+    Draw one upright through the clicks, VP-aware:
+
+      frame edge  ←  bar (1st click)  →  sky (2nd)  →  shared VP
+
+    Past the bar the line runs back to the image border; past the sky it aims
+    at the vanishing point (parallel posts converge). Clipped to the frame.
+    """
+    b = np.array([float(bot[0]), float(bot[1])], dtype=np.float64)
+    t = np.array([float(top[0]), float(top[1])], dtype=np.float64)
+    d = t - b
+    n = float(np.linalg.norm(d))
+    if n < 2.0:
+        return
+
+    # Sky-side aim: shared VP when it sits on the bar→sky side, else through top
+    aim = t
+    if vp is not None:
+        v = np.array([float(vp[0]), float(vp[1])], dtype=np.float64)
+        if float(np.dot(v - b, d)) >= 0.0:
+            aim = v
+
+    u = aim - b
+    un = float(np.linalg.norm(u))
+    if un < 1e-6:
+        u = d
+        un = n
+    u = u / un
+
+    span = max(float(img.shape[0]), float(img.shape[1]), n, un) * max(extend, 8.0)
+    # Back past bar → frame edge; forward past sky → VP
+    start = b - span * u
+    end = b + span * u
+    clipped = _clip_segment_to_image(
+        (float(start[0]), float(start[1])),
+        (float(end[0]), float(end[1])),
+        img.shape[1],
+        img.shape[0],
+    )
+    if clipped is None:
+        return
+    cv2.line(img, clipped[0], clipped[1], color, thickness, cv2.LINE_AA)
+
+
 def draw_post_through_clicks(
     img: np.ndarray,
     bot: tuple[float, float] | tuple[int, int],
@@ -1080,28 +1185,10 @@ def draw_post_through_clicks(
     color: tuple[int, int, int] = COL_POST,
     thickness: int = 3,
     extend: float = 50.0,
+    vp: tuple[float, float] | None = None,
 ) -> None:
-    """Draw the upright on the BOT→TOP line, extended to the image edges."""
-    b = np.array(bot, dtype=np.float64)
-    t = np.array(top, dtype=np.float64)
-    d = t - b
-    n = float(np.linalg.norm(d))
-    if n < 2.0:
-        return
-    u = d / n
-    # Huge extend so clip-to-image yields a full infinite-looking ray
-    span = max(float(img.shape[0]), float(img.shape[1]), n) * max(extend, 8.0)
-    a = b - span * u
-    c = t + span * u
-    clipped = _clip_segment_to_image(
-        (float(a[0]), float(a[1])),
-        (float(c[0]), float(c[1])),
-        img.shape[1],
-        img.shape[0],
-    )
-    if clipped is None:
-        return
-    cv2.line(img, clipped[0], clipped[1], color, thickness, cv2.LINE_AA)
+    """Alias for draw_post_ray (frame edge ← bar → sky → VP)."""
+    draw_post_ray(img, bot, top, color, thickness, vp=vp, extend=extend)
 
 
 def draw_goal_plane(
@@ -1121,13 +1208,18 @@ def draw_goal_plane(
     posts_only: bool = False,
     pin_uv: tuple[tuple[float, float], tuple[float, float]] | None = None,
     pin_post_x: float | None = None,
+    pin_vp: tuple[float, float] | None = None,
+    pin2_uv: tuple[tuple[float, float], tuple[float, float]] | None = None,
+    pin2_post_x: float | None = None,
 ) -> None:
     """Draw posts, orange crossbar at Y=0, and grid. Optional 2D snap affine.
 
     posts_only: bar + two posts only (fast path for WATCH / Pi).
     compact: light grid. full: denser grid + optional labels.
-    pin_uv / pin_post_x: draw that upright exactly through BOT→TOP clicks.
-    Yellow posts are infinite rays on Z=0 (clipped to the image).
+    pin_uv / pin_post_x: far upright as bar→sky→VP ray through clicks.
+    pin2_uv / pin2_post_x: near upright the same way (both posts when Align has both).
+    pin_vp: shared vanishing point from far∩near click-lines (optional).
+    Yellow posts are infinite world rays on Z=0 (true parallels → one VP).
     """
     half = baseline_m / 2.0
     y1 = max(0.4, float(extend_up_m))  # grid height only
@@ -1147,7 +1239,18 @@ def draw_goal_plane(
             and pin_post_x is not None
             and abs(float(px) - float(pin_post_x)) < 1e-6
         ):
-            draw_post_through_clicks(img, pin_uv[0], pin_uv[1], COL_POST, thick)
+            draw_post_ray(
+                img, pin_uv[0], pin_uv[1], COL_POST, thick, vp=pin_vp,
+            )
+            return
+        if (
+            pin2_uv is not None
+            and pin2_post_x is not None
+            and abs(float(px) - float(pin2_post_x)) < 1e-6
+        ):
+            draw_post_ray(
+                img, pin2_uv[0], pin2_uv[1], COL_POST, thick, vp=pin_vp,
+            )
             return
         # Infinite upright: long world ray → perspective vanishing point in image
         draw_line_world(
@@ -1242,6 +1345,9 @@ def build_plane_overlay(
     posts_only: bool = False,
     pin_uv: tuple[tuple[float, float], tuple[float, float]] | None = None,
     pin_post_x: float | None = None,
+    pin_vp: tuple[float, float] | None = None,
+    pin2_uv: tuple[tuple[float, float], tuple[float, float]] | None = None,
+    pin2_post_x: float | None = None,
 ) -> np.ndarray:
     """Rasterize goal plane once; stamp each frame with stamp_plane_overlay."""
     h, w = shape_hw
@@ -1250,7 +1356,8 @@ def build_plane_overlay(
         overlay, P, baseline_m, extend_up_m, pos_l, pos_r, which_cam,
         show_point_labels=False, affine=affine,
         compact=compact, posts_only=posts_only,
-        pin_uv=pin_uv, pin_post_x=pin_post_x,
+        pin_uv=pin_uv, pin_post_x=pin_post_x, pin_vp=pin_vp,
+        pin2_uv=pin2_uv, pin2_post_x=pin2_post_x,
     )
     return overlay
 
@@ -1407,7 +1514,11 @@ class ClickState:
         """Draw clicks; if paired L/R exist, triangulate and annotate distances."""
         debug_lines: list[str] = []
 
-        def _draw(img, pts, color, *, far: bool):
+        # Shared vanishing point per cam when both uprights are marked
+        vp_l = _vanishing_from_posts(self.far_l, self.near_l)
+        vp_r = _vanishing_from_posts(self.far_r, self.near_r)
+
+        def _draw(img, pts, color, *, far: bool, vp: tuple[float, float] | None):
             # Wizard order: 1st = bar/bottom, 2nd = sky/top (ignore image Y)
             names = ("FAR BOT", "FAR TOP") if far else ("NEAR BAR", "NEAR SKY")
             for i, (x, y) in enumerate(pts):
@@ -1422,14 +1533,14 @@ class ClickState:
                     0.50,
                     2,
                 )
-            # Full infinite upright through the two marks (edge → edge of frame)
+            # Frame edge ← bar → sky → VP (both posts share VP when marked)
             if len(pts) >= 2:
-                draw_post_through_clicks(img, pts[0], pts[1], color, thickness=3)
+                draw_post_ray(img, pts[0], pts[1], color, thickness=3, vp=vp)
 
-        _draw(img_l, self.far_l, COL_CLICK_FAR, far=True)
-        _draw(img_r, self.far_r, COL_CLICK_FAR, far=True)
-        _draw(img_l, self.near_l, COL_CLICK_NEAR, far=False)
-        _draw(img_r, self.near_r, COL_CLICK_NEAR, far=False)
+        _draw(img_l, self.far_l, COL_CLICK_FAR, far=True, vp=vp_l)
+        _draw(img_r, self.far_r, COL_CLICK_FAR, far=True, vp=vp_r)
+        _draw(img_l, self.near_l, COL_CLICK_NEAR, far=False, vp=vp_l)
+        _draw(img_r, self.near_r, COL_CLICK_NEAR, far=False, vp=vp_r)
 
         if P1 is None or P2 is None or pos_l is None or pos_r is None:
             return debug_lines

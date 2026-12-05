@@ -874,14 +874,23 @@ def main() -> int:
         ) -> tuple[np.ndarray, np.ndarray]:
             nonlocal plane_cache_key, plane_overlay_l, plane_overlay_r, P1, P2, Po1, Po2
             half = baseline / 2.0
-            pin_l = pin_xl = pin_r = pin_xr = None
+            pin_l = pin_xl = pin2_l = pin2_xl = None
+            pin_r = pin_xr = pin2_r = pin2_xr = None
             if snap_l is not None and len(clicks.far_l) >= 2:
                 pin_l, pin_xl = _pin_from_clicks(
                     Po1, clicks.far_l, baseline, extend_up, +half,
                 )
+            if snap_l is not None and len(clicks.near_l) >= 2:
+                pin2_l, pin2_xl = _pin_from_clicks(
+                    Po1, clicks.near_l, baseline, extend_up, -half,
+                )
             if snap_r is not None and len(clicks.far_r) >= 2:
                 pin_r, pin_xr = _pin_from_clicks(
                     Po2, clicks.far_r, baseline, extend_up, -half,
+                )
+            if snap_r is not None and len(clicks.near_r) >= 2:
+                pin2_r, pin2_xr = _pin_from_clicks(
+                    Po2, clicks.near_r, baseline, extend_up, +half,
                 )
             key = (
                 shape_l, shape_r, posts_only, compact,
@@ -892,7 +901,7 @@ def main() -> int:
                 None if snap_r is None else id(snap_r),
                 tuple(clicks.far_l), tuple(clicks.far_r),
                 tuple(clicks.near_l), tuple(clicks.near_r),
-                pin_xl, pin_xr,
+                pin_xl, pin_xr, pin2_xl, pin2_xr,
             )
             if (
                 plane_cache_key != key
@@ -906,19 +915,31 @@ def main() -> int:
                     pin_l, pin_xl = _pin_from_clicks(
                         Po1, clicks.far_l, baseline, extend_up, +half,
                     )
+                if snap_l is not None and len(clicks.near_l) >= 2:
+                    pin2_l, pin2_xl = _pin_from_clicks(
+                        Po1, clicks.near_l, baseline, extend_up, -half,
+                    )
                 if snap_r is not None and len(clicks.far_r) >= 2:
                     pin_r, pin_xr = _pin_from_clicks(
                         Po2, clicks.far_r, baseline, extend_up, -half,
                     )
+                if snap_r is not None and len(clicks.near_r) >= 2:
+                    pin2_r, pin2_xr = _pin_from_clicks(
+                        Po2, clicks.near_r, baseline, extend_up, +half,
+                    )
+                vp_l = plane._vanishing_from_posts(clicks.far_l, clicks.near_l)
+                vp_r = plane._vanishing_from_posts(clicks.far_r, clicks.near_r)
                 plane_overlay_l = plane.build_plane_overlay(
                     shape_l, Po1, baseline, extend_up, pos_ol, pos_or, "L",
                     affine=snap_l, compact=compact, posts_only=posts_only,
-                    pin_uv=pin_l, pin_post_x=pin_xl,
+                    pin_uv=pin_l, pin_post_x=pin_xl, pin_vp=vp_l,
+                    pin2_uv=pin2_l, pin2_post_x=pin2_xl,
                 )
                 plane_overlay_r = plane.build_plane_overlay(
                     shape_r, Po2, baseline, extend_up, pos_ol, pos_or, "R",
                     affine=snap_r, compact=compact, posts_only=posts_only,
-                    pin_uv=pin_r, pin_post_x=pin_xr,
+                    pin_uv=pin_r, pin_post_x=pin_xr, pin_vp=vp_r,
+                    pin2_uv=pin2_r, pin2_post_x=pin2_xr,
                 )
                 plane_cache_key = key
             return plane_overlay_l, plane_overlay_r
@@ -1152,14 +1173,16 @@ def main() -> int:
             )
             # During Align: only show yellow posts after BOTH far+near are locked
             # (otherwise it looks like one-post Align is already finished).
-            if show_plane and mode != Mode.REPLAY:
+            if show_plane and mode != Mode.START:
                 show_overlay = mode != Mode.ALIGN or aligned
-                if show_overlay:
+                if show_overlay and mode != Mode.HELP:
+                    # WATCH/ALIGN: posts+bar; REPLAY/RESULT: full grid (cross strings)
                     posts_only = mode in (Mode.ALIGN, Mode.PLAY)
+                    compact = mode not in (Mode.REPLAY, Mode.RESULT)
                     ov_l, ov_r = ensure_plane_overlays(
                         disp_l.shape[:2], disp_r.shape[:2],
                         posts_only=posts_only,
-                        compact=True,
+                        compact=compact,
                     )
                     plane.stamp_plane_overlay(disp_l, ov_l)
                     plane.stamp_plane_overlay(disp_r, ov_r)
@@ -1481,10 +1504,33 @@ def main() -> int:
                 goal_txt=goal_txt,
                 extra=frame_note or str(src_label_l),
             )
-            if mode in (Mode.RESULT, Mode.REPLAY) and banner:
+            if mode in (Mode.RESULT, Mode.REPLAY) and banner and last_event is not None:
                 call_pair = plane.side_by_side_full(disp_l, disp_r)[0]
+                copy = ui.explain_call(
+                    last_event.banner,
+                    call_value=last_event.call.value,
+                    tech_note=last_event.message or "",
+                )
+                eta = (
+                    max(0.0, result_until - now)
+                    if mode == Mode.RESULT and result_until > now
+                    else None
+                )
+                ui.draw_decision_popup(
+                    call_pair,
+                    copy.title,
+                    copy.meaning,
+                    copy.color,
+                    now,
+                    lines=ui.call_popup_lines(copy, eta_s=eta),
+                    footer=(
+                        "Enter closes  -  I replays"
+                        if mode == Mode.RESULT
+                        else "Space pause  -  A/D step  -  Enter watch"
+                    ),
+                )
                 shell.set_call_frame(call_pair)
-                shell.show_call(banner, event_label, color=color)
+                shell.show_call(copy.short, event_label, color=copy.color)
             elif mode not in (Mode.RESULT, Mode.REPLAY):
                 shell.hide_call()
 

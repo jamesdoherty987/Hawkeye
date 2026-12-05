@@ -701,18 +701,43 @@ def run_from_pi(
                     ui.draw_live_badge(a, badge, badge_col, pulse=pulse)
                     if live_motion_on or live_recording:
                         ui.draw_live_badge(b, badge, badge_col, pulse=pulse)
-                    # Posts overlay is expensive — only while detect/align needs it
-                    if detect_armed or mode == Mode.ALIGN:
+                    # Posts overlay whenever Align is locked (both uprights via clicks)
+                    if snap_l is not None or snap_r is not None:
+                        half = baseline / 2.0
+                        vp_l = plane._vanishing_from_posts(clicks.far_l, clicks.near_l)
+                        vp_r = plane._vanishing_from_posts(clicks.far_r, clicks.near_r)
                         if snap_l is not None:
+                            pin_l = pin_xl = pin2_l = pin2_xl = None
+                            if len(clicks.far_l) >= 2:
+                                pin_l, pin_xl = pin_from_clicks(
+                                    Po1, clicks.far_l, baseline, extend_up, +half,
+                                )
+                            if len(clicks.near_l) >= 2:
+                                pin2_l, pin2_xl = pin_from_clicks(
+                                    Po1, clicks.near_l, baseline, extend_up, -half,
+                                )
                             ov = plane.build_plane_overlay(
                                 a.shape[:2], Po1, baseline, extend_up,
                                 pos_ol, pos_or, "L", affine=snap_l, posts_only=True,
+                                pin_uv=pin_l, pin_post_x=pin_xl, pin_vp=vp_l,
+                                pin2_uv=pin2_l, pin2_post_x=pin2_xl,
                             )
                             plane.stamp_plane_overlay(a, ov)
                         if snap_r is not None:
+                            pin_r = pin_xr = pin2_r = pin2_xr = None
+                            if len(clicks.far_r) >= 2:
+                                pin_r, pin_xr = pin_from_clicks(
+                                    Po2, clicks.far_r, baseline, extend_up, -half,
+                                )
+                            if len(clicks.near_r) >= 2:
+                                pin2_r, pin2_xr = pin_from_clicks(
+                                    Po2, clicks.near_r, baseline, extend_up, +half,
+                                )
                             ov = plane.build_plane_overlay(
                                 b.shape[:2], Po2, baseline, extend_up,
                                 pos_ol, pos_or, "R", affine=snap_r, posts_only=True,
+                                pin_uv=pin_r, pin_post_x=pin_xr, pin_vp=vp_r,
+                                pin2_uv=pin2_r, pin2_post_x=pin2_xr,
                             )
                             plane.stamp_plane_overlay(b, ov)
                     return a, b
@@ -776,24 +801,40 @@ def run_from_pi(
                     # Yellow overlay only after both posts lock (avoids “one post done” look)
                     if aligned:
                         half = baseline / 2.0
-                        if snap_l is not None and len(clicks.far_l) >= 2:
-                            pin_l, pin_xl = pin_from_clicks(
-                                Po1, clicks.far_l, baseline, extend_up, +half,
-                            )
+                        vp_l = plane._vanishing_from_posts(clicks.far_l, clicks.near_l)
+                        vp_r = plane._vanishing_from_posts(clicks.far_r, clicks.near_r)
+                        if snap_l is not None:
+                            pin_l = pin_xl = pin2_l = pin2_xl = None
+                            if len(clicks.far_l) >= 2:
+                                pin_l, pin_xl = pin_from_clicks(
+                                    Po1, clicks.far_l, baseline, extend_up, +half,
+                                )
+                            if len(clicks.near_l) >= 2:
+                                pin2_l, pin2_xl = pin_from_clicks(
+                                    Po1, clicks.near_l, baseline, extend_up, -half,
+                                )
                             ov = plane.build_plane_overlay(
                                 disp_l.shape[:2], Po1, baseline, extend_up,
                                 pos_ol, pos_or, "L", affine=snap_l, posts_only=True,
-                                pin_uv=pin_l, pin_post_x=pin_xl,
+                                pin_uv=pin_l, pin_post_x=pin_xl, pin_vp=vp_l,
+                                pin2_uv=pin2_l, pin2_post_x=pin2_xl,
                             )
                             plane.stamp_plane_overlay(disp_l, ov)
-                        if snap_r is not None and len(clicks.far_r) >= 2:
-                            pin_r, pin_xr = pin_from_clicks(
-                                Po2, clicks.far_r, baseline, extend_up, -half,
-                            )
+                        if snap_r is not None:
+                            pin_r = pin_xr = pin2_r = pin2_xr = None
+                            if len(clicks.far_r) >= 2:
+                                pin_r, pin_xr = pin_from_clicks(
+                                    Po2, clicks.far_r, baseline, extend_up, -half,
+                                )
+                            if len(clicks.near_r) >= 2:
+                                pin2_r, pin2_xr = pin_from_clicks(
+                                    Po2, clicks.near_r, baseline, extend_up, +half,
+                                )
                             ov = plane.build_plane_overlay(
                                 disp_r.shape[:2], Po2, baseline, extend_up,
                                 pos_ol, pos_or, "R", affine=snap_r, posts_only=True,
-                                pin_uv=pin_r, pin_post_x=pin_xr,
+                                pin_uv=pin_r, pin_post_x=pin_xr, pin_vp=vp_r,
+                                pin2_uv=pin2_r, pin2_post_x=pin2_xr,
                             )
                             plane.stamp_plane_overlay(disp_r, ov)
                     clicks.draw_on(disp_l, disp_r)
@@ -833,6 +874,47 @@ def run_from_pi(
                 replay_idx = int(np.clip(replay_idx, 0, n - 1))
                 call_l = last_event.frames_l[replay_idx].copy()
                 call_r = last_event.frames_r[replay_idx].copy()
+                # Full plane with cross-string grid so the goal face is readable
+                if snap_l is not None or snap_r is not None:
+                    half = baseline / 2.0
+                    vp_l = plane._vanishing_from_posts(clicks.far_l, clicks.near_l)
+                    vp_r = plane._vanishing_from_posts(clicks.far_r, clicks.near_r)
+                    if snap_l is not None:
+                        pin_l = pin_xl = pin2_l = pin2_xl = None
+                        if len(clicks.far_l) >= 2:
+                            pin_l, pin_xl = pin_from_clicks(
+                                Po1, clicks.far_l, baseline, extend_up, +half,
+                            )
+                        if len(clicks.near_l) >= 2:
+                            pin2_l, pin2_xl = pin_from_clicks(
+                                Po1, clicks.near_l, baseline, extend_up, -half,
+                            )
+                        ov = plane.build_plane_overlay(
+                            call_l.shape[:2], Po1, baseline, extend_up,
+                            pos_ol, pos_or, "L", affine=snap_l,
+                            posts_only=False, compact=False,
+                            pin_uv=pin_l, pin_post_x=pin_xl, pin_vp=vp_l,
+                            pin2_uv=pin2_l, pin2_post_x=pin2_xl,
+                        )
+                        plane.stamp_plane_overlay(call_l, ov)
+                    if snap_r is not None:
+                        pin_r = pin_xr = pin2_r = pin2_xr = None
+                        if len(clicks.far_r) >= 2:
+                            pin_r, pin_xr = pin_from_clicks(
+                                Po2, clicks.far_r, baseline, extend_up, -half,
+                            )
+                        if len(clicks.near_r) >= 2:
+                            pin2_r, pin2_xr = pin_from_clicks(
+                                Po2, clicks.near_r, baseline, extend_up, +half,
+                            )
+                        ov = plane.build_plane_overlay(
+                            call_r.shape[:2], Po2, baseline, extend_up,
+                            pos_ol, pos_or, "R", affine=snap_r,
+                            posts_only=False, compact=False,
+                            pin_uv=pin_r, pin_post_x=pin_xr, pin_vp=vp_r,
+                            pin2_uv=pin2_r, pin2_post_x=pin2_xr,
+                        )
+                        plane.stamp_plane_overlay(call_r, ov)
                 if last_event.dets and replay_idx < len(last_event.dets):
                     fd = last_event.dets[replay_idx]
                     ui.paint_ball_det(call_l, fd.det_l)
@@ -859,6 +941,46 @@ def run_from_pi(
                 if last_event.frames_l:
                     call_l = last_event.frames_l[-1].copy()
                     call_r = last_event.frames_r[-1].copy()
+                    if snap_l is not None or snap_r is not None:
+                        half = baseline / 2.0
+                        vp_l = plane._vanishing_from_posts(clicks.far_l, clicks.near_l)
+                        vp_r = plane._vanishing_from_posts(clicks.far_r, clicks.near_r)
+                        if snap_l is not None:
+                            pin_l = pin_xl = pin2_l = pin2_xl = None
+                            if len(clicks.far_l) >= 2:
+                                pin_l, pin_xl = pin_from_clicks(
+                                    Po1, clicks.far_l, baseline, extend_up, +half,
+                                )
+                            if len(clicks.near_l) >= 2:
+                                pin2_l, pin2_xl = pin_from_clicks(
+                                    Po1, clicks.near_l, baseline, extend_up, -half,
+                                )
+                            ov = plane.build_plane_overlay(
+                                call_l.shape[:2], Po1, baseline, extend_up,
+                                pos_ol, pos_or, "L", affine=snap_l,
+                                posts_only=False, compact=False,
+                                pin_uv=pin_l, pin_post_x=pin_xl, pin_vp=vp_l,
+                                pin2_uv=pin2_l, pin2_post_x=pin2_xl,
+                            )
+                            plane.stamp_plane_overlay(call_l, ov)
+                        if snap_r is not None:
+                            pin_r = pin_xr = pin2_r = pin2_xr = None
+                            if len(clicks.far_r) >= 2:
+                                pin_r, pin_xr = pin_from_clicks(
+                                    Po2, clicks.far_r, baseline, extend_up, -half,
+                                )
+                            if len(clicks.near_r) >= 2:
+                                pin2_r, pin2_xr = pin_from_clicks(
+                                    Po2, clicks.near_r, baseline, extend_up, +half,
+                                )
+                            ov = plane.build_plane_overlay(
+                                call_r.shape[:2], Po2, baseline, extend_up,
+                                pos_ol, pos_or, "R", affine=snap_r,
+                                posts_only=False, compact=False,
+                                pin_uv=pin_r, pin_post_x=pin_xr, pin_vp=vp_r,
+                                pin2_uv=pin2_r, pin2_post_x=pin2_xr,
+                            )
+                            plane.stamp_plane_overlay(call_r, ov)
                     if last_event.dets:
                         fd = last_event.dets[-1]
                         ui.paint_ball_det(call_l, fd.det_l)
@@ -895,27 +1017,25 @@ def run_from_pi(
                 call_detail = copy.meaning
                 if banner:
                     plane.draw_flash_border(call_canvas, color, now, False)
-                    show_popup = (
-                        phase == FromPiPhase.RESULT
-                        and popup_until > 0
-                        and now < popup_until
+                    # Decision / detection popup on both REPLAY and RESULT
+                    eta = (
+                        max(0.0, result_until - now)
+                        if phase == FromPiPhase.RESULT and result_until > now
+                        else None
                     )
-                    if show_popup:
-                        eta = max(0.0, result_until - now)
-                        ui.draw_decision_popup(
-                            call_canvas,
-                            copy.title,
-                            copy.meaning,
-                            copy.color,
-                            now,
-                            lines=ui.call_popup_lines(copy, eta_s=eta),
-                            footer="Enter closes now  -  I replays",
-                        )
-                    else:
-                        ui.draw_call_banner(
-                            call_canvas, ball_call, copy.short, copy.color,
-                            subtitle=copy.meaning,
-                        )
+                    ui.draw_decision_popup(
+                        call_canvas,
+                        copy.title,
+                        copy.meaning,
+                        copy.color,
+                        now,
+                        lines=ui.call_popup_lines(copy, eta_s=eta),
+                        footer=(
+                            "Enter closes now  -  I replays"
+                            if phase == FromPiPhase.RESULT
+                            else f"Replay {replay_idx + 1}/{len(last_event.frames_l)}  -  Space pause"
+                        ),
+                    )
                 if distance_xyz is not None:
                     ui.draw_distance_chip(
                         call_canvas, distance_xyz, pos_l, pos_r,
