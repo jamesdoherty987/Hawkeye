@@ -47,12 +47,12 @@ class AppSettings:
 
     # pipeline
     process_every: int = 1
-    imgsz: int = 416
+    imgsz: int = 800
     buffer_scale: float = 0.5
     pre_roll_s: float = 3.5  # keep enough history so early motion is in the clip
     lost_s: float = 1.5  # hang after last motion before ending REC
     confirm_s: float = 1.4
-    yolo_conf: float = 0.18
+    yolo_conf: float = 0.08
     yolo_stride_check: int = 3
     yolo_stride_rec: int = 4
     min_track_frames: int = 6

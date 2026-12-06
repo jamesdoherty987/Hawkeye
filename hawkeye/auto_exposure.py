@@ -91,6 +91,43 @@ def prefer_camera_auto_exposure(cap: cv2.VideoCapture) -> str:
     return "camera AE unchanged"
 
 
+def prefer_short_shutter(cap: cv2.VideoCapture, *, label: str = "cam") -> str:
+    """
+    One-shot bias toward a short shutter so fast balls smear less.
+
+    Manual exposure + a bit of gain. Called once at open — does not run in the
+    LIVE loop (preview FPS unchanged). If the frame ends up too dark, fall back
+    to camera AE so LIVE stays usable without IR.
+    """
+    force_manual_exposure_mode(cap)
+    # Linux UVC often wants small absolute values; Windows uses log (-13…-1).
+    candidates = (
+        (40.0, 80.0, 20.0, 100.0, -11.0, -10.0, -9.0)
+        if platform.system() == "Linux"
+        else (-11.0, -10.0, -9.0, 40.0, 80.0, 20.0, 100.0)
+    )
+    set_exp = None
+    for exp in candidates:
+        if try_set(cap, cv2.CAP_PROP_EXPOSURE, float(exp)):
+            set_exp = exp
+            break
+    gain = try_get(cap, cv2.CAP_PROP_GAIN, 0.0)
+    new_gain = float(np.clip(max(gain, 8.0) + 8.0, GAIN_MIN, GAIN_MAX))
+    try_set(cap, cv2.CAP_PROP_GAIN, new_gain)
+    time.sleep(0.05)
+    ok, frame = read_frame(cap, retries=4)
+    bright = frame_brightness(frame) if ok and frame is not None else -1.0
+    if bright >= 0.0 and bright < 35.0:
+        # Too dark for usable LIVE/YOLO — restore camera AE
+        ae = prefer_camera_auto_exposure(cap)
+        return f"{label}: short shutter too dark (bright≈{bright:.0f}) → {ae}"
+    exp_s = f"exp={set_exp:g}" if set_exp is not None else "exp=unchanged"
+    return (
+        f"{label}: short shutter ({exp_s} gain→{new_gain:.0f} "
+        f"bright≈{bright:.0f})"
+    )
+
+
 def nudge_if_too_dark(
     cap: cv2.VideoCapture,
     *,

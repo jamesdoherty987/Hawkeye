@@ -1,0 +1,14 @@
+{
+  "call": "no_cross",
+  "banner": "NO 3D",
+  "n_frames": 90,
+  "n_stereo": 0,
+  "clip_fps": 17.0,
+  "crossing_xyz": null,
+  "path_xyz": [],
+  "message": "stereo pts=0/90; ball not locked in both cameras (no stereo 3D); offline fps\u224817.0 keep=90/90 yolo_passes=90 imgsz=640 conf=0.12 device=0 yolo_hits=9/90 (L=9 R=0 both=0)",
+  "left": "left.mp4",
+  "right": "right.mp4",
+  "side_by_side": "side_by_side.mp4",
+  "kept_at": "2026-12-06T19:01:11"
+}

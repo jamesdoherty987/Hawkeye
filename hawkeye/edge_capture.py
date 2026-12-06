@@ -28,7 +28,7 @@ from hawkeye import stereo_config as cfg
 from hawkeye import stereo_plane_calib as plane
 from hawkeye.cam_orient import load_cam_orient, orient_side
 from hawkeye.settings import apply_settings, get_settings
-from hawkeye.auto_exposure import prefer_camera_auto_exposure
+from hawkeye.auto_exposure import prefer_short_shutter
 from hawkeye.sky_motion import SkyMotionDetector, is_significant_motion
 
 WINDOW = "Hawkeye Edge (Pi)"
@@ -247,8 +247,8 @@ def main(argv: list[str] | None = None) -> int:
         plane.save_cameras(cam_l, cam_r)
 
     try:
-        prefer_camera_auto_exposure(cap_l)
-        prefer_camera_auto_exposure(cap_r)
+        print(f"  {prefer_short_shutter(cap_l, label='L')}")
+        print(f"  {prefer_short_shutter(cap_r, label='R')}")
     except Exception:
         pass
 
@@ -464,7 +464,7 @@ def main(argv: list[str] | None = None) -> int:
             time.sleep(0.35)
             new_cap = plane.open_one_camera(spec, width=cap_w, height=cap_h)
             try:
-                prefer_camera_auto_exposure(new_cap)
+                prefer_short_shutter(new_cap, label=side)
             except Exception:
                 pass
             reader.replace_capture(new_cap)

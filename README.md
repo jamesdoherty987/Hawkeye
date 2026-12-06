@@ -52,6 +52,10 @@ Set Pi IP in `hawkeye.toml`: `preview_host = "192.168.137.147"`.
 **Cams:** usually **`--left 0 --right 2`** (odd nodes are often metadata).  
 **Capture:** `1280×800` full FOV (`[lens] capture_width/height` in toml). VGA `640×480` is a center crop — only use it if USB stalls. Re-Align after changing size.
 
+**IR / light (NOIR cams):** If a fast ball looks like a black smear in the clip, add a cheap IR flood (or more room light) aimed at the goal mouth. Edge also biases a short shutter at open (LIVE rate unchanged). Daylight outdoors usually needs none.
+
+**Decide reliability:** From-Pi YOLO uses imgsz 800 / conf 0.08, cross-frame stereo (±2), and stronger dark CLAHE — analyze/replay can take longer; LIVE preview is unchanged.
+
 #### Every session — Pi (SSH)
 
 ```bash

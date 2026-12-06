@@ -2627,16 +2627,18 @@ def live_ball_call(
     """
     Call from triangulated ball *centre* at the goal plane.
 
-    At / through the plane (Z ≤ plane_cross):
+    At / through the plane (Z ≤ plane_cross), X vs posts decides:
       goal  — centre strictly between the posts
       post  — centre on an upright (± POST_CENTER_EPS_M)
-      wide  — centre outside the posts
+      wide  — centre outside / behind an upright (not a goal)
 
+    Decisive Calls should pass the interpolated Z=0 point's X here.
     `radius` is ignored for the Call (kept for API compat); use centre only.
     """
     _ = radius
     if z > PLANE_CROSS_M:
         return "approaching" if inside_posts(x, baseline, 0.0) else "wide_field"
+    # On/through plane — X alone; behind the post laterally is WIDE
     if inside_posts(x, baseline, 0.0):
         return "goal"
     if outside_posts(x, baseline, 0.0):

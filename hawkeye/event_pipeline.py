@@ -46,16 +46,18 @@ CONFIRM_ARM_S = 1.4
 MIN_TRACK_FRAMES = 6
 MAX_BUFFER_S = 12.0
 BUFFER_SCALE = 0.5
-DEFAULT_IMGSZ = 416  # laptop from-Pi decide; edge Pi does not run YOLO
+DEFAULT_IMGSZ = 800  # laptop from-Pi decide; edge Pi does not run YOLO
 MIN_STEREO_FOR_CALL = 2
-# Cap YOLO passes on long Pi clips so the UI does not freeze for minutes
-MAX_YOLO_PASSES = 160  # denser boxes + Kalman coast fills the gaps
+# Cap YOLO passes on long Pi clips (laptop decide — OK to be slow / thorough)
+MAX_YOLO_PASSES = 240
 # Keep the yellow box on brief YOLO / motion misses (offline Call path)
-OFFLINE_HOLD_MISSES = 4  # drop lock fast when motion disappears
-OFFLINE_SEARCH_BASE = 150.0
+OFFLINE_HOLD_MISSES = 8
+OFFLINE_SEARCH_BASE = 180.0
 # YOLO must overlap a moving blob — still objects never lock or stay locked.
-OFFLINE_MOTION_OVERLAP = 0.10
+OFFLINE_MOTION_OVERLAP = 0.08
 OFFLINE_MIN_SPEED_PX = 1.5  # Kalman speed; below this after lock → static junk
+# Pair L@t with R@t±k when same-frame stereo misses (low clip FPS)
+STEREO_CROSS_FRAMES = 2
 
 
 class PlayPhase(Enum):
@@ -229,25 +231,62 @@ def _interpolate_crossing(
     """Linear interpolate A→B to the plane depth z_plane."""
     za, zb = a[2], b[2]
     if abs(za - zb) < 1e-9:
-        return b
+        return (float(b[0]), float(b[1]), float(z_plane))
     t = (za - z_plane) / (za - zb)
     t = float(np.clip(t, 0.0, 1.0))
     return (
-        a[0] + t * (b[0] - a[0]),
-        a[1] + t * (b[1] - a[1]),
-        a[2] + t * (b[2] - a[2]),
+        float(a[0] + t * (b[0] - a[0])),
+        float(a[1] + t * (b[1] - a[1])),
+        float(z_plane),
     )
 
 
-def _call_priority(call: EventCall) -> int:
-    """GOAL beats POST beats WIDE — any in-between crossing wins the clip."""
-    if call == EventCall.GOAL:
-        return 3
-    if call == EventCall.POST:
-        return 2
-    if call == EventCall.WIDE:
-        return 1
-    return 0
+def _lerp_xyz(
+    a: tuple[float, float, float],
+    b: tuple[float, float, float],
+    t: float,
+) -> tuple[float, float, float]:
+    t = float(np.clip(t, 0.0, 1.0))
+    return (
+        float(a[0] + t * (b[0] - a[0])),
+        float(a[1] + t * (b[1] - a[1])),
+        float(a[2] + t * (b[2] - a[2])),
+    )
+
+
+def _fill_frame_xyz_gaps(
+    frame_xyz: list[tuple[float, float, float] | None],
+    *,
+    crossing: tuple[float, float, float] | None = None,
+    z_plane: float = 0.0,
+) -> list[tuple[float, float, float] | None]:
+    """
+    Linear fill between known stereo frames so replay trail is continuous.
+    If a gap straddles Z=0, snap the nearest filled frame to `crossing`.
+    """
+    out = list(frame_xyz)
+    known = [i for i, p in enumerate(out) if p is not None]
+    for a, b in zip(known, known[1:]):
+        if b <= a + 1:
+            continue
+        pa, pb = out[a], out[b]
+        if pa is None or pb is None:
+            continue
+        span = b - a
+        for k in range(1, span):
+            out[a + k] = _lerp_xyz(pa, pb, k / float(span))
+        if (
+            crossing is not None
+            and pa[2] > z_plane
+            and pb[2] <= z_plane
+            and abs(pa[2] - pb[2]) > 1e-9
+        ):
+            t = (pa[2] - z_plane) / (pa[2] - pb[2])
+            k = int(round(float(np.clip(t, 0.0, 1.0)) * span))
+            k = int(np.clip(k, 1, span - 1)) if span > 1 else 0
+            idx = a + k if span > 1 else a
+            out[idx] = crossing
+    return out
 
 
 def _project_xyz_uv(
@@ -261,6 +300,43 @@ def _project_xyz_uv(
         return None
 
 
+def _stereo_xyz_for_frame(
+    i: int,
+    dets: list[FrameDet],
+    P1: np.ndarray,
+    P2: np.ndarray,
+    pos_l: np.ndarray,
+    pos_r: np.ndarray,
+) -> tuple[np.ndarray | None, str]:
+    """
+    Same-frame stereo first; if only one eye hit this frame, try the other
+    eye within ±STEREO_CROSS_FRAMES (helps ~15–20 fps clips).
+    """
+    fd = dets[i]
+    xyz = plane.estimate_ball_xyz(fd.det_l, fd.det_r, P1, P2, pos_l, pos_r)
+    if xyz is not None:
+        return xyz, "same"
+    n = len(dets)
+    for dt in range(1, int(STEREO_CROSS_FRAMES) + 1):
+        for j in (i - dt, i + dt):
+            if j < 0 or j >= n:
+                continue
+            od = dets[j]
+            if fd.det_l is not None and od.det_r is not None:
+                xyz = plane.estimate_ball_xyz(
+                    fd.det_l, od.det_r, P1, P2, pos_l, pos_r,
+                )
+                if xyz is not None:
+                    return xyz, f"L0/R{j - i:+d}"
+            if fd.det_r is not None and od.det_l is not None:
+                xyz = plane.estimate_ball_xyz(
+                    od.det_l, fd.det_r, P1, P2, pos_l, pos_r,
+                )
+                if xyz is not None:
+                    return xyz, f"L{j - i:+d}/R0"
+    return None, ""
+
+
 def decide_from_dets(
     dets: list[FrameDet],
     P1: np.ndarray,
@@ -272,71 +348,76 @@ def decide_from_dets(
     """
     Rebuild stereo path and Call from triangulated centre vs posts.
 
-    Rule (centre only): between posts → GOAL, on upright → POST, outside → WIDE.
-    Any plane crossing that is GOAL wins the clip (ball only needs to go in once).
+    Call = first field→through crossing at exact Z=0 (X vs posts → GOAL/POST/WIDE).
+    Replay trail fills stereo gaps and marks that Z=0 point.
     """
-    path: list[tuple[float, float, float]] = []
     frame_xyz: list[tuple[float, float, float] | None] = []
-    samples: list[tuple[float, float, float]] = []
-    z_gate = float(plane.PLANE_CROSS_M)
+    # (frame_index, xyz)
+    samples: list[tuple[int, tuple[float, float, float]]] = []
+    cross_frame_hits = 0
+    z_plane = 0.0  # goal face — Call + marker at true plane
 
-    for fd in dets:
-        xyz = plane.estimate_ball_xyz(fd.det_l, fd.det_r, P1, P2, pos_l, pos_r)
+    for i, _fd in enumerate(dets):
+        xyz, how = _stereo_xyz_for_frame(i, dets, P1, P2, pos_l, pos_r)
         if xyz is None:
             frame_xyz.append(None)
             continue
-        x, y, z = map(float, xyz)
-        pt = (x, y, z)
-        path.append(pt)
+        if how and how != "same":
+            cross_frame_hits += 1
+        pt = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
         frame_xyz.append(pt)
-        samples.append(pt)
+        samples.append((i, pt))
 
     n_stereo = len(samples)
     final = EventCall.NO_CROSS
     crossing: tuple[float, float, float] | None = None
     note = f"stereo pts={n_stereo}/{len(dets)}"
+    if cross_frame_hits:
+        note += f" (cross-frame {cross_frame_hits})"
 
-    # (xyz, EventCall, note-tag) — Call computed once per crossing
-    crossings: list[tuple[tuple[float, float, float], EventCall, str]] = []
-
-    def _add_crossing(cross: tuple[float, float, float], tag: str) -> None:
-        raw = plane.live_ball_call(
-            cross[0], min(float(cross[2]), z_gate), baseline, 0.0,
-        )
-        ev = _call_to_event(raw)
-        if ev is not None:
-            crossings.append((cross, ev, f"{tag} {raw}"))
-
-    # 1) Every field→plane Z crossing (centre Call)
+    # First field (Z>0) → through (Z≤0): Call from X at exact Z=0
     if n_stereo >= MIN_STEREO_FOR_CALL:
-        for a, b in zip(samples, samples[1:]):
-            if a[2] > z_gate and b[2] <= z_gate:
-                _add_crossing(
-                    _interpolate_crossing(a, b, z_gate),
-                    f"Z {a[2]:+.2f}→{b[2]:+.2f}",
-                )
+        for (_ia, a), (_ib, b) in zip(samples, samples[1:]):
+            if a[2] > z_plane and b[2] <= z_plane:
+                crossing = _interpolate_crossing(a, b, z_plane)
+                raw = plane.live_ball_call(crossing[0], z_plane, baseline, 0.0)
+                ev = _call_to_event(raw)
+                if ev is not None:
+                    final = ev
+                    half = float(baseline) * 0.5
+                    note += (
+                        f"; cross Z {a[2]:+.2f}→{b[2]:+.2f} @ "
+                        f"X={crossing[0]:+.3f} (posts ±{half:.3f}m) {raw}"
+                    )
+                break
 
-    # 2) Fallback samples if no adjacent crossing pair
-    if not crossings and n_stereo >= MIN_STEREO_FOR_CALL:
-        through = [p for p in samples if p[2] <= z_gate]
-        field = [p for p in samples if p[2] > z_gate]
-        if through and field:
-            _add_crossing(through[0], "through-sample")
-        elif through and not field:
-            _add_crossing(through[0], "path already through")
-
-    # Prefer GOAL over POST over WIDE among all plane crossings
-    for cross, ev, tag in crossings:
-        if _call_priority(ev) > _call_priority(final):
-            final = ev
-            crossing = cross
-            note += f"; cross {tag}"
+    # Fallback: already on/through plane — still Call from X at Z=0
+    if crossing is None and n_stereo >= MIN_STEREO_FOR_CALL:
+        through = [p for _i, p in samples if p[2] <= z_plane]
+        if through:
+            t0 = through[0]
+            crossing = (float(t0[0]), float(t0[1]), z_plane)
+            raw = plane.live_ball_call(crossing[0], z_plane, baseline, 0.0)
+            ev = _call_to_event(raw)
+            if ev is not None:
+                final = ev
+                note += f"; through Z=0 X={crossing[0]:+.3f} {raw}"
 
     if n_stereo < MIN_STEREO_FOR_CALL and final == EventCall.NO_CROSS:
         if n_stereo == 0:
             note += "; ball not locked in both cameras (no stereo 3D)"
         else:
             note += "; need ≥2 stereo pts for a plane crossing"
+
+    # Continuous replay trail (fill gaps; snap Z=0 onto the trail)
+    frame_xyz = _fill_frame_xyz_gaps(
+        frame_xyz, crossing=crossing, z_plane=z_plane,
+    )
+    path = [p for p in frame_xyz if p is not None]
+    if crossing is not None and not any(
+        abs(p[2] - z_plane) < 1e-4 for p in path
+    ):
+        path.append(crossing)
 
     frame_uv_l = [_project_xyz_uv(pt, P1) for pt in frame_xyz]
     frame_uv_r = [_project_xyz_uv(pt, P2) for pt in frame_xyz]
@@ -632,7 +713,7 @@ def phase_label(phase: PlayPhase, recording: bool = False) -> str:
 
 def _yolo_light_frame(frame: np.ndarray) -> np.ndarray:
     """
-    Mild CLAHE when the frame is dark (NOIR / indoor) — YOLO input only.
+    Stronger CLAHE when the frame is dark (NOIR / indoor) — YOLO input only.
 
     Replay / saved frames stay untouched so the Call window looks natural.
     """
@@ -640,10 +721,11 @@ def _yolo_light_frame(frame: np.ndarray) -> np.ndarray:
         return frame
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     med = float(np.median(gray))
-    if med >= 85.0:
+    if med >= 100.0:
         return frame
     try:
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        clip = 3.5 if med < 70.0 else 2.5
+        clahe = cv2.createCLAHE(clipLimit=float(clip), tileGridSize=(8, 8))
         boosted = clahe.apply(gray)
         return cv2.cvtColor(boosted, cv2.COLOR_GRAY2BGR)
     except Exception:  # noqa: BLE001
@@ -746,7 +828,7 @@ def _detect_in_motion_rois(
         try:
             kw: dict = dict(
                 conf=crop_conf,
-                imgsz=min(max(int(imgsz), 320), 640),
+                imgsz=min(max(int(imgsz), 320), max(640, int(imgsz))),
                 verbose=False,
                 max_det=3,
                 device=dev,
@@ -1014,7 +1096,7 @@ def decide_from_video_files(
     # YOLO on evenly spaced frames spanning the whole clip (not just the head)
     n_yolo = min(n, MAX_YOLO_PASSES)
     yolo_idxs = set(int(i) for i in np.linspace(0, n - 1, n_yolo, dtype=np.int32))
-    imgsz = max(416, int(imgsz))
+    imgsz = max(640, int(imgsz))
     conf = float(conf)
     yolo_device = plane.resolve_yolo_device(device)
 

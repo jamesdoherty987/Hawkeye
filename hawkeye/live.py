@@ -506,10 +506,10 @@ def main() -> int:
     # Laptop --from-pi decide needs a sharper YOLO pass than the Pi live default
     from_pi_conf = float(args.conf)
     if want_from_pi:
-        # Higher imgsz + softer conf — small NOIR ball was getting missed at 416/0.18
-        yolo_imgsz = max(yolo_imgsz, 640)
-        if from_pi_conf > 0.12:
-            from_pi_conf = 0.12
+        # Thorough laptop decide (LIVE TCP path does not run YOLO)
+        yolo_imgsz = max(yolo_imgsz, 800)
+        if from_pi_conf > 0.08:
+            from_pi_conf = 0.08
     enable_crop = bool(args.crop)
     ae_enabled = not bool(args.no_ae)
     buf_scale = float(np.clip(args.buffer_scale, 0.25, 1.0))

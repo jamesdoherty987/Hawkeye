@@ -140,18 +140,20 @@ def paint_triangulation_trail(
     Draw precomputed stereo 3D path projected into this camera.
 
     Cheap: polylines + a few circles from decide-time UVs (no triangulation here).
+    `crossing_uv` is the Z=0 plane hit (GOAL / POST / WIDE) — always marked.
     """
-    if img is None or not frame_uvs:
+    if img is None:
         return
-    end = min(int(frame_i) + 1, len(frame_uvs))
     pts: list[tuple[int, int]] = []
-    for uv in frame_uvs[:end]:
-        if uv is None:
-            continue
-        try:
-            pts.append((int(round(uv[0])), int(round(uv[1]))))
-        except (TypeError, ValueError, IndexError):
-            continue
+    if frame_uvs:
+        end = min(int(frame_i) + 1, len(frame_uvs))
+        for uv in frame_uvs[:end]:
+            if uv is None:
+                continue
+            try:
+                pts.append((int(round(uv[0])), int(round(uv[1]))))
+            except (TypeError, ValueError, IndexError):
+                continue
     if len(pts) >= 2:
         arr = np.array(pts, dtype=np.int32).reshape(-1, 1, 2)
         cv2.polylines(img, [arr], False, color, 2, cv2.LINE_AA)
