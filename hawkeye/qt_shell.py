@@ -297,10 +297,11 @@ class CallWindow(QWidget):
         self.btn_play = QPushButton("Play / Pause  (Space)")
         self.btn_slow = QPushButton("Slow-mo  (S)")
         self.btn_restart = QPushButton("Restart  (R)")
+        self.btn_save = QPushButton("Save recording  (K)")
         self.btn_close = QPushButton("Close  (Enter)")
         self.btn_replay = QPushButton("Replay  (I)")
         for b in (
-            self.btn_play, self.btn_slow, self.btn_restart,
+            self.btn_play, self.btn_slow, self.btn_restart, self.btn_save,
             self.btn_close, self.btn_replay,
         ):
             # Space must not activate focused buttons — it is play/pause
@@ -318,6 +319,7 @@ class CallWindow(QWidget):
         self.btn_play.clicked.connect(lambda: self.key_pressed.emit(ord(" ")))
         self.btn_slow.clicked.connect(lambda: self.key_pressed.emit(ord("s")))
         self.btn_restart.clicked.connect(lambda: self.key_pressed.emit(ord("r")))
+        self.btn_save.clicked.connect(lambda: self.key_pressed.emit(ord("k")))
         self.btn_close.clicked.connect(self._request_close)
         self.btn_replay.clicked.connect(lambda: self.key_pressed.emit(ord("i")))
 
@@ -326,8 +328,8 @@ class CallWindow(QWidget):
         self.key_pressed.emit(13)
 
     def set_replay_transport_visible(self, visible: bool) -> None:
-        """Show play/slow/restart only during instant replay."""
-        for b in (self.btn_play, self.btn_slow, self.btn_restart):
+        """Show play/slow/restart/save only during instant replay."""
+        for b in (self.btn_play, self.btn_slow, self.btn_restart, self.btn_save):
             b.setVisible(bool(visible))
 
     def set_queue_next(self, waiting: int) -> None:

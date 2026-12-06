@@ -39,28 +39,38 @@ python hawkeye.py --video-left exports/stereo/pairs/pair_…_left.mp4 --video-ri
 
 ### 3) Pi → laptop (Ethernet) — **usual day-to-day run**
 
-Pi captures motion clips into a shared folder. Laptop runs YOLO and shows GOAL/WIDE.
+**TCP-first:** LIVE preview + D arm/disarm + motion-clip upload all go over Ethernet.
+The Windows share is an optional fallback (and handy for syncing code).
 
-**Share:** Windows `C:\HawkeyeShare` → Pi `/mnt/share`  
-**Cams on this Pi:** capture nodes are usually **`--left 0 --right 2`** (not `1` — that is metadata).
+| Path | Port / place |
+|------|----------------|
+| LIVE dual JPEG + arm | TCP `:8765` (HKPV / HKCT) |
+| Clip upload Pi → laptop | TCP `:8767` (HKCL) |
+| Share fallback | `C:\HawkeyeShare\pi_events` ↔ `/mnt/share/pi_events` |
+
+Set Pi IP in `hawkeye.toml`: `preview_host = "192.168.137.147"`.  
+**Cams:** usually **`--left 0 --right 2`** (odd nodes are often metadata).
 
 #### Every session — Pi (SSH)
 
 ```bash
 cd ~/Hawkeye
+# One command: optional share mount + edge (TCP works even if mount fails)
+bash scripts/pi_session.sh --left 0 --right 2 --preview-fps 15
+```
+
+Or step-by-step:
+
+```bash
+cd ~/Hawkeye
 source .venv/bin/activate
 
-# Mount Windows share (needed after every Pi reboot)
+# Optional — share for code sync / clip fallback (after every reboot)
 sudo mkdir -p /mnt/share
 sudo mount -t cifs //192.168.137.1/HawkeyeShare /mnt/share \
   -o credentials=/etc/hawkeye-smb.cred,uid=$(id -u),gid=$(id -g),file_mode=0666,dir_mode=0777,vers=3.0,sec=ntlmssp
+bash /mnt/share/hawkeye_sync/apply_on_pi.sh   # optional code sync
 
-ls /mnt/share   # expect: hawkeye_sync  pi_events
-
-# Optional: pull latest code from the laptop share
-bash /mnt/share/hawkeye_sync/apply_on_pi.sh
-
-# Run edge (leave this running)
 python -m hawkeye.edge --out /mnt/share/pi_events --left 0 --right 2 --preview-fps 15
 ```
 
@@ -83,7 +93,7 @@ cd C:\Users\jkdoh\VSCodeProjects\Hawkeye
 python hawkeye.py --from-pi
 ```
 
-Laptop reads `C:\HawkeyeShare\pi_events` (same folder the Pi writes).
+Laptop dials the Pi LIVE port and listens for clip uploads on `:8767` into `pi_events_dir`.
 
 **Per-camera rotate / flip:** In the live UI use **L ⟳** / **R ⟳** (cycles 90° / flip / 270°…). Saves `exports/stereo/cam_orient.json` and `C:\HawkeyeShare\cam_orient.json` so the Pi LIVE stream follows within ~1s. Re-Align after you change orientation.
 
@@ -91,8 +101,9 @@ Laptop reads `C:\HawkeyeShare\pi_events` (same folder the Pi writes).
 
 1. **Start** → live dual preview from the Pi  
 2. **Align** once if needed (saves `exports/stereo/plane.json`)  
-3. Press **D** on the laptop to arm detect on the Pi  
+3. Press **D** on the laptop to arm detect on the Pi (sticky over TCP; re-synced if LIVE reconnects)  
 4. Motion → clip → GOAL / WIDE / NO CROSS → replay  
+5. During replay: **K** / **Save recording** keeps a copy under `exports/stereo/saved/`  
 
 Stop Pi with **Ctrl+C**.
 
@@ -125,7 +136,8 @@ python hawkeye.py --left 0 --right 2 --imgsz 256 --buffer-scale 0.5
 | `--pre-roll` | Seconds kept before ball confirm |
 | `--lost-s` | Both cams miss ball → end REC |
 
-Call results also save under `exports/stereo/events/`. Shared Pi clips: `C:\HawkeyeShare\pi_events`.
+Local-live Call results auto-save under `exports/stereo/events/`.  
+From-Pi clips land in `pi_events` (TCP inbox / share); keep a replay with **K** → `exports/stereo/saved/`.
 
 ## Layout
 

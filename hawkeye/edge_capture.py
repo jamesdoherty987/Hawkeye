@@ -1,16 +1,17 @@
 """
-Pi capture — LIVE TCP preview + motion clips while DETECT_ON.
+Pi capture — LIVE TCP preview + motion clips.
 
 No YOLO here. Laptop runs YOLO with --from-pi.
 
-  LIVE:   TCP stream over Ethernet (port 8765)
-  Clips:  written to the shared folder when motion fires
-  Detect: laptop D creates DETECT_ON on the share
+  LIVE:   TCP stream over Ethernet (port 8765) + arm/disarm (HKCT)
+  Clips:  TCP upload to laptop :8767 first; share folder is fallback
+  Detect: laptop D over TCP (DETECT_ON file is fallback only)
 """
 
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
 import threading
 import time
@@ -20,6 +21,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from hawkeye import clip_stream as cstream
 from hawkeye import event_package as pkg
 from hawkeye import preview_stream as pstream
 from hawkeye import stereo_config as cfg
@@ -89,8 +91,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--out", type=str, default=str(pkg.DEFAULT_PI_EVENTS),
-        help="Shared folder the laptop watches with --from-pi "
+        help="Clip staging / share fallback folder "
              f"(default: {pkg.DEFAULT_PI_EVENTS})",
+    )
+    parser.add_argument(
+        "--clip-port",
+        type=int,
+        default=int(
+            getattr(settings, "clip_port", cstream.DEFAULT_CLIP_PORT)
+            or cstream.DEFAULT_CLIP_PORT
+        ),
+        help=f"Laptop TCP port for clip upload (default {cstream.DEFAULT_CLIP_PORT})",
     )
     parser.add_argument("--rotate", type=int, default=None, choices=(0, 90, 270))
     parser.add_argument("--pre-roll", type=float, default=settings.pre_roll_s)
@@ -166,10 +177,26 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    events_dir = pkg.ensure_events_dir(Path(args.out))
+    out_requested = Path(args.out)
+    events_dir: Path
+    share_writable = False
+    try:
+        events_dir = pkg.ensure_events_dir(out_requested)
+        share_writable = True
+    except PermissionError as exc:
+        local_fallback = Path.home() / "Hawkeye" / "pi_events_local"
+        print(f"  ! {exc}")
+        print(f"  → Using local staging {local_fallback} (TCP clips to laptop; share optional)")
+        try:
+            events_dir = pkg.ensure_events_dir(local_fallback)
+        except PermissionError as exc2:
+            print(f"ERROR: {exc2}", file=sys.stderr)
+            return 1
+        share_writable = False
     # Start LIVE-only unless laptop already armed (or --force-detect)
-    if not args.force_detect:
+    if not args.force_detect and share_writable:
         pkg.set_detect_armed(events_dir, False)
+    clip_port = int(args.clip_port)
 
     rotate_deg = int(args.rotate) if args.rotate is not None else int(cfg.SIDEWAYS_ROTATE_DEG)
     if rotate_deg not in (0, 90, 270):
@@ -289,16 +316,19 @@ def main(argv: list[str] | None = None) -> int:
 
     stream = pstream.PreviewServer(port=int(args.preview_port))
     stream.start()
-    pstream.write_endpoint(events_dir, host=stream.advertised_ip, port=stream.port)
+    if share_writable:
+        pstream.write_endpoint(events_dir, host=stream.advertised_ip, port=stream.port)
     last_endpoint_t = time.time()
 
     print(
         f"\n  Hawkeye Pi capture\n"
         f"  Cams     L={cam_l}  R={cam_r}  rotate={rotate_deg}\n"
-        f"  Clips    {events_dir}\n"
         f"  LIVE     TCP {stream.advertised_ip}:{stream.port}  "
-        f"target {preview_fps:.0f} fps (Ethernet, not the share)\n"
-        f"  Detect   OFF until laptop presses D (writes {pkg.DETECT_ON_NAME})\n"
+        f"target {preview_fps:.0f} fps + arm/disarm (HKCT)\n"
+        f"  Clips    TCP → laptop :{clip_port} first"
+        f"{'; share fallback ' + str(events_dir) if share_writable else '; staging ' + str(events_dir)}\n"
+        f"  Detect   OFF until laptop presses D (TCP; "
+        f"{pkg.DETECT_ON_NAME} share is fallback)\n"
         f"  Sync     L/R pairs within {plane.MAX_PAIR_SKEW_S*1000:.0f}ms "
         f"(skewed pairs skipped for clips)\n"
         f"  Motion every {process_every} frame(s)  "
@@ -324,6 +354,7 @@ def main(argv: list[str] | None = None) -> int:
         skew_stats: dict | None = None,
     ) -> None:
         nonlocal published, publish_busy
+        tmp: Path | None = None
         try:
             tmp = pkg.begin_package(events_dir)
             _write_pair_mp4(
@@ -337,8 +368,8 @@ def main(argv: list[str] | None = None) -> int:
             co = load_cam_orient()
             pkg.write_meta(
                 tmp,
-                left_index=cam_l,
-                right_index=cam_r,
+                left_index=cam_l if not isinstance(cam_l, str) else str(cam_l),
+                right_index=cam_r if not isinstance(cam_r, str) else str(cam_r),
                 rotate_deg=int(co.left.rotate_deg),
                 rotate_left_deg=int(co.left.rotate_deg),
                 rotate_right_deg=int(co.right.rotate_deg),
@@ -351,14 +382,41 @@ def main(argv: list[str] | None = None) -> int:
                 max_pair_skew_ms=round(plane.MAX_PAIR_SKEW_S * 1000.0, 1),
                 **meta_extra,
             )
-            final = pkg.publish_package(tmp, events_dir)
-            published += 1
-            print(
-                f"  ✓ Clip ready  {final.name}  "
-                f"({len(frames_l)} frames ≈{elapsed:.1f}s)  → laptop will decide"
-            )
+            # Prefer TCP upload to the LIVE peer; share is fallback
+            peer = stream.last_client_ip
+            uploaded = False
+            if peer:
+                uploaded = cstream.upload_package(peer, clip_port, tmp)
+            if uploaded:
+                published += 1
+                print(
+                    f"  ✓ Clip uploaded via TCP → {peer}:{clip_port}  "
+                    f"({len(frames_l)} frames ≈{elapsed:.1f}s)"
+                )
+                shutil.rmtree(tmp, ignore_errors=True)
+                tmp = None
+            elif share_writable:
+                final = pkg.publish_package(tmp, events_dir)
+                tmp = None
+                published += 1
+                print(
+                    f"  ✓ Clip ready on share  {final.name}  "
+                    f"({len(frames_l)} frames ≈{elapsed:.1f}s)  "
+                    f"(TCP upload skipped/failed)"
+                )
+            else:
+                print(
+                    "  ERROR: TCP clip upload failed and share is not writable — "
+                    "clip discarded",
+                    file=sys.stderr,
+                )
+                if tmp is not None:
+                    shutil.rmtree(tmp, ignore_errors=True)
+                    tmp = None
         except Exception as exc:  # noqa: BLE001
             print(f"  ERROR publishing event: {exc}", file=sys.stderr)
+            if tmp is not None:
+                shutil.rmtree(tmp, ignore_errors=True)
         finally:
             with publish_lock:
                 publish_busy = False
@@ -525,12 +583,17 @@ def main(argv: list[str] | None = None) -> int:
                 view_l = orient_side(raw_l, "left", cam_orient)
                 view_r = orient_side(raw_r, "right", cam_orient)
 
-            # Refresh detect arm from laptop (~4 Hz) — D toggles DETECT_ON file
+            # Arm: TCP HKCT preferred; DETECT_ON share file is fallback
             if args.force_detect:
                 want_detect = True
             elif now - last_detect_check_t >= 0.25:
                 last_detect_check_t = now
-                want_detect = pkg.detect_is_armed(events_dir)
+                if stream.tcp_arm_active:
+                    want_detect = stream.armed
+                elif share_writable:
+                    want_detect = pkg.detect_is_armed(events_dir)
+                else:
+                    want_detect = False
             else:
                 want_detect = detect_armed
 
@@ -648,7 +711,7 @@ def main(argv: list[str] | None = None) -> int:
             # LIVE HUD (TCP) — fixed size so yellow posts don't jump when REC starts.
             # Detection still uses recorded clips, not this stream.
             preview_h, preview_q = 480, 45
-            if (now - last_endpoint_t) >= 5.0:
+            if share_writable and (now - last_endpoint_t) >= 5.0:
                 last_endpoint_t = now
                 pstream.write_endpoint(
                     events_dir, host=stream.advertised_ip, port=stream.port,

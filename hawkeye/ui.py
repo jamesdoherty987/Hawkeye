@@ -1180,7 +1180,7 @@ def draw_replay_chrome(
     )
     transport = (
         f"{state} · {spd} · {i + 1}/{n}   "
-        f"Space pause   S slow   R restart{next_bit}"
+        f"Space pause   S slow   R restart   K save{next_bit}"
     )
     tw, th = _text_size(transport, 0.36, 1)
     while transport and tw > w - 40:

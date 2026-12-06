@@ -37,6 +37,7 @@ from hawkeye.sky_motion import (
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 EVENTS_DIR = PROJECT_ROOT / "exports" / "stereo" / "events"
+SAVED_DIR = PROJECT_ROOT / "exports" / "stereo" / "saved"
 
 # Pi-friendly defaults (overridden by hawkeye.toml via settings.apply_settings)
 PRE_ROLL_S = 1.2
@@ -358,6 +359,25 @@ def decide_from_dets(
     )
 
 
+def _write_mp4(path: Path, frames: list[np.ndarray], fps: float) -> None:
+    if not frames:
+        raise RuntimeError("no frames")
+    h, w = frames[0].shape[:2]
+    write_fps = float(max(8.0, float(fps) or 15.0))
+    writer = cv2.VideoWriter(
+        str(path), cv2.VideoWriter_fourcc(*"mp4v"), write_fps, (w, h),
+    )
+    if not writer.isOpened():
+        raise RuntimeError(f"VideoWriter failed for {path}")
+    try:
+        for fr in frames:
+            if fr.shape[0] != h or fr.shape[1] != w:
+                fr = cv2.resize(fr, (w, h), interpolation=cv2.INTER_AREA)
+            writer.write(fr)
+    finally:
+        writer.release()
+
+
 def save_event(
     result: EventResult,
     fps: float,
@@ -405,6 +425,72 @@ def save_event(
     meta.write_text(json.dumps(payload, indent=2))
     result.saved_path = str(mp4)
     return str(mp4)
+
+
+def save_kept_recording(
+    result: EventResult,
+    *,
+    fps: float | None = None,
+    out_root: Path | str | None = None,
+) -> str | None:
+    """
+    Keep a replay clip on disk for later (operator Save / K).
+
+    Writes exports/stereo/saved/event_<stamp>_<call>/ with left.mp4, right.mp4,
+    side_by_side.mp4, and meta.json. Uses current frames (plane baked if already).
+    """
+    if not result.frames_l or not result.frames_r:
+        return None
+    root = Path(out_root) if out_root else SAVED_DIR
+    root.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    call = getattr(result.call, "value", str(result.call or "clip"))
+    folder = root / f"event_{stamp}_{call}"
+    n = 1
+    while folder.exists():
+        folder = root / f"event_{stamp}_{call}_{n}"
+        n += 1
+    folder.mkdir(parents=True, exist_ok=True)
+
+    clip_fps = float(fps or getattr(result, "clip_fps", 0) or 15.0)
+    clip_fps = float(np.clip(clip_fps, 8.0, 60.0))
+
+    left_path = folder / "left.mp4"
+    right_path = folder / "right.mp4"
+    side_path = folder / "side_by_side.mp4"
+    _write_mp4(left_path, list(result.frames_l), clip_fps)
+    _write_mp4(right_path, list(result.frames_r), clip_fps)
+
+    h = max(result.frames_l[0].shape[0], result.frames_r[0].shape[0])
+
+    def fit(img: np.ndarray) -> np.ndarray:
+        if img.shape[0] == h:
+            return img
+        scale = h / img.shape[0]
+        return cv2.resize(
+            img, (max(1, int(img.shape[1] * scale)), h), interpolation=cv2.INTER_AREA,
+        )
+
+    paired = [np.hstack([fit(fl), fit(fr)]) for fl, fr in zip(result.frames_l, result.frames_r)]
+    _write_mp4(side_path, paired, clip_fps)
+
+    payload = {
+        "call": call,
+        "banner": result.banner,
+        "n_frames": result.n_frames or len(result.frames_l),
+        "n_stereo": result.n_stereo,
+        "clip_fps": clip_fps,
+        "crossing_xyz": list(result.crossing_xyz) if result.crossing_xyz else None,
+        "path_xyz": [list(p) for p in (result.path_xyz or [])],
+        "message": result.message,
+        "left": left_path.name,
+        "right": right_path.name,
+        "side_by_side": side_path.name,
+        "kept_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    (folder / "meta.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    result.saved_path = str(folder)
+    return str(folder)
 
 
 @dataclass
@@ -857,6 +943,7 @@ def decide_from_video_files(
     max_frames: int = 2000,
     rotate_deg: int = 0,
     device: str | None = None,
+    auto_save: bool = True,
 ) -> EventResult:
     """
     Offline / from-Pi path: YOLO on the laptop GPU across the *whole* clip.
@@ -1061,11 +1148,12 @@ def decide_from_video_files(
         f"yolo_hits={n_hits}/{n} (L={hits_l} R={hits_r} both={hits_both})"
     )
 
-    def _save_bg(res: EventResult = result, clip_fps: float = fps) -> None:
-        try:
-            save_event(res, clip_fps)
-        except Exception as exc:  # noqa: BLE001
-            print(f"  ! Event save failed: {exc}")
+    if auto_save:
+        def _save_bg(res: EventResult = result, clip_fps: float = fps) -> None:
+            try:
+                save_event(res, clip_fps)
+            except Exception as exc:  # noqa: BLE001
+                print(f"  ! Event save failed: {exc}")
 
-    threading.Thread(target=_save_bg, daemon=True).start()
+        threading.Thread(target=_save_bg, daemon=True).start()
     return result

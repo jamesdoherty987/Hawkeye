@@ -448,18 +448,9 @@ def main() -> int:
         const="DEFAULT",
         default=None,
         metavar="FOLDER",
-        help="Laptop mode: LIVE preview + clips from the Pi shared folder "
-             "(hawkeye.toml [share].pi_events_dir, else auto HawkeyeShare, "
-             "else exports/stereo/pi_events). "
-             "On the Pi: python -m hawkeye.edge --out /mnt/share/pi_events",
-    )
-    parser.add_argument(
-        "--inbox",
-        nargs="?",
-        const="DEFAULT",
-        default=None,
-        metavar="FOLDER",
-        help=argparse.SUPPRESS,  # old name for --from-pi
+        help="Laptop mode: LIVE+arm TCP :8765, clip inbox :8767, optional share "
+             "fallback (hawkeye.toml [share].pi_events_dir / HawkeyeShare). "
+             "On the Pi: bash scripts/pi_session.sh",
     )
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
@@ -492,7 +483,7 @@ def main() -> int:
             print(f"  Saved pair: L={saved[0]} R={saved[1]}")
         return 0
 
-    from_pi_arg = args.from_pi if args.from_pi is not None else args.inbox
+    from_pi_arg = args.from_pi
     want_from_pi = from_pi_arg is not None
     want_video = bool(args.video_left or args.video_right)
     if want_from_pi and want_video:
@@ -526,13 +517,11 @@ def main() -> int:
     confirm_s = max(0.4, float(args.confirm_s))
     model_path = args.model or plane.default_ball_model()
 
-    # ── From Pi (shared folder → YOLO on this laptop) ───────────────────────
+    # ── From Pi (LIVE TCP + clip inbox; share optional) ─────────────────────
     if want_from_pi:
         from hawkeye import event_package as pkg
         from hawkeye.from_pi_app import run_from_pi
 
-        if args.inbox is not None and args.from_pi is None:
-            print("  Note: --inbox is now --from-pi", file=sys.stderr)
         if args.left is not None or args.right is not None:
             print("  Note: --from-pi ignores --left/--right (cams are on the Pi).", file=sys.stderr)
         configured = getattr(settings, "pi_events_dir", "") or None
@@ -1119,7 +1108,7 @@ def main() -> int:
                     replay_speed = 1.0
                     replay_last_advance = time.time()
                     _flash(
-                        f"{copy.short} — Space pause · S slow · R restart · Enter close",
+                        f"{copy.short} — Space pause · S slow · K save · R restart · Enter close",
                         4.0,
                     )
                     # Open Call immediately with frame 0 (don't wait a loop tick)
@@ -1833,6 +1822,17 @@ def main() -> int:
                     replay_auto = not replay_auto
                     replay_last_advance = time.time()
                     _flash("Replay " + ("play" if replay_auto else "pause"), 1.0)
+                elif key in (ord("k"), ord("K")):
+                    try:
+                        path = ev.save_kept_recording(last_event)
+                    except Exception as exc:  # noqa: BLE001
+                        path = None
+                        print(f"  ! Save recording failed: {exc}")
+                    if path:
+                        _flash(f"Saved recording → {path}", 4.0)
+                        print(f"  ✓ Kept recording  {path}")
+                    else:
+                        _flash("Could not save recording (no frames)", 2.5)
                 elif key in (ord("r"), ord("R")):
                     replay_idx = 0
                     replay_auto = True

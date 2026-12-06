@@ -12,12 +12,14 @@
 # Must be the SAME folder the Pi mounts (Windows share → C:\HawkeyeShare\pi_events).
 
 [share]
-# Shared folder for clips + DETECT_ON (not LIVE video).
-# LIVE preview is a TCP stream over Ethernet (port below).
+# Clip inbox + optional CIFS fallback (DETECT_ON / event_*).
+# LIVE + arm/disarm + clip upload prefer TCP Ethernet.
 pi_events_dir = "C:/HawkeyeShare/pi_events"
 preview_port = 8765
-# Empty = read host from preview_stream.json the Pi writes into pi_events_dir
-preview_host = ""
+# Fixed Pi IP (ICS). Empty = read preview_stream.json from the share.
+preview_host = "192.168.137.147"
+# Laptop listens for Pi motion-clip uploads (HKCL)
+clip_port = 8767
 
 # ── Physical rig ─────────────────────────────────────────────────────────────
 [rig]

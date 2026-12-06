@@ -1,18 +1,15 @@
 """
-Shared Pi → laptop event clips.
+Pi → laptop event clip packages (TCP inbox or share fallback).
 
-Default shared folder:
-  exports/stereo/pi_events/
+Layout (READY written last so pollers only see complete events):
 
   pi_events/event_YYYYMMDD_HHMMSS/
     left.mp4
     right.mp4
     meta.json
-    READY          ← written last; laptop only picks up complete events
+    READY
 
-Pi:     python -m hawkeye.edge
-Laptop: python hawkeye.py --from-pi
-(point both at the same folder if you share over Ethernet)
+Default folder: exports/stereo/pi_events/ (or [share].pi_events_dir / HawkeyeShare).
 """
 
 from __future__ import annotations
@@ -27,8 +24,6 @@ from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PI_EVENTS = PROJECT_ROOT / "exports" / "stereo" / "pi_events"
-# Old name kept so existing scripts don't break
-DEFAULT_INBOX = DEFAULT_PI_EVENTS
 
 LEFT_NAME = "left.mp4"
 RIGHT_NAME = "right.mp4"
@@ -129,12 +124,28 @@ class EventPackage:
 def ensure_events_dir(root: Path | str | None = None) -> Path:
     """Create/return the shared Pi→laptop events folder."""
     folder = Path(root) if root else DEFAULT_PI_EVENTS
-    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise PermissionError(
+            f"Cannot create/write {folder}: {exc}. "
+            "Mount the Windows share (bash scripts/pi_session.sh) "
+            "or use a local --out path."
+        ) from exc
+    # Probe write access (CIFS sometimes mounts read-only for the user)
+    probe = folder / ".hawkeye_write_probe"
+    try:
+        probe.write_text("ok", encoding="utf-8")
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+    except OSError as exc:
+        raise PermissionError(
+            f"Cannot write {folder}: {exc}. "
+            "Remount share with uid=$(id -u) or use a local --out."
+        ) from exc
     return folder
-
-
-# Back-compat alias
-ensure_inbox = ensure_events_dir
 
 
 def new_event_id(now: datetime | None = None) -> str:

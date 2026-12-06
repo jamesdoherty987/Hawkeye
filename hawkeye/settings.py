@@ -86,10 +86,13 @@ class AppSettings:
     window_height: int = 920
 
     # Pi → laptop shared folder (Ethernet / CIFS). Empty → auto-detect.
+    # Share is optional fallback; LIVE + arm + clips prefer TCP.
     pi_events_dir: str = ""
-    # LIVE TCP preview (Pi advertises host via preview_stream.json on the share)
+    # LIVE TCP preview (fixed host preferred; empty → preview_stream.json)
     preview_port: int = 8765
-    preview_host: str = ""  # empty → read endpoint file from share
+    preview_host: str = ""  # e.g. "192.168.137.147" for ICS
+    # Laptop listens here for Pi clip uploads (HKCL)
+    clip_port: int = 8767
 
     source_path: Path | None = None
     raw: dict[str, Any] = field(default_factory=dict)
@@ -189,6 +192,7 @@ def load_settings(path: Path | None = None) -> AppSettings:
     s.pi_events_dir = str(share.get("pi_events_dir", s.pi_events_dir) or "").strip()
     s.preview_port = max(1, int(_g(share, "preview_port", s.preview_port)))
     s.preview_host = str(share.get("preview_host", s.preview_host) or "").strip()
+    s.clip_port = max(1, int(_g(share, "clip_port", s.clip_port)))
     return s
 
 

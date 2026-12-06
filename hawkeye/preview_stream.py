@@ -1,20 +1,25 @@
 """
-LIVE dual-cam preview over TCP (Pi → laptop).
+LIVE dual-cam preview over TCP (Pi ↔ laptop).
 
-Why: CIFS JPEG file rewrites are slow (~8–12 fps). A length-prefixed TCP
-push of the same small JPEGs usually hits 15–25 fps on Ethernet.
+Pi → laptop: length-prefixed JPEG pairs (HKPV) + status JSON.
+Laptop → Pi: arm/disarm control on the same socket (HKCT).
 
-Clips / DETECT_ON / event folders stay on the share. This is HUD only —
-detection never reads the stream.
+Clip upload uses a separate port (see clip_stream.py). Share/DETECT_ON
+remain a fallback when TCP control is unavailable.
 
-Protocol (little traffic, easy to debug):
+HKPV (Pi → laptop):
   magic[4]=HKPV  ver=u8  flags=u8  status_len=u16  len_l=u32  len_r=u32
   status_json[status_len]  jpeg_l[len_l]  jpeg_r[len_r]
+
+HKCT (laptop → Pi):
+  magic[4]=HKCT  ver=u8  reserved=u8  json_len=u16
+  json[json_len]   e.g. {"cmd":"arm"|"disarm","t":...}
 """
 
 from __future__ import annotations
 
 import json
+import select
 import socket
 import struct
 import threading
@@ -26,9 +31,12 @@ import cv2
 import numpy as np
 
 MAGIC = b"HKPV"
+CTRL_MAGIC = b"HKCT"
 VERSION = 1
+CTRL_VERSION = 1
 FLAG_HAS_STATUS = 0x01
 HEADER = struct.Struct("!4sBBHII")  # magic, ver, flags, status_len, len_l, len_r
+CTRL_HEADER = struct.Struct("!4sBBH")  # magic, ver, reserved, json_len
 DEFAULT_PORT = 8765
 ENDPOINT_NAME = "preview_stream.json"  # also event_package.STREAM_ENDPOINT_NAME
 
@@ -54,7 +62,10 @@ def guess_lan_ip() -> str:
 
 def write_endpoint(events_dir: Path, *, host: str, port: int) -> None:
     events_dir = Path(events_dir)
-    events_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        events_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
     payload = {
         "host": host,
         "port": int(port),
@@ -124,6 +135,12 @@ def _pack(jpeg_l: bytes, jpeg_r: bytes, status: dict | None) -> bytes:
     ) + status_b + jpeg_l + jpeg_r
 
 
+def pack_ctrl(cmd: str, **extra: Any) -> bytes:
+    payload = {"cmd": str(cmd), "t": time.time(), **extra}
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return CTRL_HEADER.pack(CTRL_MAGIC, CTRL_VERSION, 0, len(body)) + body
+
+
 def _recv_exact(sock: socket.socket, n: int) -> bytes | None:
     chunks: list[bytes] = []
     got = 0
@@ -166,8 +183,40 @@ def _read_frame(sock: socket.socket) -> tuple[bytes, bytes, dict | None] | None:
     return jpeg_l, jpeg_r, status
 
 
+class CtrlProtocolError(Exception):
+    """HKCT framing broken — caller should drop the connection."""
+
+
+def _try_read_ctrl(sock: socket.socket) -> dict | None:
+    """
+    Non-blocking read of one HKCT message.
+
+    Returns None if no data waiting. Raises CtrlProtocolError if framing is bad
+    (partial/corrupt) so the server can close instead of desyncing forever.
+    """
+    try:
+        ready, _, _ = select.select([sock], [], [], 0.0)
+    except (OSError, ValueError):
+        return None
+    if not ready:
+        return None
+    hdr = _recv_exact(sock, CTRL_HEADER.size)
+    if hdr is None:
+        raise CtrlProtocolError("ctrl header closed/timeout")
+    magic, ver, _res, jlen = CTRL_HEADER.unpack(hdr)
+    if magic != CTRL_MAGIC or ver != CTRL_VERSION or jlen > 8_000:
+        raise CtrlProtocolError("bad ctrl header")
+    body = _recv_exact(sock, jlen)
+    if body is None:
+        raise CtrlProtocolError("ctrl body closed/timeout")
+    try:
+        return json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CtrlProtocolError("bad ctrl json") from exc
+
+
 class PreviewServer:
-    """Pi-side: latest dual JPEG broadcast to any laptop that connects."""
+    """Pi-side: latest dual JPEG broadcast + TCP arm from laptop clients."""
 
     def __init__(self, port: int = DEFAULT_PORT, host: str = "0.0.0.0"):
         self.port = int(port)
@@ -179,10 +228,31 @@ class PreviewServer:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.advertised_ip = guess_lan_ip()
+        self._armed = False
+        self._arm_from_tcp = False
+        self._last_client_ip = ""
 
     @property
     def client_count(self) -> int:
-        return int(self._clients)
+        with self._lock:
+            return int(self._clients)
+
+    @property
+    def last_client_ip(self) -> str:
+        with self._lock:
+            return self._last_client_ip
+
+    @property
+    def armed(self) -> bool:
+        """True while TCP arm is ON and at least one LIVE client is connected."""
+        with self._lock:
+            return bool(self._arm_from_tcp and self._armed and self._clients > 0)
+
+    @property
+    def tcp_arm_active(self) -> bool:
+        """True if TCP owns arm state (sticky until disconnect or explicit disarm)."""
+        with self._lock:
+            return bool(self._arm_from_tcp and self._clients > 0)
 
     def start(self) -> None:
         if self._thread is not None:
@@ -193,7 +263,6 @@ class PreviewServer:
 
     def stop(self) -> None:
         self._stop.set()
-        # Nudge accept() to wake
         try:
             s = socket.create_connection(("127.0.0.1", self.port), timeout=0.2)
             s.close()
@@ -225,6 +294,17 @@ class PreviewServer:
         jl, jr = encode_pair(frame_l, frame_r, max_h=max_h, quality=quality)
         self.publish(jl, jr, status)
 
+    def _apply_ctrl(self, msg: dict, addr) -> None:
+        cmd = str(msg.get("cmd") or "").strip().lower()
+        if cmd not in ("arm", "disarm"):
+            return
+        with self._lock:
+            self._armed = cmd == "arm"
+            self._arm_from_tcp = True
+            if addr and addr[0]:
+                self._last_client_ip = str(addr[0])
+        print(f"  · TCP detect {'ON' if cmd == 'arm' else 'OFF'}  (from {addr[0]})")
+
     def _serve(self) -> None:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -253,13 +333,26 @@ class PreviewServer:
             pass
 
     def _client(self, conn: socket.socket, addr) -> None:
-        self._clients += 1
+        with self._lock:
+            self._clients += 1
+            if addr and addr[0]:
+                self._last_client_ip = str(addr[0])
         last_seq = -1
         try:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            conn.settimeout(2.0)
+            conn.settimeout(0.05)
             print(f"  · LIVE stream client {addr[0]}:{addr[1]}")
             while not self._stop.is_set():
+                try:
+                    for _ in range(4):
+                        msg = _try_read_ctrl(conn)
+                        if msg is None:
+                            break
+                        self._apply_ctrl(msg, addr)
+                except CtrlProtocolError:
+                    print(f"  · LIVE ctrl desync from {addr[0]} — dropping client")
+                    break
+
                 with self._lock:
                     payload = self._payload
                     seq = self._seq
@@ -268,11 +361,18 @@ class PreviewServer:
                     continue
                 last_seq = seq
                 try:
+                    conn.settimeout(2.0)
                     conn.sendall(payload)
+                    conn.settimeout(0.05)
                 except OSError:
                     break
         finally:
-            self._clients = max(0, self._clients - 1)
+            with self._lock:
+                self._clients = max(0, self._clients - 1)
+                # No LIVE clients → TCP no longer owns arm (share fallback can apply)
+                if self._clients == 0:
+                    self._arm_from_tcp = False
+                    self._armed = False
             try:
                 conn.close()
             except OSError:
@@ -286,6 +386,8 @@ class PreviewClient:
         self.host = host
         self.port = int(port)
         self._lock = threading.Lock()
+        self._sock_lock = threading.Lock()
+        self._sock: socket.socket | None = None
         self._l: np.ndarray | None = None
         self._r: np.ndarray | None = None
         self._status: dict[str, Any] | None = None
@@ -308,6 +410,26 @@ class PreviewClient:
 
     def stop(self) -> None:
         self._stop.set()
+        with self._sock_lock:
+            if self._sock is not None:
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
+                self._sock = None
+
+    def send_arm(self, armed: bool) -> bool:
+        """Send arm/disarm on the LIVE socket. Returns True if bytes went out."""
+        payload = pack_ctrl("arm" if armed else "disarm")
+        with self._sock_lock:
+            sock = self._sock
+            if sock is None or not self._connected:
+                return False
+            try:
+                sock.sendall(payload)
+                return True
+            except OSError:
+                return False
 
     def latest(
         self, *, max_age_s: float = 2.0,
@@ -335,6 +457,8 @@ class PreviewClient:
                 sock = socket.create_connection((self.host, self.port), timeout=2.0)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 sock.settimeout(3.0)
+                with self._sock_lock:
+                    self._sock = sock
                 self._connected = True
                 backoff = 0.4
                 print(f"  ✓ LIVE stream connected → {self.host}:{self.port}")
@@ -362,6 +486,9 @@ class PreviewClient:
                 self._connected = False
             finally:
                 self._connected = False
+                with self._sock_lock:
+                    if self._sock is sock:
+                        self._sock = None
                 if sock is not None:
                     try:
                         sock.close()

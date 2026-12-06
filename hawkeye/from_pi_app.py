@@ -1,11 +1,11 @@
 """
-Laptop “from Pi” mode — LIVE TCP stream + clips from the shared folder.
+Laptop “from Pi” mode — LIVE TCP + arm + clip inbox (share is fallback).
 
-  LIVE:   Ethernet TCP from Pi (:8765) — dual-cam HUD
-  Clips:  shared folder (C:\\HawkeyeShare\\pi_events) when motion fires
+  LIVE:   Ethernet TCP from Pi (:8765) — dual-cam HUD + HKCT arm/disarm
+  Clips:  TCP inbox (:8767) first; shared folder still polled as fallback
   Decide: YOLO on this laptop GPU
 
-  Pi:     python -m hawkeye.edge --out /mnt/share/pi_events
+  Pi:     python -m hawkeye.edge   (or scripts/pi_session.sh)
   Laptop: python hawkeye.py --from-pi
 """
 
@@ -19,6 +19,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from hawkeye import clip_stream as cstream
 from hawkeye import event_package as pkg
 from hawkeye import event_pipeline as ev
 from hawkeye import stereo_config as cfg
@@ -395,6 +396,8 @@ def run_from_pi(
             yolo_stride=1,
             rotate_deg=event_rotate,
             device=yolo_device,
+            # Source mp4s already in pi_events; operator K keeps a copy
+            auto_save=False,
         )
 
     def _hold_for(result: ev.EventResult) -> float:
@@ -437,7 +440,7 @@ def run_from_pi(
                 )
             else:
                 _flash(
-                    f"{copy.short} — Space pause · S slow · Enter close",
+                    f"{copy.short} — Space pause · S slow · K save · Enter close",
                     4.0,
                 )
             # Bake plane once into clip frames (replay just copies + paints ball)
@@ -592,13 +595,36 @@ def run_from_pi(
     live_ov_cache: dict = {"key": None, "l": None, "r": None}
     # Detect starts OFF — LIVE only until D arms Pi motion + laptop YOLO
     detect_armed = False
-    pkg.set_detect_armed(events_dir, False)
+    clip_port = int(getattr(settings, "clip_port", cstream.DEFAULT_CLIP_PORT) or cstream.DEFAULT_CLIP_PORT)
+    clip_inbox = cstream.ClipInboxServer(events_dir, port=clip_port)
+    clip_inbox.start()
+
+    def _set_detect(armed: bool) -> str:
+        """Arm/disarm via LIVE TCP first; share DETECT_ON is fallback."""
+        tcp_ok = False
+        if stream_client is not None:
+            tcp_ok = bool(stream_client.send_arm(armed))
+        share_ok = False
+        try:
+            pkg.set_detect_armed(events_dir, armed)
+            share_ok = True
+        except OSError:
+            pass
+        if tcp_ok and share_ok:
+            return "TCP+share"
+        if tcp_ok:
+            return "TCP"
+        if share_ok:
+            return f"share/{pkg.DETECT_ON_NAME}"
+        return "none"
+
+    _set_detect(False)
     live_motion_on = False
     live_recording = False
     motion_hold_until = 0.0
     last_poll_t = 0.0
     poll_every_s = 0.45
-    # READY clips waiting (not yet claimed) — refreshed slowly (CIFS list)
+    # READY clips waiting (not yet claimed) — TCP inbox + optional share
     queue_waiting = 0
     last_queue_t = 0.0
     queue_every_s = 1.0
@@ -611,18 +637,21 @@ def run_from_pi(
     call_window_open = False
 
     print_mode_banner("FROM PI (laptop)", str(events_dir))
+    host_note = stream_host or "(auto from share endpoint)"
     print(
         f"  Goal      {goal_txt}\n"
         f"  Plane     {'ready' if aligned else 'Align on LIVE feed (no D needed)'}\n"
-        f"  Live      TCP Ethernet stream from Pi  port={stream_port}\n"
-        f"  Clips     shared folder (DETECT_ON / event_*)\n"
+        f"  Live      TCP {host_note}:{stream_port}  (arm/disarm on same socket)\n"
+        f"  Clips     TCP inbox :{clip_port} → {events_dir}\n"
         f"  Detect    OFF until you press D\n"
         f"  Call      Hawkeye Call window for analyze / replay (Enter closes)\n"
         f"  Keys      A align  ·  D detect  ·  I replay  ·  Q quit\n"
-        f"  Pi runs:  python -m hawkeye.edge --out /mnt/share/pi_events\n"
+        f"  Pi runs:  bash scripts/pi_session.sh   (or python -m hawkeye.edge)\n"
         f"  Folder    {events_dir}\n"
     )
     _ensure_stream_client()
+    if stream_client is not None and stream_client.connected:
+        _set_detect(detect_armed)
     if Path(model_path).exists():
         print(f"  Preloading {Path(model_path).name}…")
         ensure_model()
@@ -860,6 +889,12 @@ def run_from_pi(
                     print("  OK LIVE TCP connected")
                     preview_ok = True
                     preview_lost_logged = False
+                    # Pi clears sticky arm on disconnect — re-push D state
+                    via = _set_detect(detect_armed)
+                    print(
+                        f"  · Detect re-sync → {'ON' if detect_armed else 'OFF'} "
+                        f"via {via}"
+                    )
                     if (
                         aligned
                         and preview_cache_l is not None
@@ -1484,7 +1519,7 @@ def run_from_pi(
                         f"{copy.short}  ·  {queue_waiting} more waiting"
                     )
                     keys = [
-                        "Space pause", "S slow", "R restart",
+                        "Space pause", "S slow", "R restart", "K save",
                         "Enter next", "Q quit",
                     ]
                 else:
@@ -1492,7 +1527,7 @@ def run_from_pi(
                         f"Replay {state} {spd}  {replay_idx + 1}/{nrep}  -  {copy.short}"
                     )
                     keys = [
-                        "Space play/pause", "S slow-mo", "R restart",
+                        "Space play/pause", "S slow-mo", "R restart", "K save",
                         "Enter close", "Q quit",
                     ]
             if phase == FromPiPhase.WAIT and detect_armed and queue_waiting > 0:
@@ -1683,7 +1718,7 @@ def run_from_pi(
                 key = -1
             if key in (ord("d"), ord("D")) and mode not in (Mode.ALIGN, Mode.REPLAY, Mode.RESULT):
                 detect_armed = not detect_armed
-                pkg.set_detect_armed(events_dir, detect_armed)
+                via = _set_detect(detect_armed)
                 if detect_armed:
                     # Do NOT bump accept_clips_after / skip here — that was
                     # throwing away READY clips waiting to be replayed.
@@ -1697,7 +1732,7 @@ def run_from_pi(
                         msg = f"Detect ON — {pending} clip(s) waiting, opening next"
                         print(f"  ◆ {pending} READY clip(s) — claiming now")
                     _flash(msg, 3.0)
-                    print(f"  -> {msg}  ({pkg.DETECT_ON_NAME} on share)")
+                    print(f"  -> {msg}  (via {via})")
                 else:
                     if phase in (FromPiPhase.PROCESS, FromPiPhase.REPLAY, FromPiPhase.RESULT):
                         pass
@@ -1705,7 +1740,7 @@ def run_from_pi(
                         enter_wait()
                     _flash("View only - Pi stops recording shots (live cameras keep running)", 2.5)
                     print(
-                        f"  -> DETECT OFF  (removed {pkg.DETECT_ON_NAME} - "
+                        f"  -> DETECT OFF  (via {via} — "
                         "Pi should stop REC; LIVE preview only)"
                     )
             if key in (10, 13, ord("p"), ord("P"), 27):  # Enter / P / Esc
@@ -1717,7 +1752,7 @@ def run_from_pi(
                             processing = True
                             mode = Mode.PLAY
                             detect_armed = True
-                            pkg.set_detect_armed(events_dir, True)
+                            _set_detect(True)
                             _flash("Checking this shot...", 2.0)
                         else:
                             # LIVE Align done — stay detect-OFF until user presses D
@@ -1774,6 +1809,17 @@ def run_from_pi(
                     replay_last_advance = now
                     _flash("Replay " + ("play" if replay_auto else "pause"), 1.0)
                     print(f"  Replay {'PLAY' if replay_auto else 'PAUSE'}")
+                elif key in (ord("k"), ord("K")):
+                    try:
+                        path = ev.save_kept_recording(last_event)
+                    except Exception as exc:  # noqa: BLE001
+                        path = None
+                        print(f"  ! Save recording failed: {exc}")
+                    if path:
+                        _flash(f"Saved recording → {path}", 4.0)
+                        print(f"  ✓ Kept recording  {path}")
+                    else:
+                        _flash("Could not save recording (no frames)", 2.5)
                 elif key in (ord("r"), ord("R")):
                     replay_idx = 0
                     replay_auto = True
@@ -1822,12 +1868,20 @@ def run_from_pi(
                             replay=True,
                             queue_waiting=queue_waiting,
                         )
-                    _flash("Instant replay — Space pause · S slow · Enter close", 3.0)
+                    _flash("Instant replay — Space pause · S slow · K save · Enter close", 3.0)
                     print("  -> Replay (I)")
                 else:
                     _flash("No clip to replay yet — wait for a motion recording", 2.5)
 
     finally:
+        try:
+            _set_detect(False)
+        except Exception:
+            pass
+        try:
+            clip_inbox.stop()
+        except Exception:
+            pass
         if stream_client is not None:
             try:
                 stream_client.stop()
