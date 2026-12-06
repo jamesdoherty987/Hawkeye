@@ -25,7 +25,6 @@ from queue import Empty, Full, Queue
 import cv2
 import numpy as np
 
-from hawkeye import stereo_config as cfg
 from hawkeye import stereo_plane_calib as plane
 from hawkeye.ball_kalman import BallKalman
 from hawkeye.cam_orient import load_cam_orient, orient_side
@@ -51,10 +50,11 @@ MIN_STEREO_FOR_CALL = 2
 # Cap YOLO passes on long Pi clips so the UI does not freeze for minutes
 MAX_YOLO_PASSES = 160  # denser boxes + Kalman coast fills the gaps
 # Keep the yellow box on brief YOLO / motion misses (offline Call path)
-OFFLINE_HOLD_MISSES = 12
+OFFLINE_HOLD_MISSES = 4  # drop lock fast when motion disappears
 OFFLINE_SEARCH_BASE = 150.0
-# Cold-start must overlap motion — never lock a still YOLO box.
-OFFLINE_COLD_MOTION_OVERLAP = 0.08
+# YOLO must overlap a moving blob — still objects never lock or stay locked.
+OFFLINE_MOTION_OVERLAP = 0.10
+OFFLINE_MIN_SPEED_PX = 1.5  # Kalman speed; below this after lock → static junk
 
 
 class PlayPhase(Enum):
@@ -87,7 +87,12 @@ class EventResult:
     path_xyz: list[tuple[float, float, float]] = field(default_factory=list)
     # Per-frame 3D (aligned with dets/frames); None when stereo failed that frame.
     frame_xyz: list[tuple[float, float, float] | None] = field(default_factory=list)
+    # Precomputed image projections of frame_xyz (cheap replay trail — no re-triangulate)
+    frame_uv_l: list[tuple[float, float] | None] = field(default_factory=list)
+    frame_uv_r: list[tuple[float, float] | None] = field(default_factory=list)
     crossing_xyz: tuple[float, float, float] | None = None
+    crossing_uv_l: tuple[float, float] | None = None
+    crossing_uv_r: tuple[float, float] | None = None
     n_frames: int = 0
     n_stereo: int = 0
     frames_l: list[np.ndarray] = field(default_factory=list)
@@ -233,6 +238,28 @@ def _interpolate_crossing(
     )
 
 
+def _call_priority(call: EventCall) -> int:
+    """GOAL beats POST beats WIDE — any in-between crossing wins the clip."""
+    if call == EventCall.GOAL:
+        return 3
+    if call == EventCall.POST:
+        return 2
+    if call == EventCall.WIDE:
+        return 1
+    return 0
+
+
+def _project_xyz_uv(
+    xyz: tuple[float, float, float] | None, P: np.ndarray,
+) -> tuple[float, float] | None:
+    if xyz is None:
+        return None
+    try:
+        return plane.project_world(P, np.array(xyz, dtype=np.float64))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def decide_from_dets(
     dets: list[FrameDet],
     P1: np.ndarray,
@@ -242,16 +269,15 @@ def decide_from_dets(
     baseline: float,
 ) -> EventResult:
     """
-    Rebuild stereo path and find the first field→plane crossing.
+    Rebuild stereo path and Call from triangulated centre vs posts.
 
-    Uses interpolation between consecutive stereo samples so a ball that
-    jumps from Z=+0.3 to Z=−0.2 still gets a fair X at the plane.
+    Rule (centre only): between posts → GOAL, on upright → POST, outside → WIDE.
+    Any plane crossing that is GOAL wins the clip (ball only needs to go in once).
     """
     path: list[tuple[float, float, float]] = []
     frame_xyz: list[tuple[float, float, float] | None] = []
     samples: list[tuple[float, float, float]] = []
     z_gate = float(plane.PLANE_CROSS_M)
-    radius = float(cfg.BALL_RADIUS_M)
 
     for fd in dets:
         xyz = plane.estimate_ball_xyz(fd.det_l, fd.det_r, P1, P2, pos_l, pos_r)
@@ -269,41 +295,41 @@ def decide_from_dets(
     crossing: tuple[float, float, float] | None = None
     note = f"stereo pts={n_stereo}/{len(dets)}"
 
-    # 1) Prefer a clear Z crossing between consecutive stereo samples
+    # (xyz, EventCall, note-tag) — Call computed once per crossing
+    crossings: list[tuple[tuple[float, float, float], EventCall, str]] = []
+
+    def _add_crossing(cross: tuple[float, float, float], tag: str) -> None:
+        raw = plane.live_ball_call(
+            cross[0], min(float(cross[2]), z_gate), baseline, 0.0,
+        )
+        ev = _call_to_event(raw)
+        if ev is not None:
+            crossings.append((cross, ev, f"{tag} {raw}"))
+
+    # 1) Every field→plane Z crossing (centre Call)
     if n_stereo >= MIN_STEREO_FOR_CALL:
         for a, b in zip(samples, samples[1:]):
             if a[2] > z_gate and b[2] <= z_gate:
-                cross = _interpolate_crossing(a, b, z_gate)
-                raw = plane.live_ball_call(cross[0], min(cross[2], z_gate), baseline, radius)
-                ev = _call_to_event(raw)
-                if ev is not None:
-                    final = ev
-                    crossing = cross
-                    note += f"; cross Z {a[2]:+.2f}→{b[2]:+.2f}"
-                    break
+                _add_crossing(
+                    _interpolate_crossing(a, b, z_gate),
+                    f"Z {a[2]:+.2f}→{b[2]:+.2f}",
+                )
 
-    # 2) Fallback: already through on first good samples (clip started late)
-    if final == EventCall.NO_CROSS and n_stereo >= MIN_STEREO_FOR_CALL:
+    # 2) Fallback samples if no adjacent crossing pair
+    if not crossings and n_stereo >= MIN_STEREO_FOR_CALL:
         through = [p for p in samples if p[2] <= z_gate]
         field = [p for p in samples if p[2] > z_gate]
         if through and field:
-            # had both sides but no adjacent pair — use first through point
-            cross = through[0]
-            raw = plane.live_ball_call(cross[0], cross[2], baseline, radius)
-            ev = _call_to_event(raw)
-            if ev is not None:
-                final = ev
-                crossing = cross
-                note += "; cross via through-sample"
+            _add_crossing(through[0], "through-sample")
         elif through and not field:
-            # entire stereo path already behind plane
-            cross = through[0]
-            raw = plane.live_ball_call(cross[0], cross[2], baseline, radius)
-            ev = _call_to_event(raw)
-            if ev is not None:
-                final = ev
-                crossing = cross
-                note += "; path already through"
+            _add_crossing(through[0], "path already through")
+
+    # Prefer GOAL over POST over WIDE among all plane crossings
+    for cross, ev, tag in crossings:
+        if _call_priority(ev) > _call_priority(final):
+            final = ev
+            crossing = cross
+            note += f"; cross {tag}"
 
     if n_stereo < MIN_STEREO_FOR_CALL and final == EventCall.NO_CROSS:
         if n_stereo == 0:
@@ -311,12 +337,21 @@ def decide_from_dets(
         else:
             note += "; need ≥2 stereo pts for a plane crossing"
 
+    frame_uv_l = [_project_xyz_uv(pt, P1) for pt in frame_xyz]
+    frame_uv_r = [_project_xyz_uv(pt, P2) for pt in frame_xyz]
+    crossing_uv_l = _project_xyz_uv(crossing, P1)
+    crossing_uv_r = _project_xyz_uv(crossing, P2)
+
     return EventResult(
         call=final,
         banner=_banner_for(final, n_stereo),
         path_xyz=path,
         frame_xyz=frame_xyz,
+        frame_uv_l=frame_uv_l,
+        frame_uv_r=frame_uv_r,
         crossing_xyz=crossing,
+        crossing_uv_l=crossing_uv_l,
+        crossing_uv_r=crossing_uv_r,
         n_frames=len(dets),
         n_stereo=n_stereo,
         message=note,
@@ -533,7 +568,7 @@ def _gate_det_by_motion(
     det,
     motion,
     *,
-    min_overlap: float = 0.05,
+    min_overlap: float = OFFLINE_MOTION_OVERLAP,
     track_active: bool = False,
     prediction: tuple[float, float] | None = None,
     search_radius: float = OFFLINE_SEARCH_BASE,
@@ -541,41 +576,25 @@ def _gate_det_by_motion(
     """
     Only accept YOLO that overlaps a moving blob.
 
-    Cold start: motion overlap required (never lock a still object).
-    Active track: brief no-motion / near-prediction hold so the yellow box
-    does not flicker off a fast ball between blobs.
+    Still objects never pass — no high-conf / near-track bypass without motion.
     """
     if det is None:
         return None
-    # Wait for background model — don't invent a lock on the first frames
     if motion is None or not motion.ready:
         return None
+    if motion.shake or not motion.blobs:
+        return None
 
-    cx, cy, _conf, xyxy = det
+    _cx, _cy, _conf, xyxy = det
     x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
-    near_track = False
-    if prediction is not None:
-        near_track = math.hypot(float(cx) - prediction[0], float(cy) - prediction[1]) <= (
-            search_radius * 1.25
-        )
-
-    if motion.shake:
-        # Keep a locked track through exposure flashes; reject cold starts.
-        return det if track_active and near_track else None
-
-    if not motion.blobs:
-        # No movers in frame → never start; hold an existing lock briefly.
-        return det if track_active and near_track else None
-
-    cold_min = max(float(min_overlap), OFFLINE_COLD_MOTION_OVERLAP)
-    need = cold_min if not track_active else float(min_overlap)
-    overlap = box_overlaps_motion(x1, y1, x2, y2, motion.blobs)
-    if overlap >= need:
-        return det
-    # Locked track can coast a blink near the prediction without new motion
-    if track_active and near_track:
-        return det
-    return None
+    need = max(float(min_overlap), OFFLINE_MOTION_OVERLAP)
+    if box_overlaps_motion(x1, y1, x2, y2, motion.blobs) < need:
+        return None
+    if prediction is not None and track_active:
+        dist = math.hypot(float(_cx) - prediction[0], float(_cy) - prediction[1])
+        if dist > search_radius * 1.6:
+            return None
+    return det
 
 
 def _dets_from_boxes(boxes, shape_hw: tuple[int, int], min_conf: float) -> list:
@@ -682,6 +701,7 @@ class _BallSideTrack:
     ema_w: float = 0.0
     ema_h: float = 0.0
     _pred: tuple[float, float] | None = None
+    _static_hits: int = 0
 
     def reset(self) -> None:
         self.kalman.reset()
@@ -690,6 +710,7 @@ class _BallSideTrack:
         self.ema_w = 0.0
         self.ema_h = 0.0
         self._pred = None
+        self._static_hits = 0
 
     @property
     def active(self) -> bool:
@@ -718,17 +739,36 @@ class _BallSideTrack:
         )
         return float(cx), float(cy), float(conf), smooth
 
-    def commit(self, det) -> tuple:
+    def commit(self, det) -> tuple | None:
         cx, cy, conf, xyxy = det
+        had_track = self.kalman.initialized
         self.kalman.update(float(cx), float(cy))
         out = self._smooth_box(float(cx), float(cy), xyxy, float(conf))
         self.last = out
         self.misses = 0
+        # After lock is established, reject a near-zero-speed "ball" (post/glare)
+        if had_track and self.kalman.speed_px < OFFLINE_MIN_SPEED_PX:
+            self._static_hits += 1
+            if self._static_hits >= 3:
+                self.reset()
+                return None
+        else:
+            self._static_hits = 0
         return out
 
-    def coast(self) -> tuple | None:
+    def coast(self, motion=None) -> tuple | None:
         if self.last is None:
             return None
+        # Never keep a yellow box on a still scene
+        if motion is not None and motion.ready:
+            if motion.shake or not motion.blobs:
+                self.reset()
+                return None
+            _cx, _cy, _c, xyxy = self.last
+            x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
+            if box_overlaps_motion(x1, y1, x2, y2, motion.blobs) < 0.02:
+                self.reset()
+                return None
         if self._pred is None:
             return self.last
         cx, cy = self._pred
@@ -741,12 +781,12 @@ class _BallSideTrack:
         self.last = out
         return out
 
-    def miss(self) -> tuple | None:
+    def miss(self, motion=None) -> tuple | None:
         self.misses += 1
         if self.misses > OFFLINE_HOLD_MISSES:
             self.reset()
             return None
-        return self.coast()
+        return self.coast(motion)
 
 
 def _score_det(
@@ -944,14 +984,9 @@ def decide_from_video_files(
             cands_l = _side_candidates(yolo_l, res_l, pred_l, rad_l)
             cands_r = _side_candidates(yolo_r, res_r, pred_r, rad_r)
 
-            # Full-frame YOLO only when something is moving or a track is live —
-            # otherwise still posts / glare become false yellow boxes.
-            run_full_l = track_l.active or is_significant_motion(res_l) or bool(
-                res_l is not None and res_l.ready and res_l.blobs
-            )
-            run_full_r = track_r.active or is_significant_motion(res_r) or bool(
-                res_r is not None and res_r.ready and res_r.blobs
-            )
+            # Full-frame YOLO only while something is actually moving
+            run_full_l = is_significant_motion(res_l)
+            run_full_r = is_significant_motion(res_r)
             if run_full_l or run_full_r:
                 try:
                     kw: dict = dict(
@@ -990,8 +1025,12 @@ def decide_from_video_files(
                 search_radius=rad_r,
                 track_active=track_r.active,
             )
-            last_det_l = track_l.commit(pick_l) if pick_l is not None else track_l.miss()
-            last_det_r = track_r.commit(pick_r) if pick_r is not None else track_r.miss()
+            last_det_l = (
+                track_l.commit(pick_l) if pick_l is not None else track_l.miss(res_l)
+            )
+            last_det_r = (
+                track_r.commit(pick_r) if pick_r is not None else track_r.miss(res_r)
+            )
             time.sleep(0)
             if last_det_l is not None:
                 hits_l += 1
@@ -1000,10 +1039,9 @@ def decide_from_video_files(
             if last_det_l is not None and last_det_r is not None:
                 hits_both += 1
         else:
-            # Between YOLO passes: coast the box along the Kalman path so it
-            # stays on the ball instead of freezing / vanishing.
-            last_det_l = track_l.coast() if track_l.active else None
-            last_det_r = track_r.coast() if track_r.active else None
+            # Coast only while motion still overlaps the box
+            last_det_l = track_l.coast(res_l) if track_l.active else None
+            last_det_r = track_r.coast(res_r) if track_r.active else None
         dets.append(FrameDet(det_l=last_det_l, det_r=last_det_r))
 
     result = decide_from_dets(dets, P1, P2, pos_l, pos_r, baseline)

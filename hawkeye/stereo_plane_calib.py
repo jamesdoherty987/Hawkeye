@@ -102,7 +102,9 @@ CONFIDENCE = 0.30
 WINDOW = "Hawkeye Plane"
 
 PLANE_CROSS_M = 0.05
-POST_MARGIN_M = 0.02          # extra width beyond ±baseline/2 still called "between"
+POST_MARGIN_M = 0.02          # legacy soft edge (whole-ball helpers)
+# Centre-based Call: post hit band around each upright (± half baseline)
+POST_CENTER_EPS_M = 0.03
 REPROJ_MAX_PX = 40.0          # reject 3D if it doesn't land on both detections
 CALL_LATCH_S = 1.2
 NEAR_PLANE_Z_M = 1.25         # |Z| below this → YOLO every NEAR_STRIDE frames
@@ -2585,17 +2587,29 @@ def reproj_err_px(P: np.ndarray, xyz: np.ndarray, uv: tuple[float, float]) -> fl
 
 
 def inside_posts(x: float, baseline: float, radius: float = 0.0) -> bool:
-    """True only if the whole ball (centre ± radius) sits between the posts."""
-    return abs(x) + radius <= baseline / 2.0 + POST_MARGIN_M
+    """
+    True if the ball is between the posts.
+
+    radius=0 → centre strictly inside (matches live_ball_call GOAL band).
+    radius>0 → whole-ball disk must clear the uprights.
+    """
+    half = baseline / 2.0
+    if radius <= 1e-9:
+        return abs(float(x)) < half - POST_CENTER_EPS_M
+    return abs(float(x)) + radius <= half + POST_MARGIN_M
 
 
 def outside_posts(x: float, baseline: float, radius: float = 0.0) -> bool:
-    """True if the whole ball is clearly outside the posts."""
-    return abs(x) - radius >= baseline / 2.0 + POST_MARGIN_M
+    """True if clearly outside the posts (centre or whole-ball)."""
+    half = baseline / 2.0
+    if radius <= 1e-9:
+        return abs(float(x)) > half + POST_CENTER_EPS_M
+    return abs(float(x)) - radius >= half + POST_MARGIN_M
 
 
 def on_post_line(x: float, baseline: float, radius: float = 0.0) -> bool:
-    """Ball overlaps a post line at X=±baseline/2 (skim / directly above post)."""
+    """Centre (or disk) lands on an upright at X=±baseline/2."""
+    # Remainder band between inside/outside — avoids float holes at the edges
     return (not inside_posts(x, baseline, radius)) and (
         not outside_posts(x, baseline, radius)
     )
@@ -2608,20 +2622,23 @@ def live_ball_call(
     radius: float = 0.0,
 ) -> str:
     """
-    Score uses the 3D centre, expanded by ball radius.
+    Call from triangulated ball *centre* at the goal plane.
 
     At / through the plane (Z ≤ plane_cross):
-      goal  — whole ball between the posts
-      wide  — whole ball outside
-      post  — ball overlaps a post (directly above / clipping the upright)
+      goal  — centre strictly between the posts
+      post  — centre on an upright (± POST_CENTER_EPS_M)
+      wide  — centre outside the posts
+
+    `radius` is ignored for the Call (kept for API compat); use centre only.
     """
+    _ = radius
     if z > PLANE_CROSS_M:
-        return "approaching" if inside_posts(x, baseline, radius) else "wide_field"
-    if inside_posts(x, baseline, radius):
+        return "approaching" if inside_posts(x, baseline, 0.0) else "wide_field"
+    if inside_posts(x, baseline, 0.0):
         return "goal"
-    if on_post_line(x, baseline, radius):
-        return "post"
-    return "wide"
+    if outside_posts(x, baseline, 0.0):
+        return "wide"
+    return "post"
 
 
 def update_call_latch(
@@ -2751,8 +2768,7 @@ def paint_ball_pair(
             f"(ignore call)"
         ), "reject"
 
-    radius = cfg.BALL_RADIUS_M
-    raw = live_ball_call(x, z, baseline, radius)
+    raw = live_ball_call(x, z, baseline, 0.0)
     call = update_call_latch(raw, z, now, latch_state)
     color, banner, pulse = call_style(call)
     if banner:
@@ -2765,10 +2781,9 @@ def paint_ball_pair(
         paint_ball_box(disp_r, det_r, COL_BALL, "")
 
     half = baseline / 2.0
-    in_posts = inside_posts(x, baseline, radius)
-    x0, x1 = x - radius, x + radius
+    in_posts = inside_posts(x, baseline, 0.0)
     line = (
-        f"dbg  X={x:+.2f} ball[{x0:+.2f},{x1:+.2f}] posts±{half:.2f} "
+        f"dbg  X={x:+.2f} centre posts±{half:.2f} "
         f"{'IN' if in_posts else 'OUT'}  "
         f"Y={y:+.2f}  Z={z:+.2f} ({plane_side_label(z)})  "
         f"reproj {err_l:.0f}/{err_r:.0f}px"

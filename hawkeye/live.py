@@ -1133,6 +1133,14 @@ def main() -> int:
                             snap_l=snap_l, snap_r=snap_r, clicks=clicks,
                             align_wh=(img_w, img_h),
                         )
+                        ui.paint_triangulation_trail(
+                            fl, getattr(done, "frame_uv_l", None), 0,
+                            crossing_uv=getattr(done, "crossing_uv_l", None),
+                        )
+                        ui.paint_triangulation_trail(
+                            fr, getattr(done, "frame_uv_r", None), 0,
+                            crossing_uv=getattr(done, "crossing_uv_r", None),
+                        )
                         if done.dets:
                             fd0 = done.dets[0]
                             ui.paint_ball_det(fl, fd0.det_l)
@@ -1640,6 +1648,14 @@ def main() -> int:
                             baseline=baseline, extend_up=extend_up,
                             snap_l=snap_l, snap_r=snap_r, clicks=clicks,
                             align_wh=(img_w, img_h),
+                        )
+                        ui.paint_triangulation_trail(
+                            disp_l, getattr(last_event, "frame_uv_l", None), replay_idx,
+                            crossing_uv=getattr(last_event, "crossing_uv_l", None),
+                        )
+                        ui.paint_triangulation_trail(
+                            disp_r, getattr(last_event, "frame_uv_r", None), replay_idx,
+                            crossing_uv=getattr(last_event, "crossing_uv_r", None),
                         )
                         if last_event.dets and replay_idx < len(last_event.dets):
                             fd = last_event.dets[replay_idx]

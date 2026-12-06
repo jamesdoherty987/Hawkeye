@@ -127,6 +127,49 @@ def paint_ball_det(
         return
 
 
+def paint_triangulation_trail(
+    img: np.ndarray,
+    frame_uvs: list | None,
+    frame_i: int,
+    *,
+    crossing_uv: tuple[float, float] | None = None,
+    color: tuple[int, int, int] = (0, 220, 255),
+    crossing_color: tuple[int, int, int] = (0, 255, 80),
+) -> None:
+    """
+    Draw precomputed stereo 3D path projected into this camera.
+
+    Cheap: polylines + a few circles from decide-time UVs (no triangulation here).
+    """
+    if img is None or not frame_uvs:
+        return
+    end = min(int(frame_i) + 1, len(frame_uvs))
+    pts: list[tuple[int, int]] = []
+    for uv in frame_uvs[:end]:
+        if uv is None:
+            continue
+        try:
+            pts.append((int(round(uv[0])), int(round(uv[1]))))
+        except (TypeError, ValueError, IndexError):
+            continue
+    if len(pts) >= 2:
+        arr = np.array(pts, dtype=np.int32).reshape(-1, 1, 2)
+        cv2.polylines(img, [arr], False, color, 2, cv2.LINE_AA)
+    for p in pts[-8:]:
+        cv2.circle(img, p, 3, color, -1, cv2.LINE_AA)
+    if crossing_uv is not None:
+        try:
+            cx, cy = int(round(crossing_uv[0])), int(round(crossing_uv[1]))
+            cv2.drawMarker(
+                img, (cx, cy), crossing_color,
+                markerType=cv2.MARKER_CROSS, markerSize=18, thickness=2,
+                line_type=cv2.LINE_AA,
+            )
+            cv2.circle(img, (cx, cy), 8, crossing_color, 2, cv2.LINE_AA)
+        except (TypeError, ValueError, IndexError):
+            return
+
+
 def _chip(
     img: np.ndarray,
     x: int,
@@ -227,7 +270,7 @@ def explain_call(
     if raw in ("GOAL",):
         return CallCopy(
             title="GOAL",
-            meaning="Ball crossed the goal plane between the posts.",
+            meaning="Ball centre crossed the goal plane between the posts.",
             next_step="Call stands. Press Enter to close, or I to watch again.",
             color=GOAL,
             short="GOAL",
@@ -235,7 +278,7 @@ def explain_call(
     if raw in ("WIDE",):
         return CallCopy(
             title="WIDE",
-            meaning="Ball crossed the goal plane outside the posts.",
+            meaning="Ball centre crossed the goal plane outside the posts.",
             next_step="Missed left or right of the uprights. Enter closes Call.",
             color=WIDE,
             short="WIDE",
@@ -243,7 +286,7 @@ def explain_call(
     if raw in ("ON POST", "POST"):
         return CallCopy(
             title="ON POST",
-            meaning="Ball path skimmed a post at the goal plane.",
+            meaning="Ball centre hit an upright at the goal plane.",
             next_step="Borderline hit. Enter closes Call, I replays.",
             color=ACCENT,
             short="ON POST",

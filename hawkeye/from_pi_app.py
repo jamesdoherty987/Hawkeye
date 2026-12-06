@@ -483,6 +483,14 @@ def run_from_pi(
                         )
                     except Exception as exc:  # noqa: BLE001
                         print(f"  ! Replay plane stamp failed: {exc}")
+                ui.paint_triangulation_trail(
+                    fl, getattr(result, "frame_uv_l", None), 0,
+                    crossing_uv=getattr(result, "crossing_uv_l", None),
+                )
+                ui.paint_triangulation_trail(
+                    fr, getattr(result, "frame_uv_r", None), 0,
+                    crossing_uv=getattr(result, "crossing_uv_r", None),
+                )
                 if result.dets:
                     fd = result.dets[0]
                     ui.paint_ball_det(fl, fd.det_l)
@@ -1235,6 +1243,14 @@ def run_from_pi(
                         snap_l=snap_l, snap_r=snap_r, clicks=clicks,
                         align_wh=(align_w, align_h),
                     )
+                ui.paint_triangulation_trail(
+                    call_l, getattr(last_event, "frame_uv_l", None), replay_idx,
+                    crossing_uv=getattr(last_event, "crossing_uv_l", None),
+                )
+                ui.paint_triangulation_trail(
+                    call_r, getattr(last_event, "frame_uv_r", None), replay_idx,
+                    crossing_uv=getattr(last_event, "crossing_uv_r", None),
+                )
                 if last_event.dets and replay_idx < len(last_event.dets):
                     fd = last_event.dets[replay_idx]
                     ui.paint_ball_det(call_l, fd.det_l)
@@ -1264,6 +1280,15 @@ def run_from_pi(
                             snap_l=snap_l, snap_r=snap_r, clicks=clicks,
                             align_wh=(align_w, align_h),
                         )
+                    n_fr = max(0, len(last_event.frames_l) - 1)
+                    ui.paint_triangulation_trail(
+                        call_l, getattr(last_event, "frame_uv_l", None), n_fr,
+                        crossing_uv=getattr(last_event, "crossing_uv_l", None),
+                    )
+                    ui.paint_triangulation_trail(
+                        call_r, getattr(last_event, "frame_uv_r", None), n_fr,
+                        crossing_uv=getattr(last_event, "crossing_uv_r", None),
+                    )
                     if last_event.dets:
                         fd = last_event.dets[-1]
                         ui.paint_ball_det(call_l, fd.det_l)
