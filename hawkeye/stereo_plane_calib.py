@@ -439,9 +439,49 @@ def probe_camera(index: int) -> tuple[bool, str]:
     return True, f"{w}×{h}"
 
 
+def _is_pi_platform_v4l_name(name: str) -> bool:
+    """True for bcm2835 codec/ISP / mailbox nodes — not USB cams."""
+    n = name.lower()
+    return (
+        n.startswith("platform-")
+        or "mailbox" in n
+        or "bcm2835" in n
+        or "codec" in n
+        or "hevc" in n
+    )
+
+
 def list_cameras(max_index: int = CAMERA_PROBE_MAX) -> list[tuple[int, str]]:
-    """Return [(index, size_str), ...] for cameras that open."""
+    """
+    Return [(index, size_str), ...] for cameras that open.
+
+    On Linux only probes low indexes that look like real /dev/videoN USB
+    nodes — never the Pi ISP/codec devices (those hang OpenCV).
+    """
     found: list[tuple[int, str]] = []
+    if platform.system() == "Linux":
+        # Only indexes that appear under a usb- by-path link
+        usb_idxs: set[int] = set()
+        for r in list_linux_camera_links():
+            name = r.get("name") or ""
+            if "usb-" not in name.lower():
+                continue
+            if r.get("role") != "capture":
+                continue
+            dev = r.get("device") or ""
+            if dev.startswith("/dev/video"):
+                try:
+                    usb_idxs.add(int(dev.replace("/dev/video", "")))
+                except ValueError:
+                    pass
+        if not usb_idxs:
+            return []
+        for i in sorted(usb_idxs):
+            ok, detail = probe_camera(i)
+            if ok:
+                found.append((i, detail))
+        return found
+
     for i in range(max_index):
         ok, detail = probe_camera(i)
         if ok:
@@ -449,7 +489,7 @@ def list_cameras(max_index: int = CAMERA_PROBE_MAX) -> list[tuple[int, str]]:
     return found
 
 
-def _v4l_can_grab(spec: str, *, tries: int = 6) -> bool:
+def _v4l_can_grab(spec: str, *, tries: int = 4) -> bool:
     """True if OpenCV can open this V4L node and read one frame."""
     cap = None
     try:
@@ -477,9 +517,9 @@ def list_working_cameras(
     height: int | None = None,
 ) -> list[tuple[str, str]]:
     """
-    Return [(spec, hint), ...] for capture nodes that actually grab frames.
+    Return [(spec, hint), ...] for USB capture nodes that grab frames.
 
-    Linux: prefer /dev/v4l by-path *-video-index0 links (stable USB ports).
+    Linux: only /dev/v4l/by-path usb-…-video-index0 (skips Pi ISP/codec).
     macOS/Windows: probe indices with the platform backend.
     """
     _ = (width, height)
@@ -497,11 +537,15 @@ def list_working_cameras(
         return device or (r.get("kind") or "")
 
     rows = list_linux_camera_links()
-    # Prefer the udev *link* (by-path/by-id), not the resolved /dev/videoN —
-    # resolved nodes are often metadata and fail OpenCV "capture by name".
+    # USB capture links only — never platform-fe… mailbox / codec nodes
     for kind in ("by-path", "by-id"):
         for r in rows:
             if r["kind"] != kind or r["role"] != "capture":
+                continue
+            name = r.get("name") or ""
+            if _is_pi_platform_v4l_name(name):
+                continue
+            if kind == "by-path" and "usb-" not in name.lower():
                 continue
             link = r.get("link") or ""
             device = r.get("device") or ""
@@ -509,29 +553,16 @@ def list_working_cameras(
                 continue
             if not device.startswith("/dev/video"):
                 continue
-            # Keep first by-path; by-id fills gaps only
             if link not in info:
                 info[link] = _hint(r)
 
-    if not info and platform.system() == "Linux":
-        meta = {
-            r["device"]
-            for r in rows
-            if r["role"] != "capture" and r.get("device", "").startswith("/dev/video")
-        }
-        for i in range(CAMERA_PROBE_MAX):
-            dev = f"/dev/video{i}"
-            if Path(dev).exists() and dev not in meta:
-                info[dev] = ""
-
-    # Verify each candidate actually captures (drop metadata / dead nodes)
+    # Verify USB candidates (do not fall back to probing all /dev/video*)
     if info and platform.system() == "Linux":
         verified: dict[str, str] = {}
         for spec, hint in info.items():
             if _v4l_can_grab(spec):
                 verified[spec] = hint or "ok"
             else:
-                # Fall back to resolved /dev/videoN if the symlink won't open
                 device = ""
                 try:
                     device = str(Path(spec).resolve())
@@ -571,7 +602,6 @@ def list_working_cameras(
 
     items = sorted(info.items(), key=lambda kv: kv[0])
 
-    # If we can spot the stereo pair by name, drop other webcams.
     stereoish = [
         (d, h) for d, h in items
         if any(tok in (h + d).lower() for tok in ("arducam", "ov9281", "b0332", "ln013"))

@@ -132,40 +132,39 @@ def main(argv: list[str] | None = None) -> int:
         apply_settings(settings)
 
     if args.list:
-        # Fast: by-path capture links (no open — avoids V4L2 hangs)
+        # USB cams only (never Pi ISP/codec nodes — those hang OpenCV)
         links = plane.list_working_cameras()
         if links:
-            print("  Capture nodes (prefer these with --left / --right):")
+            print("  USB capture nodes (use these with --left / --right):")
             for spec, hint in links:
                 extra = f"  ({hint})" if hint else ""
                 print(f"    {spec}{extra}")
-            # Prefer real USB capture nodes (usb-…:1.0), not metadata by-path
-            usb_pair = [
-                (spec, hint) for spec, hint in links
-                if "usb-" in (hint or "").lower()
-            ]
-            pick = usb_pair if len(usb_pair) >= 2 else links
-            if len(pick) >= 2:
+            if len(links) >= 2:
                 print(
                     "\n  Example:\n"
                     f"    python -m hawkeye.edge --out /mnt/share/pi_events "
-                    f"--left {pick[0][0]} --right {pick[1][0]}"
+                    f"--left {links[0][0]} --right {links[1][0]}"
                 )
-        # Also probe numeric indexes that actually read frames
-        print("\n  OpenCV indexes that open:")
-        found = plane.list_cameras()
-        if not found:
-            print("    (none)")
-            return 1 if not links else 0
-        for i, sz in found:
-            print(f"    --left/--right {i}   OK  {sz}")
-        if len(found) >= 2:
-            print(
-                f"\n  Or simply:\n"
-                f"    python -m hawkeye.edge --out /mnt/share/pi_events "
-                f"--left {found[0][0]} --right {found[1][0]}"
-            )
-        return 0
+            found = plane.list_cameras()
+            if found:
+                print("\n  OpenCV indexes that open:")
+                for i, sz in found:
+                    print(f"    --left/--right {i}   OK  {sz}")
+            return 0
+
+        print("  No USB cameras found.")
+        print(
+            "  Only Pi built-in video nodes are present (codec/ISP) —\n"
+            "  that usually means USB over-current / power dropped the cams.\n"
+            "\n"
+            "  Fix hardware first (don't keep re-running --list):\n"
+            "    1. Power Pi from a wall USB-C PSU (5V/≥3A), not laptop USB-C\n"
+            "    2. Unplug both cams, wait 5s, plug back in (short cables)\n"
+            "    3. dmesg | tail -20     # should NOT spam 'over-current'\n"
+            "    4. v4l2-ctl --list-devices   # should show Arducam / USB Camera\n"
+            "    5. ls /dev/v4l/by-path/ | grep usb"
+        )
+        return 1
 
     events_dir = pkg.ensure_events_dir(Path(args.out))
     # Start LIVE-only unless laptop already armed (or --force-detect)
