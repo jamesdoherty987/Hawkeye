@@ -1131,6 +1131,7 @@ def main() -> int:
                             Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
                             baseline=baseline, extend_up=extend_up,
                             snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                            align_wh=(img_w, img_h),
                         )
                         if done.dets:
                             fd0 = done.dets[0]
@@ -1638,6 +1639,7 @@ def main() -> int:
                             Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
                             baseline=baseline, extend_up=extend_up,
                             snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                            align_wh=(img_w, img_h),
                         )
                         if last_event.dets and replay_idx < len(last_event.dets):
                             fd = last_event.dets[replay_idx]

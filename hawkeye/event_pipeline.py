@@ -53,7 +53,8 @@ MAX_YOLO_PASSES = 160  # denser boxes + Kalman coast fills the gaps
 # Keep the yellow box on brief YOLO / motion misses (offline Call path)
 OFFLINE_HOLD_MISSES = 12
 OFFLINE_SEARCH_BASE = 150.0
-OFFLINE_HIGH_CONF_NO_MOTION = 0.28
+# Cold-start must overlap motion — never lock a still YOLO box.
+OFFLINE_COLD_MOTION_OVERLAP = 0.08
 
 
 class PlayPhase(Enum):
@@ -538,17 +539,19 @@ def _gate_det_by_motion(
     search_radius: float = OFFLINE_SEARCH_BASE,
 ):
     """
-    Prefer YOLO that overlaps a moving blob.
+    Only accept YOLO that overlaps a moving blob.
 
-    Once a track is live, allow brief no-motion / weak-motion frames so the
-    yellow box does not flicker off the ball.
+    Cold start: motion overlap required (never lock a still object).
+    Active track: brief no-motion / near-prediction hold so the yellow box
+    does not flicker off a fast ball between blobs.
     """
     if det is None:
         return None
+    # Wait for background model — don't invent a lock on the first frames
     if motion is None or not motion.ready:
-        return det
+        return None
 
-    cx, cy, conf, xyxy = det
+    cx, cy, _conf, xyxy = det
     x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
     near_track = False
     if prediction is not None:
@@ -561,20 +564,16 @@ def _gate_det_by_motion(
         return det if track_active and near_track else None
 
     if not motion.blobs:
-        if track_active and near_track:
-            return det
-        if float(conf) >= OFFLINE_HIGH_CONF_NO_MOTION and (
-            not track_active or near_track or prediction is None
-        ):
-            return det
-        return None
+        # No movers in frame → never start; hold an existing lock briefly.
+        return det if track_active and near_track else None
 
+    cold_min = max(float(min_overlap), OFFLINE_COLD_MOTION_OVERLAP)
+    need = cold_min if not track_active else float(min_overlap)
     overlap = box_overlaps_motion(x1, y1, x2, y2, motion.blobs)
-    if overlap >= min_overlap:
+    if overlap >= need:
         return det
+    # Locked track can coast a blink near the prediction without new motion
     if track_active and near_track:
-        return det
-    if float(conf) >= OFFLINE_HIGH_CONF_NO_MOTION and near_track:
         return det
     return None
 
@@ -777,6 +776,9 @@ def _pick_tracked_det(
     search_radius: float,
     track_active: bool,
 ):
+    # Never cold-start without a real mover (still posts / glare / markings)
+    if not track_active and not is_significant_motion(motion):
+        return None
     best = None
     best_score = -1e18
     for det in candidates:
@@ -942,28 +944,37 @@ def decide_from_video_files(
             cands_l = _side_candidates(yolo_l, res_l, pred_l, rad_l)
             cands_r = _side_candidates(yolo_r, res_r, pred_r, rad_r)
 
-            # Full-frame YOLO fills holes / cold-starts; keep several candidates
-            # so the track can reject clutter far from the last ball.
-            try:
-                kw: dict = dict(
-                    conf=conf,
-                    imgsz=int(imgsz),
-                    verbose=False,
-                    device=yolo_device,
-                    max_det=6,
-                    iou=0.5,
-                )
-                if ball_classes:
-                    kw["classes"] = ball_classes
-                full = model.predict([yolo_l, yolo_r], **kw)
-                cands_l.extend(
-                    _dets_from_boxes(full[0].boxes, yolo_l.shape[:2], conf)
-                )
-                cands_r.extend(
-                    _dets_from_boxes(full[1].boxes, yolo_r.shape[:2], conf)
-                )
-            except Exception:  # noqa: BLE001
-                pass
+            # Full-frame YOLO only when something is moving or a track is live —
+            # otherwise still posts / glare become false yellow boxes.
+            run_full_l = track_l.active or is_significant_motion(res_l) or bool(
+                res_l is not None and res_l.ready and res_l.blobs
+            )
+            run_full_r = track_r.active or is_significant_motion(res_r) or bool(
+                res_r is not None and res_r.ready and res_r.blobs
+            )
+            if run_full_l or run_full_r:
+                try:
+                    kw: dict = dict(
+                        conf=conf,
+                        imgsz=int(imgsz),
+                        verbose=False,
+                        device=yolo_device,
+                        max_det=6,
+                        iou=0.5,
+                    )
+                    if ball_classes:
+                        kw["classes"] = ball_classes
+                    full = model.predict([yolo_l, yolo_r], **kw)
+                    if run_full_l:
+                        cands_l.extend(
+                            _dets_from_boxes(full[0].boxes, yolo_l.shape[:2], conf)
+                        )
+                    if run_full_r:
+                        cands_r.extend(
+                            _dets_from_boxes(full[1].boxes, yolo_r.shape[:2], conf)
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
 
             pick_l = _pick_tracked_det(
                 cands_l,

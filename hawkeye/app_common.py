@@ -333,7 +333,43 @@ def should_open_instant_replay(result) -> bool:
 
 # Rebuilt only when clip size / align changes — stamping every replay frame
 # used to rebuild the full plane and made Call play at ~1 fps.
-_REPLAY_OV_CACHE: dict = {"key": None, "l": None, "r": None, "ver": 4}
+_REPLAY_OV_CACHE: dict = {"key": None, "l": None, "r": None, "ver": 5}
+
+
+def _scale_click_pts(
+    pts: list[tuple[int, int]], sx: float, sy: float,
+) -> list[tuple[int, int]]:
+    return [(int(round(p[0] * sx)), int(round(p[1] * sy))) for p in pts]
+
+
+def _scale_affine_2x3(
+    aff: np.ndarray | None, sx: float, sy: float,
+) -> np.ndarray | None:
+    """Map Align-space similarity into clip pixel space."""
+    if aff is None:
+        return None
+    if abs(sx - 1.0) < 1e-6 and abs(sy - 1.0) < 1e-6:
+        return np.asarray(aff, dtype=np.float64).copy()
+    a = np.asarray(aff, dtype=np.float64)
+    R = a[:, :2]
+    t = a[:, 2]
+    S = np.array([[sx, 0.0], [0.0, sy]], dtype=np.float64)
+    Sinv = np.array([[1.0 / max(sx, 1e-9), 0.0], [0.0, 1.0 / max(sy, 1e-9)]], dtype=np.float64)
+    return np.hstack([S @ R @ Sinv, (S @ t).reshape(2, 1)])
+
+
+def _clicks_for_frame_size(
+    clicks: plane.ClickState, sx: float, sy: float,
+) -> plane.ClickState:
+    """Copy of Align clicks remapped into the replay frame pixel grid."""
+    if abs(sx - 1.0) < 1e-6 and abs(sy - 1.0) < 1e-6:
+        return clicks
+    out = plane.ClickState()
+    out.far_l = _scale_click_pts(clicks.far_l, sx, sy)
+    out.near_l = _scale_click_pts(clicks.near_l, sx, sy)
+    out.far_r = _scale_click_pts(clicks.far_r, sx, sy)
+    out.near_r = _scale_click_pts(clicks.near_r, sx, sy)
+    return out
 
 
 def stamp_replay_planes(
@@ -349,25 +385,39 @@ def stamp_replay_planes(
     snap_l: np.ndarray | None,
     snap_r: np.ndarray | None,
     clicks: plane.ClickState,
+    align_wh: tuple[int, int] | None = None,
 ) -> None:
     """
     Draw goal plane (posts + mouth sheet) onto both replay frames.
 
+    Align clicks/snaps are in LIVE/Align pixel space (`align_wh`). REC clips are
+    often full-res — scale pins + snaps so posts stay where they were in LIVE.
     Overlays are cached by frame size + align snaps so replay stays real-time.
     Never raises — a bad overlay must not block the Call / replay window.
     """
     try:
         hl, wl = img_l.shape[:2]
         hr, wr = img_r.shape[:2]
+        aw = int(align_wh[0]) if align_wh else wl
+        ah = int(align_wh[1]) if align_wh else hl
+        sx = float(wl) / float(max(aw, 1))
+        sy = float(hl) / float(max(ah, 1))
+        # Right panel usually matches left; if not, still use left scale for clicks
+        # (Align stores one click space). Snaps follow the same sx/sy.
+        ck = _clicks_for_frame_size(clicks, sx, sy)
+        sn_l = _scale_affine_2x3(snap_l, sx, sy)
+        sn_r = _scale_affine_2x3(snap_r, sx, sy)
+
         key = (
             _REPLAY_OV_CACHE.get("ver"),
-            hl, wl, hr, wr,
+            hl, wl, hr, wr, aw, ah,
             round(float(baseline), 4),
             round(float(extend_up), 4),
             None if snap_l is None else id(snap_l),
             None if snap_r is None else id(snap_r),
-            len(clicks.far_l), len(clicks.near_l),
-            len(clicks.far_r), len(clicks.near_r),
+            len(ck.far_l), len(ck.near_l),
+            len(ck.far_r), len(ck.near_r),
+            round(sx, 5), round(sy, 5),
         )
         if (
             _REPLAY_OV_CACHE.get("key") != key
@@ -375,38 +425,38 @@ def stamp_replay_planes(
             or _REPLAY_OV_CACHE.get("r") is None
         ):
             half = float(baseline) / 2.0
-            vp_l = plane.resolve_post_vp(Po1, clicks.far_l, clicks.near_l)
-            vp_r = plane.resolve_post_vp(Po2, clicks.far_r, clicks.near_r)
+            vp_l = plane.resolve_post_vp(Po1, ck.far_l, ck.near_l)
+            vp_r = plane.resolve_post_vp(Po2, ck.far_r, ck.near_r)
 
             pin_l = pin_xl = pin2_l = pin2_xl = None
             pin_r = pin_xr = pin2_r = pin2_xr = None
-            if len(clicks.far_l) >= 2:
+            if len(ck.far_l) >= 2:
                 pin_l, pin_xl = pin_from_clicks(
-                    Po1, clicks.far_l, baseline, extend_up, +half,
+                    Po1, ck.far_l, baseline, extend_up, +half,
                 )
-            if len(clicks.near_l) >= 2:
+            if len(ck.near_l) >= 2:
                 pin2_l, pin2_xl = pin_from_clicks(
-                    Po1, clicks.near_l, baseline, extend_up, -half,
+                    Po1, ck.near_l, baseline, extend_up, -half,
                 )
-            if len(clicks.far_r) >= 2:
+            if len(ck.far_r) >= 2:
                 pin_r, pin_xr = pin_from_clicks(
-                    Po2, clicks.far_r, baseline, extend_up, -half,
+                    Po2, ck.far_r, baseline, extend_up, -half,
                 )
-            if len(clicks.near_r) >= 2:
+            if len(ck.near_r) >= 2:
                 pin2_r, pin2_xr = pin_from_clicks(
-                    Po2, clicks.near_r, baseline, extend_up, +half,
+                    Po2, ck.near_r, baseline, extend_up, +half,
                 )
 
             ov_l = plane.build_plane_overlay(
                 (hl, wl), Po1, baseline, extend_up,
-                pos_ol, pos_or, "L", affine=snap_l,
+                pos_ol, pos_or, "L", affine=sn_l,
                 posts_only=False, compact=True,
                 pin_uv=pin_l, pin_post_x=pin_xl, pin_vp=vp_l,
                 pin2_uv=pin2_l, pin2_post_x=pin2_xl,
             )
             ov_r = plane.build_plane_overlay(
                 (hr, wr), Po2, baseline, extend_up,
-                pos_ol, pos_or, "R", affine=snap_r,
+                pos_ol, pos_or, "R", affine=sn_r,
                 posts_only=False, compact=True,
                 pin_uv=pin_r, pin_post_x=pin_xr, pin_vp=vp_r,
                 pin2_uv=pin2_r, pin2_post_x=pin2_xr,
@@ -435,6 +485,7 @@ def bake_replay_planes(
     snap_l: np.ndarray | None,
     snap_r: np.ndarray | None,
     clicks: plane.ClickState,
+    align_wh: tuple[int, int] | None = None,
 ) -> None:
     """Stamp plane onto every clip frame once — replay then skips per-tick draw."""
     n = min(len(frames_l), len(frames_r))
@@ -444,4 +495,5 @@ def bake_replay_planes(
             Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
             baseline=baseline, extend_up=extend_up,
             snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+            align_wh=align_wh,
         )

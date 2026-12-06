@@ -187,6 +187,8 @@ def run_from_pi(
     # Geometry placeholders until we know frame size from an event / plane.json
     img_w = int(data.get("image_width", 480)) if data else 480
     img_h = int(data.get("image_height", 640)) if data else 640
+    # Align click/snap pixel space — keep this when REC/replay is a different size
+    align_w, align_h = img_w, img_h
     focal_px, _ = cfg.get_focal_px(img_w)
     focal_r = focal_px
 
@@ -302,7 +304,7 @@ def run_from_pi(
             shell.hide_call()
 
     def _apply_align_size(vl: np.ndarray, vr: np.ndarray) -> None:
-        nonlocal img_w, img_h, P1, P2, Po1, Po2, focal_px, focal_r
+        nonlocal img_w, img_h, align_w, align_h, P1, P2, Po1, Po2, focal_px, focal_r
         nonlocal snap_l, snap_r, aligned, clicks
         img_w, img_h = vl.shape[1], vl.shape[0]
         wr, hr = vr.shape[1], vr.shape[0]
@@ -313,6 +315,7 @@ def run_from_pi(
             snap_l = snap_r = None
             clicks.clear()
             aligned = False
+        align_w, align_h = img_w, img_h
         P1, P2, Po1, Po2, focal_px, focal_r = build_projs(img_w, img_h, wr, hr)
 
     def open_align_from_live() -> bool:
@@ -443,15 +446,20 @@ def run_from_pi(
                 fr0 = result.frames_r[0]
                 hl, wl = fl0.shape[:2]
                 hr, wr = fr0.shape[:2]
-                _p1, _p2, Po1, Po2, focal_px, focal_r = build_projs(wl, hl, wr, hr)
-                img_w, img_h = wl, hl
+                _p1, _p2, bake_Po1, bake_Po2, _, _ = build_projs(wl, hl, wr, hr)
                 bake_replay_planes(
                     result.frames_l, result.frames_r,
-                    Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+                    Po1=bake_Po1, Po2=bake_Po2, pos_ol=pos_ol, pos_or=pos_or,
                     baseline=baseline, extend_up=extend_up,
                     snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                    align_wh=(align_w, align_h),
                 )
                 setattr(result, "planes_baked", True)
+                # Keep LIVE/Align projs at Align size (don't adopt clip res)
+                P1, P2, Po1, Po2, focal_px, focal_r = build_projs(
+                    align_w, align_h, align_w, align_h,
+                )
+                img_w, img_h = align_w, align_h
             except Exception as exc:  # noqa: BLE001
                 print(f"  ! Replay plane bake failed: {exc}")
                 setattr(result, "planes_baked", False)
@@ -461,11 +469,17 @@ def run_from_pi(
                 fr = result.frames_r[0].copy()
                 if not getattr(result, "planes_baked", False):
                     try:
+                        hl0, wl0 = fl.shape[:2]
+                        hr0, wr0 = fr.shape[:2]
+                        _p1, _p2, bake_Po1, bake_Po2, _, _ = build_projs(
+                            wl0, hl0, wr0, hr0,
+                        )
                         stamp_replay_planes(
                             fl, fr,
-                            Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+                            Po1=bake_Po1, Po2=bake_Po2, pos_ol=pos_ol, pos_or=pos_or,
                             baseline=baseline, extend_up=extend_up,
                             snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                            align_wh=(align_w, align_h),
                         )
                     except Exception as exc:  # noqa: BLE001
                         print(f"  ! Replay plane stamp failed: {exc}")
@@ -1210,17 +1224,16 @@ def run_from_pi(
                 call_r = last_event.frames_r[replay_idx].copy()
                 hl, wl = call_l.shape[:2]
                 hr, wr = call_r.shape[:2]
-                if (img_w, img_h) != (wl, hl):
-                    _p1, _p2, Po1, Po2, focal_px, focal_r = build_projs(
+                if not getattr(last_event, "planes_baked", False):
+                    _p1, _p2, bake_Po1, bake_Po2, _, _ = build_projs(
                         wl, hl, wr, hr,
                     )
-                    img_w, img_h = wl, hl
-                if not getattr(last_event, "planes_baked", False):
                     stamp_replay_planes(
                         call_l, call_r,
-                        Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+                        Po1=bake_Po1, Po2=bake_Po2, pos_ol=pos_ol, pos_or=pos_or,
                         baseline=baseline, extend_up=extend_up,
                         snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                        align_wh=(align_w, align_h),
                     )
                 if last_event.dets and replay_idx < len(last_event.dets):
                     fd = last_event.dets[replay_idx]
@@ -1240,13 +1253,16 @@ def run_from_pi(
                     call_r = last_event.frames_r[-1].copy()
                     hl, wl = call_l.shape[:2]
                     hr, wr = call_r.shape[:2]
-                    _p1, _p2, Po1, Po2, focal_px, focal_r = build_projs(wl, hl, wr, hr)
                     if not getattr(last_event, "planes_baked", False):
+                        _p1, _p2, bake_Po1, bake_Po2, _, _ = build_projs(
+                            wl, hl, wr, hr,
+                        )
                         stamp_replay_planes(
                             call_l, call_r,
-                            Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+                            Po1=bake_Po1, Po2=bake_Po2, pos_ol=pos_ol, pos_or=pos_or,
                             baseline=baseline, extend_up=extend_up,
                             snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                            align_wh=(align_w, align_h),
                         )
                     if last_event.dets:
                         fd = last_event.dets[-1]

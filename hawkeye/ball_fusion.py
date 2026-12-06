@@ -29,7 +29,6 @@ MOTION_CROP_PAD_FRAC = 0.65
 MOTION_CROP_MAX = 4
 MOTION_GATE_OVERLAP = 0.05
 MOTION_MATCH_OVERLAP = 0.10
-HIGH_CONF_NO_MOTION = 0.32
 KALMAN_DIST_PENALTY = 3.5
 MOTION_OVERLAP_WEIGHT = 700.0
 
@@ -236,17 +235,12 @@ def fuse_ball_detection(
                 <= search_radius * 1.25
             )
         if motion_blobs and overlap < MOTION_GATE_OVERLAP:
-            # Locked track: keep YOLO near the prediction even if motion blinks.
-            if not (
-                det.conf >= HIGH_CONF_NO_MOTION
-                or (kalman_initialized and near_pred)
-            ):
+            # Locked track only: keep YOLO near the prediction if motion blinks.
+            # Never cold-start on a still high-conf box.
+            if not (kalman_initialized and near_pred):
                 continue
         elif not motion_blobs and use_motion:
-            if not (
-                det.conf >= HIGH_CONF_NO_MOTION
-                or (kalman_initialized and near_pred)
-            ):
+            if not (kalman_initialized and near_pred):
                 continue
 
         penalty = kalman_penalty(det.cx, det.cy, kalman_initialized)
