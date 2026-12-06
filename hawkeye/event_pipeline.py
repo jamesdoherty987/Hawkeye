@@ -53,9 +53,11 @@ MAX_YOLO_PASSES = 240
 # Keep the yellow box on brief YOLO / motion misses (offline Call path)
 OFFLINE_HOLD_MISSES = 8
 OFFLINE_SEARCH_BASE = 180.0
-# YOLO must overlap a moving blob — still objects never lock or stay locked.
-OFFLINE_MOTION_OVERLAP = 0.08
-OFFLINE_MIN_SPEED_PX = 1.5  # Kalman speed; below this after lock → static junk
+# Moving + ball-like: still background never locks (strict cold-start overlap).
+OFFLINE_MOTION_OVERLAP = 0.14
+OFFLINE_MOTION_OVERLAP_TRACK = 0.06  # while already tracking
+OFFLINE_MIN_SPEED_PX = 2.5  # Kalman speed; below this after lock → static junk
+OFFLINE_SOFT_CONF = 0.05  # floor for YOLO when motion already agrees
 # Pair L@t with R@t±k when same-frame stereo misses (low clip FPS)
 STEREO_CROSS_FRAMES = 2
 
@@ -736,15 +738,15 @@ def _gate_det_by_motion(
     det,
     motion,
     *,
-    min_overlap: float = OFFLINE_MOTION_OVERLAP,
+    min_overlap: float | None = None,
     track_active: bool = False,
     prediction: tuple[float, float] | None = None,
     search_radius: float = OFFLINE_SEARCH_BASE,
 ):
     """
-    Only accept YOLO that overlaps a moving blob.
+    Accept only if the box overlaps a moving blob.
 
-    Still objects never pass — no high-conf / near-track bypass without motion.
+    High YOLO conf alone is never enough — kills static posts/markings in replay.
     """
     if det is None:
         return None
@@ -752,10 +754,21 @@ def _gate_det_by_motion(
         return None
     if motion.shake or not motion.blobs:
         return None
+    # Cold-start needs real scene motion, not a lone noisy blob
+    if not track_active and not is_significant_motion(motion):
+        return None
 
     _cx, _cy, _conf, xyxy = det
     x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
-    need = max(float(min_overlap), OFFLINE_MOTION_OVERLAP)
+    need = float(
+        min_overlap
+        if min_overlap is not None
+        else (
+            OFFLINE_MOTION_OVERLAP_TRACK
+            if track_active
+            else OFFLINE_MOTION_OVERLAP
+        )
+    )
     if box_overlaps_motion(x1, y1, x2, y2, motion.blobs) < need:
         return None
     if prediction is not None and track_active:
@@ -763,6 +776,47 @@ def _gate_det_by_motion(
         if dist > search_radius * 1.6:
             return None
     return det
+
+
+def _motion_soft_dets(
+    motion,
+    *,
+    shape_hw: tuple[int, int],
+    prediction: tuple[float, float] | None,
+    search_radius: float,
+    soft_conf: float,
+) -> list:
+    """
+    Moving blobs that look ball-sized become soft candidates.
+
+    Conf stays below typical YOLO hits so a real detection wins the score.
+    Static scene → empty list.
+    """
+    if motion is None or not motion.ready or motion.shake or not motion.blobs:
+        return []
+    if not is_significant_motion(motion) and prediction is None:
+        return []
+    out: list = []
+    for blob in motion.blobs[:5]:
+        if float(blob.compactness) < 0.18:
+            continue
+        w = float(blob.x2 - blob.x1)
+        h = float(blob.y2 - blob.y1)
+        if w < 5.0 or h < 5.0 or max(w / max(h, 1.0), h / max(w, 1.0)) > 3.5:
+            continue
+        if prediction is not None:
+            dist = math.hypot(blob.cx - prediction[0], blob.cy - prediction[1])
+            if dist > search_radius * 2.0:
+                continue
+        xyxy = np.array(
+            [blob.x1, blob.y1, blob.x2, blob.y2], dtype=np.float64,
+        )
+        if not plane._plausible_ball_xyxy(xyxy, shape_hw):
+            continue
+        # Keep soft conf clearly under YOLO so appearance still wins ties
+        c = min(0.045, float(soft_conf) * (0.35 + 0.65 * float(blob.compactness)))
+        out.append((float(blob.cx), float(blob.cy), c, xyxy))
+    return out
 
 
 def _dets_from_boxes(boxes, shape_hw: tuple[int, int], min_conf: float) -> list:
@@ -934,7 +988,9 @@ class _BallSideTrack:
                 return None
             _cx, _cy, _c, xyxy = self.last
             x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
-            if box_overlaps_motion(x1, y1, x2, y2, motion.blobs) < 0.02:
+            if box_overlaps_motion(
+                x1, y1, x2, y2, motion.blobs,
+            ) < OFFLINE_MOTION_OVERLAP_TRACK:
                 self.reset()
                 return None
         if self._pred is None:
@@ -963,16 +1019,23 @@ def _score_det(
     search_radius: float,
     motion,
 ) -> float | None:
+    """
+    Must overlap motion. Prefer higher YOLO conf when overlap is similar so a
+    real detection beats a pure motion-blob proposal.
+    """
     cx, cy, conf, xyxy = det
-    score = float(conf) * 1000.0
+    if motion is None or not motion.ready or not motion.blobs:
+        return None
+    x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
+    ov = box_overlaps_motion(x1, y1, x2, y2, motion.blobs)
+    if ov < 0.02:
+        return None
+    score = 550.0 * ov + float(conf) * 1000.0
     if prediction is not None:
         dist = math.hypot(float(cx) - prediction[0], float(cy) - prediction[1])
         if dist > search_radius * 1.6:
             return None
-        score -= dist * 5.0
-    if motion is not None and motion.ready and motion.blobs:
-        x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
-        score += 400.0 * box_overlaps_motion(x1, y1, x2, y2, motion.blobs)
+        score -= dist * 4.0
     return score
 
 
@@ -1098,6 +1161,7 @@ def decide_from_video_files(
     yolo_idxs = set(int(i) for i in np.linspace(0, n - 1, n_yolo, dtype=np.int32))
     imgsz = max(640, int(imgsz))
     conf = float(conf)
+    soft_conf = max(OFFLINE_SOFT_CONF, min(float(conf), 0.12) * 0.55)
     yolo_device = plane.resolve_yolo_device(device)
 
     motion_l = SkyMotionDetector(
@@ -1123,20 +1187,30 @@ def decide_from_video_files(
 
     def _side_candidates(frame, motion, prediction, search_r):
         cands: list = []
-        if is_significant_motion(motion) or (
+        moving = is_significant_motion(motion) or (
             prediction is not None and motion is not None and motion.blobs
-        ):
+        )
+        if moving:
             cands.extend(
                 _detect_in_motion_rois(
                     model,
                     frame,
                     motion,
-                    conf,
+                    soft_conf,
                     ball_classes,
                     imgsz,
                     yolo_device,
                     prediction=prediction,
                     search_radius=search_r,
+                )
+            )
+            cands.extend(
+                _motion_soft_dets(
+                    motion,
+                    shape_hw=frame.shape[:2],
+                    prediction=prediction,
+                    search_radius=search_r,
+                    soft_conf=soft_conf,
                 )
             )
         return cands
@@ -1159,7 +1233,7 @@ def decide_from_video_files(
             if run_full_l or run_full_r:
                 try:
                     kw: dict = dict(
-                        conf=conf,
+                        conf=soft_conf,
                         imgsz=int(imgsz),
                         verbose=False,
                         device=yolo_device,
@@ -1171,11 +1245,15 @@ def decide_from_video_files(
                     full = model.predict([yolo_l, yolo_r], **kw)
                     if run_full_l:
                         cands_l.extend(
-                            _dets_from_boxes(full[0].boxes, yolo_l.shape[:2], conf)
+                            _dets_from_boxes(
+                                full[0].boxes, yolo_l.shape[:2], soft_conf,
+                            )
                         )
                     if run_full_r:
                         cands_r.extend(
-                            _dets_from_boxes(full[1].boxes, yolo_r.shape[:2], conf)
+                            _dets_from_boxes(
+                                full[1].boxes, yolo_r.shape[:2], soft_conf,
+                            )
                         )
                 except Exception:  # noqa: BLE001
                     pass
@@ -1225,7 +1303,8 @@ def decide_from_video_files(
     )
     result.message = (
         f"{result.message}; offline fps≈{fps:.1f} keep={n}/{n_raw} "
-        f"yolo_passes={len(yolo_idxs)} imgsz={imgsz} conf={conf:.2f} "
+        f"yolo_passes={len(yolo_idxs)} imgsz={imgsz} "
+        f"conf={conf:.2f}/soft={soft_conf:.2f} "
         f"device={yolo_device} "
         f"yolo_hits={n_hits}/{n} (L={hits_l} R={hits_r} both={hits_both})"
     )
