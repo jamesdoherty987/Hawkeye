@@ -53,13 +53,16 @@ MAX_YOLO_PASSES = 240
 # Keep the yellow box on brief YOLO / motion misses (offline Call path)
 OFFLINE_HOLD_MISSES = 8
 OFFLINE_SEARCH_BASE = 180.0
-# Moving + ball-like: still background never locks (strict cold-start overlap).
-OFFLINE_MOTION_OVERLAP = 0.14
-OFFLINE_MOTION_OVERLAP_TRACK = 0.06  # while already tracking
-OFFLINE_MIN_SPEED_PX = 2.5  # Kalman speed; below this after lock → static junk
-OFFLINE_SOFT_CONF = 0.05  # floor for YOLO when motion already agrees
+# Moving + ball-like (static still blocked). Slightly soft so dual-cam locks more.
+OFFLINE_MOTION_OVERLAP = 0.08
+OFFLINE_MOTION_OVERLAP_TRACK = 0.04
+OFFLINE_MIN_SPEED_PX = 1.5
+OFFLINE_SOFT_CONF = 0.06
 # Pair L@t with R@t±k when same-frame stereo misses (low clip FPS)
-STEREO_CROSS_FRAMES = 2
+STEREO_CROSS_FRAMES = 3
+# If last stereo hits approach Z=0 but never sample through, extrapolate Call
+APPROACH_Z_MAX_M = 0.35
+APPROACH_EXTRAP_T_MAX = 2.5
 
 
 class PlayPhase(Enum):
@@ -229,13 +232,23 @@ def _interpolate_crossing(
     a: tuple[float, float, float],
     b: tuple[float, float, float],
     z_plane: float,
-) -> tuple[float, float, float]:
-    """Linear interpolate A→B to the plane depth z_plane."""
-    za, zb = a[2], b[2]
+    *,
+    allow_extrap: bool = False,
+    max_t: float = APPROACH_EXTRAP_T_MAX,
+) -> tuple[float, float, float] | None:
+    """Linear map A→B onto Z=z_plane. Optional short extrapolate past B."""
+    za, zb = float(a[2]), float(b[2])
     if abs(za - zb) < 1e-9:
-        return (float(b[0]), float(b[1]), float(z_plane))
+        if abs(zb - z_plane) < 1e-6:
+            return (float(b[0]), float(b[1]), float(z_plane))
+        return None
     t = (za - z_plane) / (za - zb)
-    t = float(np.clip(t, 0.0, 1.0))
+    if allow_extrap:
+        if t < 0.0 or t > float(max_t):
+            return None
+    else:
+        if t < 0.0 or t > 1.0:
+            return None
     return (
         float(a[0] + t * (b[0] - a[0])),
         float(a[1] + t * (b[1] - a[1])),
@@ -377,33 +390,77 @@ def decide_from_dets(
     if cross_frame_hits:
         note += f" (cross-frame {cross_frame_hits})"
 
-    # First field (Z>0) → through (Z≤0): Call from X at exact Z=0
+    half = float(baseline) * 0.5
+
+    def _apply_crossing(
+        cross: tuple[float, float, float], tag: str,
+    ) -> None:
+        nonlocal crossing, final, note
+        raw = plane.live_ball_call(cross[0], z_plane, baseline, 0.0)
+        ev = _call_to_event(raw)
+        if ev is None:
+            return
+        crossing = cross
+        final = ev
+        note += (
+            f"; {tag} X={cross[0]:+.3f} (posts ±{half:.3f}m) {raw}"
+        )
+
+    # 1) Adjacent stereo samples: field → through
     if n_stereo >= MIN_STEREO_FOR_CALL:
         for (_ia, a), (_ib, b) in zip(samples, samples[1:]):
             if a[2] > z_plane and b[2] <= z_plane:
-                crossing = _interpolate_crossing(a, b, z_plane)
-                raw = plane.live_ball_call(crossing[0], z_plane, baseline, 0.0)
-                ev = _call_to_event(raw)
-                if ev is not None:
-                    final = ev
-                    half = float(baseline) * 0.5
-                    note += (
-                        f"; cross Z {a[2]:+.2f}→{b[2]:+.2f} @ "
-                        f"X={crossing[0]:+.3f} (posts ±{half:.3f}m) {raw}"
+                cross = _interpolate_crossing(a, b, z_plane)
+                if cross is not None:
+                    _apply_crossing(
+                        cross, f"cross Z {a[2]:+.2f}→{b[2]:+.2f}",
                     )
                 break
 
-    # Fallback: already on/through plane — still Call from X at Z=0
+    # 2) Gap-filled trail may connect Z+ to Z− when stereo hits were sparse
+    if crossing is None and n_stereo >= MIN_STEREO_FOR_CALL:
+        filled = _fill_frame_xyz_gaps(frame_xyz, crossing=None, z_plane=z_plane)
+        for i in range(len(filled) - 1):
+            a, b = filled[i], filled[i + 1]
+            if a is None or b is None:
+                continue
+            if a[2] > z_plane and b[2] <= z_plane:
+                cross = _interpolate_crossing(a, b, z_plane)
+                if cross is not None:
+                    _apply_crossing(
+                        cross, f"filled-cross Z {a[2]:+.2f}→{b[2]:+.2f}",
+                    )
+                break
+
+    # 3) Already through plane
     if crossing is None and n_stereo >= MIN_STEREO_FOR_CALL:
         through = [p for _i, p in samples if p[2] <= z_plane]
         if through:
             t0 = through[0]
-            crossing = (float(t0[0]), float(t0[1]), z_plane)
-            raw = plane.live_ball_call(crossing[0], z_plane, baseline, 0.0)
-            ev = _call_to_event(raw)
-            if ev is not None:
-                final = ev
-                note += f"; through Z=0 X={crossing[0]:+.3f} {raw}"
+            _apply_crossing(
+                (float(t0[0]), float(t0[1]), z_plane),
+                "through Z=0",
+            )
+
+    # 4) Approaching Z=0 but last stereo never sampled through (common at ~17fps)
+    if crossing is None and n_stereo >= MIN_STEREO_FOR_CALL:
+        for j in range(len(samples) - 1, 0, -1):
+            _ia, a = samples[j - 1]
+            _ib, b = samples[j]
+            if not (a[2] > b[2] > z_plane):
+                continue
+            if b[2] > APPROACH_Z_MAX_M:
+                continue
+            cross = _interpolate_crossing(
+                a, b, z_plane, allow_extrap=True,
+            )
+            if cross is None:
+                continue
+            _apply_crossing(
+                cross,
+                f"approach Z {a[2]:+.2f}→{b[2]:+.2f} extrap",
+            )
+            break
 
     if n_stereo < MIN_STEREO_FOR_CALL and final == EventCall.NO_CROSS:
         if n_stereo == 0:
@@ -1161,7 +1218,7 @@ def decide_from_video_files(
     yolo_idxs = set(int(i) for i in np.linspace(0, n - 1, n_yolo, dtype=np.int32))
     imgsz = max(640, int(imgsz))
     conf = float(conf)
-    soft_conf = max(OFFLINE_SOFT_CONF, min(float(conf), 0.12) * 0.55)
+    soft_conf = max(OFFLINE_SOFT_CONF, min(float(conf), 0.15) * 0.7)
     yolo_device = plane.resolve_yolo_device(device)
 
     motion_l = SkyMotionDetector(

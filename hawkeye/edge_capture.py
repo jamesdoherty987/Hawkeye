@@ -547,12 +547,12 @@ def main(argv: list[str] | None = None) -> int:
                 skew_sum_ms += skew_ms
                 skew_max_ms = max(skew_max_ms, skew_ms)
                 skew_n += 1
-            # Loop Hz ≠ camera Hz. Store at most ~25 fps of unique frames.
+            # Loop Hz ≠ camera Hz. Store at most ~30 fps of unique frames.
             seq_l = reader_l.frame_seq()
             seq_r = reader_r.frame_seq()
             new_l = seq_l != last_cam_seq_l
             new_r = seq_r != last_cam_seq_r
-            min_frame_gap = 1.0 / 25.0
+            min_frame_gap = 1.0 / 30.0
             new_cam = (new_l or new_r) and (now - last_new_frame_t) >= min_frame_gap
             if new_l:
                 last_cam_seq_l = seq_l
@@ -565,7 +565,7 @@ def main(argv: list[str] | None = None) -> int:
                     np.clip(0.9 * cam_fps_ema + 0.1 * (1.0 / cam_dt), 12.0, 30.0)
                 )
             fps_ema = cam_fps_ema
-            preroll_n = max(8, min(90, int(pre_roll_s * max(cam_fps_ema, 15.0))))
+            preroll_n = max(8, min(120, int(pre_roll_s * max(cam_fps_ema, 15.0))))
             if preroll_l.maxlen != preroll_n:
                 preroll_l = deque(preroll_l, maxlen=preroll_n)
                 preroll_r = deque(preroll_r, maxlen=preroll_n)
