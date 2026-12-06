@@ -39,6 +39,7 @@ from hawkeye.app_common import (
 from hawkeye import preview_stream as pstream
 from hawkeye.qt_shell import HawkeyeShell
 from hawkeye.settings import AppSettings, goal_label
+from hawkeye.cam_orient import cycle_and_save, load_cam_orient, orient_side
 from hawkeye.lens_calib import load_lens_calib, undistort_pair
 from hawkeye.stereo_calibrate import make_proj_for_side
 
@@ -199,6 +200,7 @@ def run_from_pi(
 
     lens = load_lens_calib()
     print(f"  Lens       {lens.summary()}")
+    print(f"  Orient     {load_cam_orient().label()}  (L⟳ / R⟳ to cycle)")
 
     def build_projs(w: int, h: int, wr: int, hr: int):
         fx, _ = cfg.get_focal_px(w)
@@ -344,8 +346,8 @@ def run_from_pi(
             close_align_caps()
             return False
         vl, vr = undistort_pair(
-            plane.orient_frame(fr_l, event_rotate),
-            plane.orient_frame(fr_r, event_rotate),
+            orient_side(fr_l, "left"),
+            orient_side(fr_r, "right"),
             lens,
         )
         view_l, view_r = vl, vr
@@ -368,8 +370,8 @@ def run_from_pi(
         cap_r.release()
         if ok_l and fr_l is not None and ok_r and fr_r is not None:
             vl, vr = undistort_pair(
-                plane.orient_frame(fr_l, event_rotate),
-                plane.orient_frame(fr_r, event_rotate),
+                orient_side(fr_l, "left"),
+                orient_side(fr_r, "right"),
                 lens,
             )
             img_w, img_h = vl.shape[1], vl.shape[0]
@@ -1069,8 +1071,8 @@ def run_from_pi(
                         ok_r, fr_r = plane.read_cam(align_cap_r)
                     if ok_l and fr_l is not None and ok_r and fr_r is not None:
                         view_l, view_r = undistort_pair(
-                            plane.orient_frame(fr_l, event_rotate),
-                            plane.orient_frame(fr_r, event_rotate),
+                            orient_side(fr_l, "left"),
+                            orient_side(fr_r, "right"),
                             lens,
                         )
                         got_pair = True
@@ -1614,6 +1616,16 @@ def run_from_pi(
                 key = -1
             if key in (ord("q"), ord("Q")):
                 break
+            if key in (1001, ord("[")):
+                o = cycle_and_save("left")
+                _flash(f"Left cam  {o.left.label()}  — saved (Pi LIVE follows ~1s)", 2.5)
+                print(f"  Cam orient  {o.label()}")
+                key = -1
+            if key in (1002, ord("]")):
+                o = cycle_and_save("right")
+                _flash(f"Right cam  {o.right.label()}  — saved (Pi LIVE follows ~1s)", 2.5)
+                print(f"  Cam orient  {o.label()}")
+                key = -1
             # Close replay/result first (Enter / Esc / Call Close / window X)
             if (
                 key in (10, 13, 27, ord("p"), ord("P"))

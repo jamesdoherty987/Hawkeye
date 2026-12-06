@@ -689,15 +689,27 @@ class MainWindow(QMainWindow):
         btns.setSpacing(8)
         self.btn_d = QPushButton("D  Watch")
         self.btn_a = QPushButton("A  Re-line")
+        self.btn_rot_l = QPushButton("L ⟳")
+        self.btn_rot_r = QPushButton("R ⟳")
+        self.btn_rot_l.setToolTip("Cycle left-camera rotate / flip")
+        self.btn_rot_r.setToolTip("Cycle right-camera rotate / flip")
         self.btn_i = QPushButton("I  Replay")
         self.btn_enter = QPushButton("Enter")
         self.btn_q = QPushButton("Q  Quit")
+        # Synthetic key codes (avoid clashing with Align [ ] H-angle in live)
+        self.KEY_ROT_L = 1001
+        self.KEY_ROT_R = 1002
         self.btn_d.clicked.connect(lambda: self._push_key(ord("d")))
         self.btn_a.clicked.connect(lambda: self._push_key(ord("a")))
+        self.btn_rot_l.clicked.connect(lambda: self._push_key(self.KEY_ROT_L))
+        self.btn_rot_r.clicked.connect(lambda: self._push_key(self.KEY_ROT_R))
         self.btn_i.clicked.connect(lambda: self._push_key(ord("i")))
         self.btn_enter.clicked.connect(lambda: self._push_key(13))
         self.btn_q.clicked.connect(self._quit_clicked)
-        for b in (self.btn_d, self.btn_a, self.btn_i, self.btn_enter, self.btn_q):
+        for b in (
+            self.btn_d, self.btn_a, self.btn_rot_l, self.btn_rot_r,
+            self.btn_i, self.btn_enter, self.btn_q,
+        ):
             btns.addWidget(b)
         btns.addStretch(1)
         f.addLayout(btns)

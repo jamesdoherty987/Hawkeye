@@ -85,6 +85,8 @@ python hawkeye.py --from-pi
 
 Laptop reads `C:\HawkeyeShare\pi_events` (same folder the Pi writes).
 
+**Per-camera rotate / flip:** In the live UI use **L ⟳** / **R ⟳** (cycles 90° / flip / 270°…). Saves `exports/stereo/cam_orient.json` and `C:\HawkeyeShare\cam_orient.json` so the Pi LIVE stream follows within ~1s. Re-Align after you change orientation.
+
 #### In the app
 
 1. **Start** → live dual preview from the Pi  

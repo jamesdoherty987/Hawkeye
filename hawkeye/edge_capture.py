@@ -24,6 +24,7 @@ from hawkeye import event_package as pkg
 from hawkeye import preview_stream as pstream
 from hawkeye import stereo_config as cfg
 from hawkeye import stereo_plane_calib as plane
+from hawkeye.cam_orient import load_cam_orient, orient_side
 from hawkeye.settings import apply_settings, get_settings
 from hawkeye.auto_exposure import prefer_camera_auto_exposure
 from hawkeye.sky_motion import SkyMotionDetector, is_significant_motion
@@ -174,6 +175,9 @@ def main(argv: list[str] | None = None) -> int:
     rotate_deg = int(args.rotate) if args.rotate is not None else int(cfg.SIDEWAYS_ROTATE_DEG)
     if rotate_deg not in (0, 90, 270):
         rotate_deg = 90
+    # Per-cam orient from share (laptop L⟳/R⟳) — falls back to rotate_deg / FLIP_UD
+    cam_orient = load_cam_orient(reload=True)
+    print(f"  Orient   {cam_orient.label()}  ({cam_orient.path or 'defaults'})")
     pre_roll_s = max(0.3, float(args.pre_roll))
     lost_s = max(0.3, float(args.lost_s))
     max_s = max(2.0, float(args.max_s))
@@ -203,7 +207,12 @@ def main(argv: list[str] | None = None) -> int:
         cap_l, cap_r = plane.open_camera_pair(cam_l, cam_r)
     except RuntimeError as e:
         print(f"ERROR: {e}", file=sys.stderr)
-        print("  Tip: sudo fuser -k /dev/video0 /dev/video2  then  --left 0 --right 2", file=sys.stderr)
+        print(
+            "  Tip: python -m hawkeye.edge --list\n"
+            "       sudo fuser -k /dev/video* ; then use the --list paths "
+            "(prefer /dev/v4l/by-path/…-video-index0)",
+            file=sys.stderr,
+        )
         return 1
     if isinstance(cam_l, int) and isinstance(cam_r, int):
         plane.save_cameras(cam_l, cam_r)
@@ -326,11 +335,16 @@ def main(argv: list[str] | None = None) -> int:
                 fps,
             )
             meta_extra = dict(skew_stats or {})
+            co = load_cam_orient()
             pkg.write_meta(
                 tmp,
                 left_index=cam_l,
                 right_index=cam_r,
-                rotate_deg=rotate_deg,
+                rotate_deg=int(co.left.rotate_deg),
+                rotate_left_deg=int(co.left.rotate_deg),
+                rotate_right_deg=int(co.right.rotate_deg),
+                flip_left=bool(co.left.flip_ud),
+                flip_right=bool(co.right.flip_ud),
                 fps=round(fps, 2),
                 n_frames=len(frames_l),
                 duration_s=round(elapsed, 2),
@@ -503,13 +517,14 @@ def main(argv: list[str] | None = None) -> int:
             elif new_cam and not paired:
                 skew_dropped += 1
 
-            # REC hot path: skip 90° rotate on the capture thread (biggest hitch).
+            # REC hot path: skip rotate on the capture thread (biggest hitch).
             # Orient only when we actually write a LIVE JPEG (async).
+            cam_orient = load_cam_orient()  # picks up laptop L⟳/R⟳ via share mtime
             if recording:
                 view_l = view_r = None
             else:
-                view_l = plane.orient_frame(raw_l, rotate_deg)
-                view_r = plane.orient_frame(raw_r, rotate_deg)
+                view_l = orient_side(raw_l, "left", cam_orient)
+                view_r = orient_side(raw_r, "right", cam_orient)
 
             # Refresh detect arm from laptop (~4 Hz) — D toggles DETECT_ON file
             if args.force_detect:
@@ -680,7 +695,7 @@ def main(argv: list[str] | None = None) -> int:
                         need_orient = True
                     st = dict(live_status)
                     ph, pq = preview_h, preview_q
-                    rot = rotate_deg
+                    co_snap = cam_orient
 
                     def _preview_async(
                         a: np.ndarray = fl,
@@ -689,14 +704,14 @@ def main(argv: list[str] | None = None) -> int:
                         max_h: int = ph,
                         quality: int = pq,
                         do_orient: bool = need_orient,
-                        rot_deg: int = rot,
+                        co=co_snap,
                     ) -> None:
                         nonlocal preview_busy, preview_logged
                         nonlocal preview_write_n, preview_hz_t0
                         try:
                             if do_orient:
-                                a = plane.orient_frame(a, rot_deg)
-                                b = plane.orient_frame(b, rot_deg)
+                                a = orient_side(a, "left", co)
+                                b = orient_side(b, "right", co)
                             t_w0 = time.time()
                             stream.publish_frames(
                                 a, b, max_h=max_h, quality=quality, status=status,
@@ -832,8 +847,14 @@ def main(argv: list[str] | None = None) -> int:
                         )
 
             if args.preview:
-                show_l = view_l if view_l is not None else plane.orient_frame(raw_l, rotate_deg)
-                show_r = view_r if view_r is not None else plane.orient_frame(raw_r, rotate_deg)
+                show_l = (
+                    view_l if view_l is not None
+                    else orient_side(raw_l, "left", cam_orient)
+                )
+                show_r = (
+                    view_r if view_r is not None
+                    else orient_side(raw_r, "right", cam_orient)
+                )
                 panel = np.hstack([
                     plane.fit_height(show_l, 480),
                     plane.fit_height(show_r, 480),

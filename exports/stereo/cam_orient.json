@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "note": "Per-camera orient. Cycle from the laptop UI (L \u27f3 / R \u27f3).",
+  "left": {
+    "rotate_deg": 270,
+    "flip_ud": false
+  },
+  "right": {
+    "rotate_deg": 90,
+    "flip_ud": true
+  }
+}

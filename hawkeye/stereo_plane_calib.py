@@ -93,7 +93,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PLANE_PATH = PROJECT_ROOT / "exports" / "stereo" / "plane.json"
 CAMERAS_PATH = PROJECT_ROOT / "exports" / "stereo" / "cameras.json"
 STILL_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
-CAMERA_PROBE_MAX = 6
+CAMERA_PROBE_MAX = 32  # Pi USB cams often renumber well above 0–5
 
 COCO_MODEL = "yolov8n.pt"
 SPORTS_BALL_CLASS = 32
@@ -449,40 +449,69 @@ def list_cameras(max_index: int = CAMERA_PROBE_MAX) -> list[tuple[int, str]]:
     return found
 
 
+def _v4l_can_grab(spec: str, *, tries: int = 6) -> bool:
+    """True if OpenCV can open this V4L node and read one frame."""
+    cap = None
+    try:
+        cap = cv2.VideoCapture(spec, cv2.CAP_V4L2)
+        if not cap.isOpened():
+            return False
+        for _ in range(max(1, tries)):
+            ok, frame = cap.read()
+            if ok and frame is not None and getattr(frame, "size", 0) > 0:
+                return True
+            time.sleep(0.02)
+        return False
+    except Exception:
+        return False
+    finally:
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+
 def list_working_cameras(
     width: int | None = None,
     height: int | None = None,
 ) -> list[tuple[str, str]]:
     """
-    Return [(spec, hint), ...] for capture nodes.
+    Return [(spec, hint), ...] for capture nodes that actually grab frames.
 
-    Linux: prefer /dev/v4l by-path (no open — avoids V4L2 hangs). If by-id
-    names look like Arducam/OV9281, keep only those.
-    macOS/Windows: probe a few indices with the platform backend.
+    Linux: prefer /dev/v4l by-path *-video-index0 links (stable USB ports).
+    macOS/Windows: probe indices with the platform backend.
     """
     _ = (width, height)
     info: dict[str, str] = {}
 
     def _hint(r: dict[str, str]) -> str:
         name = r.get("name") or ""
+        device = r.get("device") or ""
         if r.get("kind") == "by-path" and "usb-" in name:
             part = name.split("usb-", 1)[-1]
             part = part.split("-video", 1)[0]
-            return f"usb-{part}"
+            return f"usb-{part} → {device}"
         if r.get("kind") == "by-id":
-            return name[:48]
-        return r.get("kind") or ""
+            return f"{name[:40]} → {device}"
+        return device or (r.get("kind") or "")
 
     rows = list_linux_camera_links()
+    # Prefer the udev *link* (by-path/by-id), not the resolved /dev/videoN —
+    # resolved nodes are often metadata and fail OpenCV "capture by name".
     for kind in ("by-path", "by-id"):
         for r in rows:
             if r["kind"] != kind or r["role"] != "capture":
                 continue
+            link = r.get("link") or ""
             device = r.get("device") or ""
-            if not device.startswith("/dev/video") or not Path(device).exists():
+            if not link or not Path(link).exists():
                 continue
-            if device not in info or kind == "by-path":
-                info[device] = _hint(r)
+            if not device.startswith("/dev/video"):
+                continue
+            # Keep first by-path; by-id fills gaps only
+            if link not in info:
+                info[link] = _hint(r)
 
     if not info and platform.system() == "Linux":
         meta = {
@@ -490,10 +519,32 @@ def list_working_cameras(
             for r in rows
             if r["role"] != "capture" and r.get("device", "").startswith("/dev/video")
         }
-        for i in range(16):
+        for i in range(CAMERA_PROBE_MAX):
             dev = f"/dev/video{i}"
             if Path(dev).exists() and dev not in meta:
                 info[dev] = ""
+
+    # Verify each candidate actually captures (drop metadata / dead nodes)
+    if info and platform.system() == "Linux":
+        verified: dict[str, str] = {}
+        for spec, hint in info.items():
+            if _v4l_can_grab(spec):
+                verified[spec] = hint or "ok"
+            else:
+                # Fall back to resolved /dev/videoN if the symlink won't open
+                device = ""
+                try:
+                    device = str(Path(spec).resolve())
+                except OSError:
+                    pass
+                if (
+                    device
+                    and device != spec
+                    and device.startswith("/dev/video")
+                    and _v4l_can_grab(device)
+                ):
+                    verified[device] = (hint or "") + " (resolved)"
+        info = verified
 
     # macOS / Windows: no /dev/v4l — probe indices (needed for --list).
     if not info and platform.system() != "Linux":

@@ -28,6 +28,7 @@ import numpy as np
 from hawkeye import stereo_config as cfg
 from hawkeye import stereo_plane_calib as plane
 from hawkeye.ball_kalman import BallKalman
+from hawkeye.cam_orient import load_cam_orient, orient_side
 from hawkeye.lens_calib import load_lens_calib
 from hawkeye.sky_motion import (
     SkyMotionDetector,
@@ -840,6 +841,8 @@ def decide_from_video_files(
     last_det_l = last_det_r = None
     fps = float(cap_l.get(cv2.CAP_PROP_FPS) or 0.0) or 25.0
     fps = float(np.clip(fps, 8.0, 60.0))
+    _ = rotate_deg  # legacy; per-cam orient comes from cam_orient.json
+    cam_orient = load_cam_orient()
     try:
         i = 0
         while i < max_frames:
@@ -847,10 +850,8 @@ def decide_from_video_files(
             ok_r, fr_r = cap_r.read()
             if not ok_l or fr_l is None or not ok_r or fr_r is None:
                 break
-            vl = plane.orient_frame(fr_l, rotate_deg)
-            vr = plane.orient_frame(fr_r, rotate_deg)
-            frames_l.append(vl)
-            frames_r.append(vr)
+            frames_l.append(orient_side(fr_l, "left", cam_orient))
+            frames_r.append(orient_side(fr_r, "right", cam_orient))
             i += 1
     finally:
         cap_l.release()

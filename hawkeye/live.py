@@ -59,6 +59,7 @@ from hawkeye.app_common import (
 from hawkeye.qt_shell import HawkeyeShell
 from hawkeye.settings import apply_settings, get_settings, goal_label, resolve_goal_rig
 from hawkeye.sky_motion import SkyMotionDetector, is_significant_motion
+from hawkeye.cam_orient import cycle_and_save, load_cam_orient, orient_side
 from hawkeye.lens_calib import load_lens_calib, undistort_pair
 from hawkeye.stereo_calibrate import make_proj_for_side
 
@@ -796,8 +797,19 @@ def main() -> int:
         raw_wh_r = (probe_r.shape[1], probe_r.shape[0])
 
         lens = load_lens_calib()
-        view_l = plane.orient_frame(probe_l, rotate_deg, flip_ud)
-        view_r = plane.orient_frame(probe_r, rotate_deg, flip_ud)
+        cam_orient = load_cam_orient(reload=True)
+        # Seed from CLI/global if no saved per-cam file yet
+        if cam_orient.path is None:
+            from hawkeye.cam_orient import CamOrient, SideOrient, save_cam_orient
+            side = SideOrient(rotate_deg=rotate_deg, flip_ud=flip_ud).normalized()
+            cam_orient = CamOrient(
+                left=SideOrient(**side.to_dict()),
+                right=SideOrient(**side.to_dict()),
+            )
+            save_cam_orient(cam_orient)
+        print(f"  Orient     {cam_orient.label()}")
+        view_l = orient_side(probe_l, "left", cam_orient)
+        view_r = orient_side(probe_r, "right", cam_orient)
         view_l, view_r = undistort_pair(view_l, view_r, lens)
         frame_l, frame_r = probe_l, probe_r
         img_w, img_h = view_l.shape[1], view_l.shape[0]
@@ -1208,8 +1220,9 @@ def main() -> int:
                 frame_l, frame_r = next_l, next_r
                 raw_wh_l = (frame_l.shape[1], frame_l.shape[0])
                 raw_wh_r = (frame_r.shape[1], frame_r.shape[0])
-                view_l = plane.orient_frame(frame_l, rotate_deg, flip_ud)
-                view_r = plane.orient_frame(frame_r, rotate_deg, flip_ud)
+                cam_orient = load_cam_orient()
+                view_l = orient_side(frame_l, "left", cam_orient)
+                view_r = orient_side(frame_r, "right", cam_orient)
                 view_l, view_r = undistort_pair(view_l, view_r, lens)
             elif view_l is None or view_r is None:
                 # RESULT with no frozen frame yet — grab one
@@ -1221,8 +1234,9 @@ def main() -> int:
                         cap_l, cap_r,
                     )
                 if ok_l and next_l is not None and ok_r and next_r is not None:
-                    view_l = plane.orient_frame(next_l, rotate_deg, flip_ud)
-                    view_r = plane.orient_frame(next_r, rotate_deg, flip_ud)
+                    cam_orient = load_cam_orient()
+                    view_l = orient_side(next_l, "left", cam_orient)
+                    view_r = orient_side(next_r, "right", cam_orient)
                     view_l, view_r = undistort_pair(view_l, view_r, lens)
 
             if view_l is None or view_r is None:
@@ -1927,8 +1941,22 @@ def main() -> int:
                         _flash("Re-locked plane — press Enter to Play", 2.0)
                 else:
                     _flash("Mark far + near on both cameras first", 2.0)
+            elif key in (1001,):
+                o = cycle_and_save("left")
+                rotate_deg = o.left.rotate_deg
+                flip_ud = o.left.flip_ud
+                _flash(f"Left cam  {o.left.label()}", 2.0)
+                print(f"  Cam orient  {o.label()}")
+            elif key in (1002,):
+                o = cycle_and_save("right")
+                _flash(f"Right cam  {o.right.label()}", 2.0)
+                print(f"  Cam orient  {o.label()}")
             elif key in (ord("o"), ord("O")):
-                rotate_deg = {90: 270, 270: 0, 0: 90}.get(rotate_deg, 90)
+                # Cycle both cams together (legacy O key)
+                cycle_and_save("left")
+                o = cycle_and_save("right")
+                rotate_deg = o.left.rotate_deg
+                flip_ud = o.left.flip_ud
                 clicks.clear()
                 snap_l = snap_r = None
                 just_locked = False
@@ -1939,7 +1967,7 @@ def main() -> int:
                 show_help = False
                 mode = Mode.ALIGN
                 invalidate_plane_cache()
-                print(f"  {plane.rotate_label(rotate_deg)} → ALIGN")
+                print(f"  Cam orient  {o.label()} → ALIGN")
             elif key in (ord("r"), ord("R")) and mode == Mode.ALIGN:
                 h_left = float(cfg.H_ANGLE_DEG)
                 h_right = -float(cfg.H_ANGLE_DEG)

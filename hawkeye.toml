@@ -35,7 +35,9 @@ h_angle_deg = 90.0             # aim across goal toward far post
 v_angle_deg = 55.0
 ball_diameter_m = 0.22         # football; sliotar later ≈ 0.07
 cameras_sideways = true
-sideways_rotate_deg = 90       # 90 CW / 270 CCW / 0 off
+sideways_rotate_deg = 90       # 90 CW / 270 CCW / 0 off (default until UI saves)
+# Per-cam rotate/flip: use app buttons L⟳ / R⟳ — writes exports/stereo/cam_orient.json
+# (also C:\HawkeyeShare\cam_orient.json for the Pi LIVE stream)
 
 # ── Lens (B0332 + LN013 datasheet, sensor upright) ───────────────────────────
 [lens]
