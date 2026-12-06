@@ -82,7 +82,7 @@ from hawkeye.auto_exposure import try_set
 from hawkeye import stereo_config as cfg
 from hawkeye.sky_motion import SkyMotionDetector
 from hawkeye.stereo_calibrate import (
-    make_proj_matrix,
+    make_proj_for_side,
     project_world,
     triangulate_3d,
     calib_centres_from_dets,
@@ -642,6 +642,15 @@ class LatestFrameCam:
         Returns (True, frame) only while the camera is freshly grabbing.
         Stale / frozen: (False, last_frame_or_None) so callers can stand in black.
         """
+        ok, frame, _ts = self.read_ts(retries=retries)
+        return ok, frame
+
+    def read_ts(self, retries: int = 5) -> tuple[bool, np.ndarray | None, float]:
+        """
+        Like read(), plus the grab timestamp (time.time when the frame arrived).
+
+        Used to pair L/R within a small skew window for stereo.
+        """
         for _ in range(max(1, int(retries))):
             with self._lock:
                 frame = None if self._frame is None else self._frame.copy()
@@ -649,13 +658,14 @@ class LatestFrameCam:
                 frozen = self._frozen
             now = time.time()
             if frame is not None and not frozen and last_ok > 0 and (now - last_ok) < self.stale_s:
-                return True, frame
+                return True, frame, float(last_ok)
             if frame is not None and (frozen or (last_ok > 0 and (now - last_ok) >= self.stale_s)):
-                return False, frame
+                return False, frame, float(last_ok)
             time.sleep(0.02)
         with self._lock:
             frame = None if self._frame is None else self._frame.copy()
-        return False, frame
+            last_ok = self._last_ok_t
+        return False, frame, float(last_ok)
 
     def frame_seq(self) -> int:
         """Monotonic id — changes only when a new unique frame is grabbed."""
@@ -745,9 +755,51 @@ class LatestFrameCam:
         self._stop.set()
         self._thread.join(timeout=1.5)
         try:
-            self.cap.release()
+            if self.cap is not None:
+                self.cap.release()
         except Exception:
             pass
+
+
+# Max L/R grab-time difference still treated as "same instant" (~1 frame @ 25fps)
+MAX_PAIR_SKEW_S = 0.040
+
+
+def read_synced_pair(
+    reader_l: LatestFrameCam,
+    reader_r: LatestFrameCam,
+    *,
+    max_skew_s: float = MAX_PAIR_SKEW_S,
+    wait_s: float = 0.015,
+) -> tuple[bool, np.ndarray | None, bool, np.ndarray | None, float, bool]:
+    """
+    Read L+R and keep them within max_skew_s of each other.
+
+    Returns (ok_l, frame_l, ok_r, frame_r, skew_s, paired).
+    paired=False means skew was still too large after one refresh of the older cam —
+    callers should skip storing that pair for stereo/REC.
+    """
+    ok_l, fl, tl = reader_l.read_ts()
+    ok_r, fr, tr = reader_r.read_ts()
+    if not ok_l or not ok_r or fl is None or fr is None or tl <= 0.0 or tr <= 0.0:
+        skew = abs(tl - tr) if (tl > 0.0 and tr > 0.0) else 999.0
+        return ok_l, fl, ok_r, fr, float(skew), False
+
+    skew = abs(tl - tr)
+    if skew <= max_skew_s:
+        return True, fl, True, fr, float(skew), True
+
+    # Refresh the older side once so USB stagger can catch up
+    time.sleep(max(0.0, float(wait_s)))
+    if tl <= tr:
+        ok_l, fl, tl = reader_l.read_ts()
+    else:
+        ok_r, fr, tr = reader_r.read_ts()
+    if not ok_l or not ok_r or fl is None or fr is None or tl <= 0.0 or tr <= 0.0:
+        skew = abs(tl - tr) if (tl > 0.0 and tr > 0.0) else 999.0
+        return ok_l, fl, ok_r, fr, float(skew), False
+    skew = abs(tl - tr)
+    return True, fl, True, fr, float(skew), bool(skew <= max_skew_s)
 
 
 def open_one_camera(
@@ -2992,8 +3044,12 @@ def main() -> int:
         post_r = np.array([baseline / 2.0, 0.0, 0.0])
 
         def build_projs():
-            P1 = make_proj_matrix(pos_l, h_left, v_angle, focal_px, img_w, img_h)
-            P2 = make_proj_matrix(pos_r, h_right, v_angle, focal_r, img_w_r, img_h_r)
+            P1 = make_proj_for_side(
+                "left", pos_l, h_left, v_angle, focal_px, img_w, img_h,
+            )
+            P2 = make_proj_for_side(
+                "right", pos_r, h_right, v_angle, focal_r, img_w_r, img_h_r,
+            )
             return P1, P2
 
         P1, P2 = build_projs()

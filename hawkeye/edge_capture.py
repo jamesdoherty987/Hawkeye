@@ -269,6 +269,15 @@ def main(argv: list[str] | None = None) -> int:
     last_cam_seq_r = -1
     cam_fps_ema = 25.0
     last_new_frame_t = time.time()
+    # L/R timestamp sync — skip REC pairs that are too far apart in time
+    max_skew_s = float(plane.MAX_PAIR_SKEW_S)
+    skew_sum_ms = 0.0
+    skew_max_ms = 0.0
+    skew_n = 0
+    skew_dropped = 0
+    rec_skew_sum_ms = 0.0
+    rec_skew_max_ms = 0.0
+    rec_skew_n = 0
 
     stream = pstream.PreviewServer(port=int(args.preview_port))
     stream.start()
@@ -282,6 +291,8 @@ def main(argv: list[str] | None = None) -> int:
         f"  LIVE     TCP {stream.advertised_ip}:{stream.port}  "
         f"target {preview_fps:.0f} fps (Ethernet, not the share)\n"
         f"  Detect   OFF until laptop presses D (writes {pkg.DETECT_ON_NAME})\n"
+        f"  Sync     L/R pairs within {plane.MAX_PAIR_SKEW_S*1000:.0f}ms "
+        f"(skewed pairs skipped for clips)\n"
         f"  Motion every {process_every} frame(s)  "
         f"need both-cams×{hit_need} or one-cam×{hit_need_one}  "
         f"thr={settings.motion_diff_threshold}  "
@@ -302,6 +313,7 @@ def main(argv: list[str] | None = None) -> int:
         frames_r: list[np.ndarray],
         fps: float,
         elapsed: float,
+        skew_stats: dict | None = None,
     ) -> None:
         nonlocal published, publish_busy
         try:
@@ -313,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
                 frames_r,
                 fps,
             )
+            meta_extra = dict(skew_stats or {})
             pkg.write_meta(
                 tmp,
                 left_index=cam_l,
@@ -322,6 +335,8 @@ def main(argv: list[str] | None = None) -> int:
                 n_frames=len(frames_l),
                 duration_s=round(elapsed, 2),
                 source="edge_capture",
+                max_pair_skew_ms=round(plane.MAX_PAIR_SKEW_S * 1000.0, 1),
+                **meta_extra,
             )
             final = pkg.publish_package(tmp, events_dir)
             published += 1
@@ -400,8 +415,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         while True:
-            ok_l, raw_l = reader_l.read(retries=1)
-            ok_r, raw_r = reader_r.read(retries=1)
+            ok_l, raw_l, ok_r, raw_r, skew_s, paired = plane.read_synced_pair(
+                reader_l, reader_r, max_skew_s=max_skew_s,
+            )
             if raw_l is None and raw_r is None:
                 time.sleep(0.05)
                 continue
@@ -452,6 +468,11 @@ def main(argv: list[str] | None = None) -> int:
             now = time.time()
             dt = max(1e-3, now - t_prev)
             t_prev = now
+            if paired and skew_s < 900.0:
+                skew_ms = skew_s * 1000.0
+                skew_sum_ms += skew_ms
+                skew_max_ms = max(skew_max_ms, skew_ms)
+                skew_n += 1
             # Loop Hz ≠ camera Hz. Store at most ~25 fps of unique frames.
             seq_l = reader_l.frame_seq()
             seq_r = reader_r.frame_seq()
@@ -475,10 +496,12 @@ def main(argv: list[str] | None = None) -> int:
                 preroll_l = deque(preroll_l, maxlen=preroll_n)
                 preroll_r = deque(preroll_r, maxlen=preroll_n)
 
-            # raw_* from LatestFrameCam.read() are already copies — don't copy again
-            if new_cam and not recording:
+            # Only keep time-synced pairs in preroll / REC (stereo needs same instant)
+            if new_cam and paired and not recording:
                 preroll_l.append(raw_l)
                 preroll_r.append(raw_r)
+            elif new_cam and not paired:
+                skew_dropped += 1
 
             # REC hot path: skip 90° rotate on the capture thread (biggest hitch).
             # Orient only when we actually write a LIVE JPEG (async).
@@ -715,9 +738,15 @@ def main(argv: list[str] | None = None) -> int:
                     ).start()
 
             if detect_armed and recording:
-                if new_cam:
+                if new_cam and paired:
                     rec_l.append(raw_l)
                     rec_r.append(raw_r)
+                    skew_ms = skew_s * 1000.0
+                    rec_skew_sum_ms += skew_ms
+                    rec_skew_max_ms = max(rec_skew_max_ms, skew_ms)
+                    rec_skew_n += 1
+                elif new_cam and not paired:
+                    skew_dropped += 1
                 if motion:
                     last_motion_t = now
                 elapsed = now - rec_started
@@ -728,8 +757,19 @@ def main(argv: list[str] | None = None) -> int:
                 if quiet or too_long:
                     n = min(len(rec_l), len(rec_r))
                     frames_l, frames_r = rec_l[:n], rec_r[:n]
+                    skew_stats = {
+                        "mean_skew_ms": round(
+                            (rec_skew_sum_ms / rec_skew_n) if rec_skew_n else 0.0, 2
+                        ),
+                        "max_skew_ms": round(rec_skew_max_ms, 2),
+                        "n_synced_pairs": int(rec_skew_n),
+                        "n_skew_dropped": int(skew_dropped),
+                    }
                     recording = False
                     rec_l, rec_r = [], []
+                    rec_skew_sum_ms = rec_skew_max_ms = 0.0
+                    rec_skew_n = 0
+                    skew_dropped = 0
                     motion_hits = both_hits = one_hits = 0
                     cooldown_until = now + cooldown_s
                     # Do NOT reset motion detectors here — keeps background warm so a
@@ -746,14 +786,15 @@ def main(argv: list[str] | None = None) -> int:
                             write_fps = float(np.clip(cam_fps_ema, 12.0, 30.0))
                             threading.Thread(
                                 target=_publish_async,
-                                args=(frames_l, frames_r, write_fps, elapsed),
+                                args=(frames_l, frames_r, write_fps, elapsed, skew_stats),
                                 daemon=True,
                             ).start()
                             why = "max length" if too_long else f"quiet {lost_s:.1f}s"
                             print(
                                 f"  … Publishing clip in background "
                                 f"({n} frames ≈{elapsed:.1f}s @~{write_fps:.0f}fps, "
-                                f"{why}) — LIVE continues"
+                                f"{why}, skew≤{skew_stats['max_skew_ms']:.0f}ms) "
+                                f"— LIVE continues"
                             )
                     else:
                         print(f"  Discarded short motion ({n} frames)")
@@ -781,9 +822,13 @@ def main(argv: list[str] | None = None) -> int:
                         motion_hits = both_hits = one_hits = 0
                         rec_l = list(preroll_l)
                         rec_r = list(preroll_r)
+                        rec_skew_sum_ms = rec_skew_max_ms = 0.0
+                        rec_skew_n = 0
+                        skew_dropped = 0
                         print(
                             f"  * Motion -> REC  "
-                            f"(pre-roll {len(rec_l)} frames, {how})"
+                            f"(pre-roll {len(rec_l)} frames, {how}, "
+                            f"sync≤{max_skew_s*1000:.0f}ms)"
                         )
 
             if args.preview:

@@ -39,7 +39,8 @@ from hawkeye.app_common import (
 from hawkeye import preview_stream as pstream
 from hawkeye.qt_shell import HawkeyeShell
 from hawkeye.settings import AppSettings, goal_label
-from hawkeye.stereo_calibrate import make_proj_matrix
+from hawkeye.lens_calib import load_lens_calib, undistort_pair
+from hawkeye.stereo_calibrate import make_proj_for_side
 
 
 class FromPiPhase(Enum):
@@ -196,14 +197,17 @@ def run_from_pi(
     pos_ol = np.array(xyz_ol)
     pos_or = np.array(xyz_or)
 
+    lens = load_lens_calib()
+    print(f"  Lens       {lens.summary()}")
+
     def build_projs(w: int, h: int, wr: int, hr: int):
         fx, _ = cfg.get_focal_px(w)
         fr, _ = cfg.get_focal_px(wr)
         return (
-            make_proj_matrix(pos_l, h_left, v_ang, fx, w, h),
-            make_proj_matrix(pos_r, h_right, v_ang, fr, wr, hr),
-            make_proj_matrix(pos_ol, h_left, v_ang, fx, w, h),
-            make_proj_matrix(pos_or, h_right, v_ang, fr, wr, hr),
+            make_proj_for_side("left", pos_l, h_left, v_ang, fx, w, h),
+            make_proj_for_side("right", pos_r, h_right, v_ang, fr, wr, hr),
+            make_proj_for_side("left", pos_ol, h_left, v_ang, fx, w, h),
+            make_proj_for_side("right", pos_or, h_right, v_ang, fr, wr, hr),
             fx,
             fr,
         )
@@ -339,8 +343,11 @@ def run_from_pi(
         if not ok_l or fr_l is None or not ok_r or fr_r is None:
             close_align_caps()
             return False
-        vl = plane.orient_frame(fr_l, event_rotate)
-        vr = plane.orient_frame(fr_r, event_rotate)
+        vl, vr = undistort_pair(
+            plane.orient_frame(fr_l, event_rotate),
+            plane.orient_frame(fr_r, event_rotate),
+            lens,
+        )
         view_l, view_r = vl, vr
         _apply_align_size(vl, vr)
         plane.seek_videos(align_cap_l, align_cap_r, 0, align_n)
@@ -360,8 +367,11 @@ def run_from_pi(
         cap_l.release()
         cap_r.release()
         if ok_l and fr_l is not None and ok_r and fr_r is not None:
-            vl = plane.orient_frame(fr_l, event_rotate)
-            vr = plane.orient_frame(fr_r, event_rotate)
+            vl, vr = undistort_pair(
+                plane.orient_frame(fr_l, event_rotate),
+                plane.orient_frame(fr_r, event_rotate),
+                lens,
+            )
             img_w, img_h = vl.shape[1], vl.shape[0]
             wr, hr = vr.shape[1], vr.shape[0]
             P1, P2, Po1, Po2, focal_px, focal_r = build_projs(img_w, img_h, wr, hr)
@@ -809,7 +819,10 @@ def run_from_pi(
             if stream_client is not None:
                 preview = stream_client.latest(max_age_s=2.0)
             if preview is not None:
-                preview_cache_l, preview_cache_r = preview[0], preview[1]
+                # LIVE from Pi is already oriented; undistort here for Align/geometry
+                preview_cache_l, preview_cache_r = undistort_pair(
+                    preview[0], preview[1], lens,
+                )
                 if stream_client is not None:
                     nfr = int(stream_client.frames)
                     if nfr != stream_frames_seen:
@@ -1055,8 +1068,11 @@ def run_from_pi(
                         ok_l, fr_l = plane.read_cam(align_cap_l)
                         ok_r, fr_r = plane.read_cam(align_cap_r)
                     if ok_l and fr_l is not None and ok_r and fr_r is not None:
-                        view_l = plane.orient_frame(fr_l, event_rotate)
-                        view_r = plane.orient_frame(fr_r, event_rotate)
+                        view_l, view_r = undistort_pair(
+                            plane.orient_frame(fr_l, event_rotate),
+                            plane.orient_frame(fr_r, event_rotate),
+                            lens,
+                        )
                         got_pair = True
                 if got_pair and view_l is not None and view_r is not None:
                     disp_l, disp_r = view_l.copy(), view_r.copy()

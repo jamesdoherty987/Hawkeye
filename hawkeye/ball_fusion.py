@@ -24,13 +24,13 @@ from hawkeye.sky_motion import (
 )
 
 
-MOTION_CROP_CONF = 0.22
-MOTION_CROP_PAD_FRAC = 0.55
+MOTION_CROP_CONF = 0.18
+MOTION_CROP_PAD_FRAC = 0.65
 MOTION_CROP_MAX = 4
-MOTION_GATE_OVERLAP = 0.10
-MOTION_MATCH_OVERLAP = 0.15
-HIGH_CONF_NO_MOTION = 0.72
-KALMAN_DIST_PENALTY = 4.0
+MOTION_GATE_OVERLAP = 0.05
+MOTION_MATCH_OVERLAP = 0.10
+HIGH_CONF_NO_MOTION = 0.32
+KALMAN_DIST_PENALTY = 3.5
 MOTION_OVERLAP_WEIGHT = 700.0
 
 
@@ -229,8 +229,24 @@ def fuse_ball_detection(
     # --- Stage 1: YOLO boxes that overlap motion (primary path) ---
     for det in yolo_dets:
         overlap = box_overlaps_motion(det.x1, det.y1, det.x2, det.y2, motion_blobs)
+        near_pred = False
+        if prediction is not None:
+            near_pred = (
+                math.hypot(det.cx - prediction[0], det.cy - prediction[1])
+                <= search_radius * 1.25
+            )
         if motion_blobs and overlap < MOTION_GATE_OVERLAP:
-            if det.conf < HIGH_CONF_NO_MOTION:
+            # Locked track: keep YOLO near the prediction even if motion blinks.
+            if not (
+                det.conf >= HIGH_CONF_NO_MOTION
+                or (kalman_initialized and near_pred)
+            ):
+                continue
+        elif not motion_blobs and use_motion:
+            if not (
+                det.conf >= HIGH_CONF_NO_MOTION
+                or (kalman_initialized and near_pred)
+            ):
                 continue
 
         penalty = kalman_penalty(det.cx, det.cy, kalman_initialized)

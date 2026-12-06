@@ -115,6 +115,7 @@ def make_proj_matrix(
     img_w: int,
     img_h: int,
     roll_deg: float = 0.0,
+    K: np.ndarray | None = None,
 ) -> np.ndarray:
     """
     Build a 3×4 OpenCV projection matrix P = K @ [R | t] for a camera
@@ -134,9 +135,9 @@ def make_proj_matrix(
     h_deg: horizontal aim (positive = look toward +X; ~90° = across goal)
     v_deg: vertical upward angle  (positive = look upward)
 
-    Intrinsics use separate fx/fy from stereo_config mounted FOVs (sideways:
-    ~47.3° horizontal, ~70° vertical). `focal_px` scales both so a C-key
-    calibration still applies.
+    Intrinsics: pass checkerboard `K` when lens_calib.json exists; otherwise
+    fx/fy from stereo_config mounted FOVs. `focal_px` scales the datasheet
+    path only (C-key session scale).
     """
     h = math.radians(h_deg)
     v = math.radians(v_deg)
@@ -176,19 +177,42 @@ def make_proj_matrix(
     # Translation: t = R_w2c @ (-cam_pos_world)
     t = R_w2c @ (-cam_pos_world)
 
-    # Intrinsics: fx from image-HFOV, fy from image-VFOV (sideways mount)
-    fx_spec, fy_spec = cfg.focal_axes(img_w, img_h)
-    # Scale both axes by calibrated focal / spec fx (single C-key scalar)
-    scale = (focal_px / fx_spec) if fx_spec > 1e-6 else 1.0
-    fx = fx_spec * scale
-    fy = fy_spec * scale
-    cx, cy = img_w / 2.0, img_h / 2.0
-    K = np.array([[fx, 0.0, cx],
-                  [0.0, fy, cy],
-                  [0.0, 0.0, 1.0]], dtype=np.float64)
+    if K is not None:
+        K_use = np.asarray(K, dtype=np.float64).reshape(3, 3)
+    else:
+        # Intrinsics: fx from image-HFOV, fy from image-VFOV (sideways mount)
+        fx_spec, fy_spec = cfg.focal_axes(img_w, img_h)
+        # Scale both axes by calibrated focal / spec fx (single C-key scalar)
+        scale = (focal_px / fx_spec) if fx_spec > 1e-6 else 1.0
+        fx = fx_spec * scale
+        fy = fy_spec * scale
+        cx, cy = img_w / 2.0, img_h / 2.0
+        K_use = np.array(
+            [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
 
     Rt = np.hstack([R_w2c, t.reshape(3, 1)])
-    return K @ Rt
+    return K_use @ Rt
+
+
+def make_proj_for_side(
+    side: str,
+    cam_pos_world: np.ndarray,
+    h_deg: float,
+    v_deg: float,
+    focal_px: float,
+    img_w: int,
+    img_h: int,
+    roll_deg: float = 0.0,
+) -> np.ndarray:
+    """Like make_proj_matrix, but pulls checkerboard K for L/R when available."""
+    from hawkeye.lens_calib import load_lens_calib
+
+    K = load_lens_calib().K_for(side, img_w, img_h)
+    return make_proj_matrix(
+        cam_pos_world, h_deg, v_deg, focal_px, img_w, img_h, roll_deg, K=K,
+    )
 
 
 def triangulate_3d(

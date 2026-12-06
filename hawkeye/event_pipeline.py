@@ -27,6 +27,8 @@ import numpy as np
 
 from hawkeye import stereo_config as cfg
 from hawkeye import stereo_plane_calib as plane
+from hawkeye.ball_kalman import BallKalman
+from hawkeye.lens_calib import load_lens_calib
 from hawkeye.sky_motion import (
     SkyMotionDetector,
     box_overlaps_motion,
@@ -46,7 +48,11 @@ BUFFER_SCALE = 0.5
 DEFAULT_IMGSZ = 416  # laptop from-Pi decide; edge Pi does not run YOLO
 MIN_STEREO_FOR_CALL = 2
 # Cap YOLO passes on long Pi clips so the UI does not freeze for minutes
-MAX_YOLO_PASSES = 120  # denser boxes on long Pi clips (laptop GPU can take it)
+MAX_YOLO_PASSES = 160  # denser boxes + Kalman coast fills the gaps
+# Keep the yellow box on brief YOLO / motion misses (offline Call path)
+OFFLINE_HOLD_MISSES = 12
+OFFLINE_SEARCH_BASE = 150.0
+OFFLINE_HIGH_CONF_NO_MOTION = 0.28
 
 
 class PlayPhase(Enum):
@@ -521,24 +527,75 @@ def _yolo_light_frame(frame: np.ndarray) -> np.ndarray:
         return frame
 
 
-def _gate_det_by_motion(det, motion, *, min_overlap: float = 0.05):
+def _gate_det_by_motion(
+    det,
+    motion,
+    *,
+    min_overlap: float = 0.05,
+    track_active: bool = False,
+    prediction: tuple[float, float] | None = None,
+    search_radius: float = OFFLINE_SEARCH_BASE,
+):
     """
-    Keep YOLO only when it overlaps a moving blob.
+    Prefer YOLO that overlaps a moving blob.
 
-    Stops still background objects (posts, hoop, clutter) from winning the
-    yellow box while the real ball is moving elsewhere.
+    Once a track is live, allow brief no-motion / weak-motion frames so the
+    yellow box does not flicker off the ball.
     """
     if det is None:
         return None
     if motion is None or not motion.ready:
         return det
-    if motion.shake or not motion.blobs:
-        return None
-    _cx, _cy, _conf, xyxy = det
+
+    cx, cy, conf, xyxy = det
     x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
-    if box_overlaps_motion(x1, y1, x2, y2, motion.blobs) < min_overlap:
+    near_track = False
+    if prediction is not None:
+        near_track = math.hypot(float(cx) - prediction[0], float(cy) - prediction[1]) <= (
+            search_radius * 1.25
+        )
+
+    if motion.shake:
+        # Keep a locked track through exposure flashes; reject cold starts.
+        return det if track_active and near_track else None
+
+    if not motion.blobs:
+        if track_active and near_track:
+            return det
+        if float(conf) >= OFFLINE_HIGH_CONF_NO_MOTION and (
+            not track_active or near_track or prediction is None
+        ):
+            return det
         return None
-    return det
+
+    overlap = box_overlaps_motion(x1, y1, x2, y2, motion.blobs)
+    if overlap >= min_overlap:
+        return det
+    if track_active and near_track:
+        return det
+    if float(conf) >= OFFLINE_HIGH_CONF_NO_MOTION and near_track:
+        return det
+    return None
+
+
+def _dets_from_boxes(boxes, shape_hw: tuple[int, int], min_conf: float) -> list:
+    """All plausible ball boxes from one YOLO result (best-first)."""
+    if boxes is None or len(boxes) == 0:
+        return []
+    out: list = []
+    order = boxes.conf.argsort(descending=True)
+    for idx in order:
+        i = int(idx)
+        c = float(boxes.conf[i])
+        if c < min_conf:
+            continue
+        xyxy = boxes.xyxy[i].cpu().numpy().astype(np.float64)
+        if not plane._plausible_ball_xyxy(xyxy, shape_hw):
+            continue
+        cx = 0.5 * (xyxy[0] + xyxy[2])
+        cy = 0.5 * (xyxy[1] + xyxy[3])
+        out.append((float(cx), float(cy), c, xyxy))
+    return out
 
 
 def _detect_in_motion_rois(
@@ -550,18 +607,30 @@ def _detect_in_motion_rois(
     imgsz: int,
     device: str | None,
     *,
-    max_rois: int = 3,
-):
-    """YOLO on padded motion blobs — catches small far balls full-frame misses."""
+    max_rois: int = 4,
+    prediction: tuple[float, float] | None = None,
+    search_radius: float = OFFLINE_SEARCH_BASE,
+) -> list:
+    """YOLO on padded motion blobs — returns candidate list near the track."""
     if motion is None or not motion.blobs:
-        return None
+        return []
     h, w = frame.shape[:2]
     ranked = sorted(motion.blobs, key=lambda b: b.area, reverse=True)
-    best = None
-    best_conf = -1.0
+    if prediction is not None:
+        ranked = sorted(
+            ranked,
+            key=lambda b: math.hypot(b.cx - prediction[0], b.cy - prediction[1]),
+        )
+    found: list = []
     dev = plane.resolve_yolo_device(device)
+    crop_conf = max(0.06, float(conf) * 0.65)
     for blob in ranked[:max_rois]:
-        pad = max(16, int(math.sqrt(blob.area) * 1.0))
+        if prediction is not None:
+            if math.hypot(blob.cx - prediction[0], blob.cy - prediction[1]) > (
+                search_radius * 2.0
+            ):
+                continue
+        pad = max(20, int(math.sqrt(blob.area) * 1.15))
         x1 = max(0, blob.x1 - pad)
         y1 = max(0, blob.y1 - pad)
         x2 = min(w, blob.x2 + pad)
@@ -571,10 +640,10 @@ def _detect_in_motion_rois(
         crop = frame[y1:y2, x1:x2]
         try:
             kw: dict = dict(
-                conf=max(0.08, float(conf) * 0.7),
+                conf=crop_conf,
                 imgsz=min(max(int(imgsz), 320), 640),
                 verbose=False,
-                max_det=2,
+                max_det=3,
                 device=dev,
             )
             if ball_classes:
@@ -584,21 +653,147 @@ def _detect_in_motion_rois(
             continue
         if res.boxes is None or len(res.boxes) == 0:
             continue
-        i = int(res.boxes.conf.argmax())
-        c = float(res.boxes.conf[i])
-        if c < best_conf:
+        order = res.boxes.conf.argsort(descending=True)
+        for idx in order[:3]:
+            i = int(idx)
+            c = float(res.boxes.conf[i])
+            if c < crop_conf:
+                continue
+            xyxy = res.boxes.xyxy[i].cpu().numpy().astype(np.float64)
+            xyxy[0] += x1
+            xyxy[2] += x1
+            xyxy[1] += y1
+            xyxy[3] += y1
+            if not plane._plausible_ball_xyxy(xyxy, frame.shape[:2]):
+                continue
+            cx = 0.5 * (xyxy[0] + xyxy[2])
+            cy = 0.5 * (xyxy[1] + xyxy[3])
+            found.append((float(cx), float(cy), c, xyxy))
+    return found
+
+
+@dataclass
+class _BallSideTrack:
+    """Per-camera yellow-box lock for offline decide / Call replay."""
+
+    kalman: BallKalman = field(default_factory=BallKalman)
+    last: tuple | None = None
+    misses: int = 0
+    ema_w: float = 0.0
+    ema_h: float = 0.0
+    _pred: tuple[float, float] | None = None
+
+    def reset(self) -> None:
+        self.kalman.reset()
+        self.last = None
+        self.misses = 0
+        self.ema_w = 0.0
+        self.ema_h = 0.0
+        self._pred = None
+
+    @property
+    def active(self) -> bool:
+        return self.kalman.initialized and self.last is not None
+
+    def begin_frame(self) -> tuple[tuple[float, float] | None, float]:
+        if not self.kalman.initialized:
+            self._pred = None
+            return None, OFFLINE_SEARCH_BASE
+        self._pred = self.kalman.predict()
+        return self._pred, self.kalman.search_radius(
+            base_radius=OFFLINE_SEARCH_BASE, max_radius=520.0, speed_scale=3.0
+        )
+
+    def _smooth_box(self, cx: float, cy: float, xyxy, conf: float) -> tuple:
+        w = float(xyxy[2] - xyxy[0])
+        h = float(xyxy[3] - xyxy[1])
+        if self.ema_w <= 1.0:
+            self.ema_w, self.ema_h = w, h
+        else:
+            self.ema_w = 0.7 * self.ema_w + 0.3 * w
+            self.ema_h = 0.7 * self.ema_h + 0.3 * h
+        hw, hh = 0.5 * self.ema_w, 0.5 * self.ema_h
+        smooth = np.array(
+            [cx - hw, cy - hh, cx + hw, cy + hh], dtype=np.float64
+        )
+        return float(cx), float(cy), float(conf), smooth
+
+    def commit(self, det) -> tuple:
+        cx, cy, conf, xyxy = det
+        self.kalman.update(float(cx), float(cy))
+        out = self._smooth_box(float(cx), float(cy), xyxy, float(conf))
+        self.last = out
+        self.misses = 0
+        return out
+
+    def coast(self) -> tuple | None:
+        if self.last is None:
+            return None
+        if self._pred is None:
+            return self.last
+        cx, cy = self._pred
+        _lcx, _lcy, conf, _xy = self.last
+        if self.ema_w <= 1.0:
+            return self.last
+        hw, hh = 0.5 * self.ema_w, 0.5 * self.ema_h
+        xyxy = np.array([cx - hw, cy - hh, cx + hw, cy + hh], dtype=np.float64)
+        out = (float(cx), float(cy), float(conf), xyxy)
+        self.last = out
+        return out
+
+    def miss(self) -> tuple | None:
+        self.misses += 1
+        if self.misses > OFFLINE_HOLD_MISSES:
+            self.reset()
+            return None
+        return self.coast()
+
+
+def _score_det(
+    det,
+    prediction: tuple[float, float] | None,
+    search_radius: float,
+    motion,
+) -> float | None:
+    cx, cy, conf, xyxy = det
+    score = float(conf) * 1000.0
+    if prediction is not None:
+        dist = math.hypot(float(cx) - prediction[0], float(cy) - prediction[1])
+        if dist > search_radius * 1.6:
+            return None
+        score -= dist * 5.0
+    if motion is not None and motion.ready and motion.blobs:
+        x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
+        score += 400.0 * box_overlaps_motion(x1, y1, x2, y2, motion.blobs)
+    return score
+
+
+def _pick_tracked_det(
+    candidates: list,
+    motion,
+    *,
+    prediction: tuple[float, float] | None,
+    search_radius: float,
+    track_active: bool,
+):
+    best = None
+    best_score = -1e18
+    for det in candidates:
+        gated = _gate_det_by_motion(
+            det,
+            motion,
+            track_active=track_active,
+            prediction=prediction,
+            search_radius=search_radius,
+        )
+        if gated is None:
             continue
-        xyxy = res.boxes.xyxy[i].cpu().numpy().astype(np.float64)
-        xyxy[0] += x1
-        xyxy[2] += x1
-        xyxy[1] += y1
-        xyxy[3] += y1
-        if not plane._plausible_ball_xyxy(xyxy, frame.shape[:2]):
+        score = _score_det(gated, prediction, search_radius, motion)
+        if score is None:
             continue
-        cx = 0.5 * (xyxy[0] + xyxy[2])
-        cy = 0.5 * (xyxy[1] + xyxy[3])
-        best = (float(cx), float(cy), c, xyxy)
-        best_conf = c
+        if score > best_score:
+            best_score = score
+            best = gated
     return best
 
 
@@ -652,12 +847,20 @@ def decide_from_video_files(
             ok_r, fr_r = cap_r.read()
             if not ok_l or fr_l is None or not ok_r or fr_r is None:
                 break
-            frames_l.append(plane.orient_frame(fr_l, rotate_deg))
-            frames_r.append(plane.orient_frame(fr_r, rotate_deg))
+            vl = plane.orient_frame(fr_l, rotate_deg)
+            vr = plane.orient_frame(fr_r, rotate_deg)
+            frames_l.append(vl)
+            frames_r.append(vr)
             i += 1
     finally:
         cap_l.release()
         cap_r.release()
+
+    # Undistort once for decide/replay (checkerboard K if lens_calib.json present)
+    lens = load_lens_calib()
+    if lens.left is not None or lens.right is not None:
+        frames_l = [lens.undistort(f, "left") for f in frames_l]
+        frames_r = [lens.undistort(f, "right") for f in frames_r]
 
     n_raw = len(frames_l)
     # Evenly keep the full timeline (old Pi clips had 2000+ duplicate frames)
@@ -686,67 +889,97 @@ def decide_from_video_files(
     yolo_device = plane.resolve_yolo_device(device)
 
     motion_l = SkyMotionDetector(
-        warmup_frames=6,
-        min_blob_area=40.0,
-        max_blob_area=25000.0,
-        diff_threshold=22,
-        max_mask_frac=0.12,
+        warmup_frames=5,
+        min_blob_area=28.0,
+        max_blob_area=28000.0,
+        diff_threshold=18,
+        max_mask_frac=0.14,
+        min_compactness=0.22,
     )
     motion_r = SkyMotionDetector(
-        warmup_frames=6,
-        min_blob_area=40.0,
-        max_blob_area=25000.0,
-        diff_threshold=22,
-        max_mask_frac=0.12,
+        warmup_frames=5,
+        min_blob_area=28.0,
+        max_blob_area=28000.0,
+        diff_threshold=18,
+        max_mask_frac=0.14,
+        min_compactness=0.22,
     )
 
+    track_l = _BallSideTrack()
+    track_r = _BallSideTrack()
     hits_l = hits_r = hits_both = 0
-    miss_l = miss_r = 0
-    hold_miss = 2  # keep last box briefly so replay doesn't flicker off
+
+    def _side_candidates(frame, motion, prediction, search_r):
+        cands: list = []
+        if is_significant_motion(motion) or (
+            prediction is not None and motion is not None and motion.blobs
+        ):
+            cands.extend(
+                _detect_in_motion_rois(
+                    model,
+                    frame,
+                    motion,
+                    conf,
+                    ball_classes,
+                    imgsz,
+                    yolo_device,
+                    prediction=prediction,
+                    search_radius=search_r,
+                )
+            )
+        return cands
+
     for i, (view_l, view_r) in enumerate(zip(frames_l, frames_r)):
         res_l = motion_l.process(view_l)
         res_r = motion_r.process(view_r)
+        pred_l, rad_l = track_l.begin_frame()
+        pred_r, rad_r = track_r.begin_frame()
+
         if i in yolo_idxs:
             yolo_l = _yolo_light_frame(view_l)
             yolo_r = _yolo_light_frame(view_r)
-            det_l = det_r = None
-            # 1) ROI on movers — best for the actual ball
-            if is_significant_motion(res_l):
-                det_l = _detect_in_motion_rois(
-                    model, yolo_l, res_l, conf, ball_classes, imgsz, yolo_device,
+            cands_l = _side_candidates(yolo_l, res_l, pred_l, rad_l)
+            cands_r = _side_candidates(yolo_r, res_r, pred_r, rad_r)
+
+            # Full-frame YOLO fills holes / cold-starts; keep several candidates
+            # so the track can reject clutter far from the last ball.
+            try:
+                kw: dict = dict(
+                    conf=conf,
+                    imgsz=int(imgsz),
+                    verbose=False,
+                    device=yolo_device,
+                    max_det=6,
+                    iou=0.5,
                 )
-            if is_significant_motion(res_r):
-                det_r = _detect_in_motion_rois(
-                    model, yolo_r, res_r, conf, ball_classes, imgsz, yolo_device,
+                if ball_classes:
+                    kw["classes"] = ball_classes
+                full = model.predict([yolo_l, yolo_r], **kw)
+                cands_l.extend(
+                    _dets_from_boxes(full[0].boxes, yolo_l.shape[:2], conf)
                 )
-            # 2) Full-frame only to fill misses — then require motion overlap
-            #    so static clutter doesn't steal the yellow box.
-            if det_l is None or det_r is None:
-                try:
-                    raw_l, raw_r = plane.detect_both(
-                        model, yolo_l, yolo_r, conf, ball_classes,
-                        imgsz=imgsz, device=yolo_device,
-                    )
-                except Exception:  # noqa: BLE001
-                    raw_l = raw_r = None
-                if det_l is None:
-                    det_l = _gate_det_by_motion(raw_l, res_l)
-                if det_r is None:
-                    det_r = _gate_det_by_motion(raw_r, res_r)
-            if det_l is not None:
-                last_det_l = det_l
-                miss_l = 0
-            else:
-                miss_l += 1
-                if miss_l > hold_miss:
-                    last_det_l = None
-            if det_r is not None:
-                last_det_r = det_r
-                miss_r = 0
-            else:
-                miss_r += 1
-                if miss_r > hold_miss:
-                    last_det_r = None
+                cands_r.extend(
+                    _dets_from_boxes(full[1].boxes, yolo_r.shape[:2], conf)
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+            pick_l = _pick_tracked_det(
+                cands_l,
+                res_l,
+                prediction=pred_l,
+                search_radius=rad_l,
+                track_active=track_l.active,
+            )
+            pick_r = _pick_tracked_det(
+                cands_r,
+                res_r,
+                prediction=pred_r,
+                search_radius=rad_r,
+                track_active=track_r.active,
+            )
+            last_det_l = track_l.commit(pick_l) if pick_l is not None else track_l.miss()
+            last_det_r = track_r.commit(pick_r) if pick_r is not None else track_r.miss()
             time.sleep(0)
             if last_det_l is not None:
                 hits_l += 1
@@ -754,6 +987,11 @@ def decide_from_video_files(
                 hits_r += 1
             if last_det_l is not None and last_det_r is not None:
                 hits_both += 1
+        else:
+            # Between YOLO passes: coast the box along the Kalman path so it
+            # stays on the ball instead of freezing / vanishing.
+            last_det_l = track_l.coast() if track_l.active else None
+            last_det_r = track_r.coast() if track_r.active else None
         dets.append(FrameDet(det_l=last_det_l, det_r=last_det_r))
 
     result = decide_from_dets(dets, P1, P2, pos_l, pos_r, baseline)

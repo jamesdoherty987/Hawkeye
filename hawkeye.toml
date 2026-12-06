@@ -43,6 +43,8 @@ datasheet_hfov_deg = 70.0
 datasheet_vfov_deg = 47.3
 datasheet_width = 1280
 datasheet_height = 800
+# Optional: once-per-rig checkerboard file (python -m hawkeye.lens_calib)
+# calib_path = "exports/stereo/lens_calib.json"
 
 # ── Live pipeline (Pi / laptop efficiency) ───────────────────────────────────
 [pipeline]

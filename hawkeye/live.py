@@ -59,10 +59,11 @@ from hawkeye.app_common import (
 from hawkeye.qt_shell import HawkeyeShell
 from hawkeye.settings import apply_settings, get_settings, goal_label, resolve_goal_rig
 from hawkeye.sky_motion import SkyMotionDetector, is_significant_motion
-from hawkeye.stereo_calibrate import make_proj_matrix
+from hawkeye.lens_calib import load_lens_calib, undistort_pair
+from hawkeye.stereo_calibrate import make_proj_for_side
 
-KALMAN_SEARCH_RADIUS = 120.0
-KALMAN_MAX_MISSES = 8
+KALMAN_SEARCH_RADIUS = 160.0
+KALMAN_MAX_MISSES = 12
 
 
 @dataclass
@@ -72,6 +73,9 @@ class CamTrackState:
     misses: int = 0
     track_id: int | None = None
     source: str = ""
+    last_wh: tuple[float, float] | None = None
+    last_conf: float = 0.25
+    _pred: tuple[float, float] | None = None
 
     def reset(self) -> None:
         self.kalman.reset()
@@ -79,6 +83,9 @@ class CamTrackState:
         self.misses = 0
         self.track_id = None
         self.source = ""
+        self.last_wh = None
+        self.last_conf = 0.25
+        self._pred = None
 
     def begin_frame(self, time_s: float) -> tuple[tuple[float, float] | None, float]:
         if self.flight.can_predict():
@@ -87,13 +94,31 @@ class CamTrackState:
             except (np.linalg.LinAlgError, ValueError):
                 prediction = None
             if prediction is not None:
+                self._pred = prediction
                 return prediction, self.flight.search_radius(
                     base_radius=KALMAN_SEARCH_RADIUS
                 )
         if not self.kalman.initialized:
+            self._pred = None
             return None, KALMAN_SEARCH_RADIUS
         prediction = self.kalman.predict()
+        self._pred = prediction
         return prediction, self.kalman.search_radius(base_radius=KALMAN_SEARCH_RADIUS)
+
+    def _coast_det(self):
+        """Keep the yellow box on the predicted path through brief misses."""
+        if self.last_wh is None:
+            return None
+        pred = self._pred if self._pred is not None else self.kalman.position
+        if pred is None:
+            return None
+        cx, cy = float(pred[0]), float(pred[1])
+        w, h = self.last_wh
+        xyxy = np.array(
+            [cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h],
+            dtype=np.float64,
+        )
+        return cx, cy, float(self.last_conf), xyxy
 
     def accept(self, pick, time_s: float, fps: float):
         if pick is None:
@@ -101,17 +126,25 @@ class CamTrackState:
             self.source = ""
             if self.misses > KALMAN_MAX_MISSES:
                 self.reset()
-            return None
+                return None
+            return self._coast_det()
 
         cx, cy = float(pick.cx), float(pick.cy)
-        ok, _reason = self.flight.gate(time_s, cx, cy, max(fps, 1.0))
+        # Relaxed gate first — strict arc rejects valid jitter and kills the box.
+        ok, _reason = self.flight.gate_relaxed(time_s, cx, cy, max(fps, 1.0))
         if not ok:
             self.misses += 1
             if self.misses > KALMAN_MAX_MISSES:
                 self.reset()
-            return None
+                return None
+            return self._coast_det()
 
         self.kalman.update(cx, cy)
+        self.last_wh = (
+            max(4.0, float(pick.x2 - pick.x1)),
+            max(4.0, float(pick.y2 - pick.y1)),
+        )
+        self.last_conf = float(pick.conf)
         if self.flight.point_count > 0:
             last_t = self.flight._points[-1][0]
             if abs(time_s - last_t) <= 1e-6:
@@ -762,8 +795,10 @@ def main() -> int:
         raw_wh_l = (probe_l.shape[1], probe_l.shape[0])
         raw_wh_r = (probe_r.shape[1], probe_r.shape[0])
 
+        lens = load_lens_calib()
         view_l = plane.orient_frame(probe_l, rotate_deg, flip_ud)
         view_r = plane.orient_frame(probe_r, rotate_deg, flip_ud)
+        view_l, view_r = undistort_pair(view_l, view_r, lens)
         frame_l, frame_r = probe_l, probe_r
         img_w, img_h = view_l.shape[1], view_l.shape[0]
         img_w_r, img_h_r = view_r.shape[1], view_r.shape[0]
@@ -774,10 +809,13 @@ def main() -> int:
         else:
             focal_px, focal_src = cfg.get_focal_px(img_w)
             focal_r, _ = cfg.get_focal_px(img_w_r)
+            if lens.left is not None or lens.right is not None:
+                focal_src = f"lens_calib ({lens.summary()})"
 
         data = plane.load_plane()
         plane_loaded = data is not None
         cfg.print_summary(focal_px, focal_src, behind_m=behind)
+        print(f"  Lens       {lens.summary()}")
         print_mode_banner(
             "VIDEO" if want_video else "LOCAL LIVE",
             goal_txt,
@@ -809,14 +847,14 @@ def main() -> int:
 
         def build_projs():
             return (
-                make_proj_matrix(pos_l, h_left, v_angle, focal_px, img_w, img_h),
-                make_proj_matrix(pos_r, h_right, v_angle, focal_r, img_w_r, img_h_r),
+                make_proj_for_side("left", pos_l, h_left, v_angle, focal_px, img_w, img_h),
+                make_proj_for_side("right", pos_r, h_right, v_angle, focal_r, img_w_r, img_h_r),
             )
 
         def build_overlay_projs():
             return (
-                make_proj_matrix(pos_ol, h_left, v_angle, focal_px, img_w, img_h),
-                make_proj_matrix(pos_or, h_right, v_angle, focal_r, img_w_r, img_h_r),
+                make_proj_for_side("left", pos_ol, h_left, v_angle, focal_px, img_w, img_h),
+                make_proj_for_side("right", pos_or, h_right, v_angle, focal_r, img_w_r, img_h_r),
             )
 
         # Cache projection + plane overlays (rebuilding the grid every frame was expensive)
@@ -1144,8 +1182,14 @@ def main() -> int:
                 ring_call = last_event.call.value
                 view_l, view_r = frame_l, frame_r
             elif mode != Mode.RESULT:
-                ok_l, next_l = plane.read_cam(cap_l)
-                ok_r, next_r = plane.read_cam(cap_r)
+                if want_video:
+                    ok_l, next_l = plane.read_cam(cap_l)
+                    ok_r, next_r = plane.read_cam(cap_r)
+                else:
+                    # Best-effort L/R time sync (refresh older cam once).
+                    ok_l, next_l, ok_r, next_r, _skew, _paired = plane.read_synced_pair(
+                        cap_l, cap_r,
+                    )
                 if want_video and (not ok_l or next_l is None or not ok_r or next_r is None):
                     plane.seek_videos(cap_l, cap_r, 0, video_n)
                     ok_l, next_l = plane.read_cam(cap_l)
@@ -1166,13 +1210,20 @@ def main() -> int:
                 raw_wh_r = (frame_r.shape[1], frame_r.shape[0])
                 view_l = plane.orient_frame(frame_l, rotate_deg, flip_ud)
                 view_r = plane.orient_frame(frame_r, rotate_deg, flip_ud)
+                view_l, view_r = undistort_pair(view_l, view_r, lens)
             elif view_l is None or view_r is None:
                 # RESULT with no frozen frame yet — grab one
-                ok_l, next_l = plane.read_cam(cap_l)
-                ok_r, next_r = plane.read_cam(cap_r)
+                if want_video:
+                    ok_l, next_l = plane.read_cam(cap_l)
+                    ok_r, next_r = plane.read_cam(cap_r)
+                else:
+                    ok_l, next_l, ok_r, next_r, _skew, _paired = plane.read_synced_pair(
+                        cap_l, cap_r,
+                    )
                 if ok_l and next_l is not None and ok_r and next_r is not None:
                     view_l = plane.orient_frame(next_l, rotate_deg, flip_ud)
                     view_r = plane.orient_frame(next_r, rotate_deg, flip_ud)
+                    view_l, view_r = undistort_pair(view_l, view_r, lens)
 
             if view_l is None or view_r is None:
                 time.sleep(0.02)
@@ -1389,8 +1440,12 @@ def main() -> int:
                             bhr = record.frames_r[0].shape[0]
                             fx_l, _ = cfg.get_focal_px(bw)
                             fx_r, _ = cfg.get_focal_px(br)
-                            Pb1 = make_proj_matrix(pos_l, h_left, v_angle, fx_l, bw, bh)
-                            Pb2 = make_proj_matrix(pos_r, h_right, v_angle, fx_r, br, bhr)
+                            Pb1 = make_proj_for_side(
+                                "left", pos_l, h_left, v_angle, fx_l, bw, bh,
+                            )
+                            Pb2 = make_proj_for_side(
+                                "right", pos_r, h_right, v_angle, fx_r, br, bhr,
+                            )
                             ok = worker.submit(
                                 record.dets, record.frames_l, record.frames_r,
                                 Pb1, Pb2, pos_l, pos_r, baseline, fps_ema,
