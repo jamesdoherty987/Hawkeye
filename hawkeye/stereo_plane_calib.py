@@ -1889,6 +1889,25 @@ class ClickState:
         # Allow perspective lean (one cam often shows a wider gap than the other)
         return max(sep[0], sep[1]) < 100.0 and min(sep[0], sep[1]) < 60.0
 
+    def stereo_width_unusable(self, stereo_span_m: float) -> bool:
+        """
+        True when triangulation collapsed but the clicks still look like two
+        uprights (wide image gap, or classic stacked near-at-top view).
+
+        Real goals are often wonky: near post enters from the side, cams not
+        level — stereo X span → ~0 even with correct marks. Align should lock
+        overlays and keep config mouth width instead of failing.
+        """
+        if stereo_span_m >= 0.15:
+            return False
+        if self.looks_like_stacked_posts():
+            return True
+        sep = self.far_near_image_sep_px()
+        if sep is None:
+            return False
+        # Clear far↔near separation in the image ⇒ two posts were marked
+        return max(float(sep[0]), float(sep[1])) >= 40.0
+
     def add(self, side: str, xy: tuple[int, int]) -> int:
         bucket = {
             ("far", "L"): self.far_l,
@@ -2423,9 +2442,9 @@ def estimate_posts_from_clicks(
             if sep is not None
             else "n/a"
         )
-        # Looking up the mouth: correct clicks still collapse in stereo.
-        # Lock with config goal width (stacked_view) instead of failing.
-        if clicks.looks_like_stacked_posts():
+        # Looking up / side-entry near post: correct clicks still collapse in
+        # stereo. Lock with config goal width (stacked_view) instead of failing.
+        if clicks.stereo_width_unusable(span):
             return None, (
                 f"stacked_view stereo X span {span:.3f}m (image gap {sep_txt}) "
                 f"[far X={x_far:+.3f} near X={x_near:+.3f}]"

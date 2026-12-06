@@ -211,10 +211,10 @@ def lock_align_geometry(
     Both-post Align → measured baseline + overlay snaps.
 
     Returns (new_baseline, snap_l, snap_r, note) on success.
-    Looking up the goal, far/near often share one image column (near = tiny
-    mark at the top) — stereo width is then unusable; we lock overlays to the
-    clicks and keep the config goal width (note starts with "stacked_view").
-    Other stereo failures still return (None, …, error).
+    Looking up the goal / side-entry near post: stereo mouth width is often
+    unusable; we lock overlays to the clicks and keep the config goal width
+    (note starts with "stacked_view"). Other stereo failures still return
+    (None, …, error).
     """
     if not clicks.both_posts_ready():
         return None, snap_l, snap_r, "Need far+near bar/sky marks on both cameras (8 clicks)"
@@ -222,12 +222,17 @@ def lock_align_geometry(
     est, note = plane.estimate_posts_from_clicks(clicks, P1, P2)
     used_config_width = False
     if est is None:
-        if note.startswith("stacked_view") or clicks.looks_like_stacked_posts():
+        if (
+            note.startswith("stacked_view")
+            or clicks.looks_like_stacked_posts()
+            or clicks.stereo_width_unusable(0.0)
+        ):
             new_baseline = float(_baseline)
             used_config_width = True
             note = (
                 f"stacked_view — config width {new_baseline:.3f}m "
-                f"(near is a tiny top mark; stereo can't measure mouth width) "
+                f"(wonky/side near post or stacked view; "
+                f"stereo can't measure mouth width) "
                 f"[{note}]"
             )
             print(f"  Plane lock stacked view — {note}")
