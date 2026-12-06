@@ -117,7 +117,8 @@ STALE_DET_FRAMES = 18         # drop held boxes if YOLO hasn't run this long
 YOLO_DEVICE = "auto"          # laptop: cuda/mps; Pi/edge: falls back to cpu
 
 # Dual UVC cams (e.g. Arducam OV9281) need MJPEG at modest res or V4L2 times out.
-DEFAULT_CAM_W, DEFAULT_CAM_H = 640, 480
+# Native OV9281 / B0332 mode — full lens FOV (VGA 640×480 is a center crop).
+DEFAULT_CAM_W, DEFAULT_CAM_H = 1280, 800
 DEFAULT_CAM_FPS = 30.0
 COL_GRID = (80, 200, 80)
 COL_POST = (0, 255, 255)
@@ -417,12 +418,14 @@ def open_camera_pair(
     height: int | None = None,
     fps: float = 0.0,
 ) -> tuple[cv2.VideoCapture, cv2.VideoCapture]:
-    """Open both cameras at MJPG 640×480."""
+    """Open both cameras at MJPG DEFAULT_CAM (full FOV 1280×800 unless overridden)."""
     _ = fps  # keep signature; don't force FPS on dual USB
-    print(f"  Opening L={left!r} R={right!r} (MJPG {DEFAULT_CAM_W if width is None else width}×{DEFAULT_CAM_H if height is None else height})...")
+    w = DEFAULT_CAM_W if width is None else int(width)
+    h = DEFAULT_CAM_H if height is None else int(height)
+    print(f"  Opening L={left!r} R={right!r} (MJPG {w}×{h})...")
     return (
-        open_one_camera(left, width=width, height=height),
-        open_one_camera(right, width=width, height=height),
+        open_one_camera(left, width=w, height=h),
+        open_one_camera(right, width=w, height=h),
     )
 
 

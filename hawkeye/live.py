@@ -620,8 +620,11 @@ def main() -> int:
     motion_cool_until = 0.0  # ignore motion after false CHECK
     yolo_stride_i = 0
     last_yolo_dets: tuple = (None, None)
-    raw_wh_l = (640, 480)
-    raw_wh_r = (640, 480)
+    raw_wh_l = (
+        int(getattr(settings, "capture_width", plane.DEFAULT_CAM_W)),
+        int(getattr(settings, "capture_height", plane.DEFAULT_CAM_H)),
+    )
+    raw_wh_r = raw_wh_l
     fps_ema = 0.0
     last_t = time.time()
     frame_i = 0
@@ -733,11 +736,13 @@ def main() -> int:
             # File playback: skip camera AE (no UVC exposure controls)
             ae_enabled = False
         else:
-            print(f"\nOpening left camera ({cam_left})...")
-            cap_l = plane.open_camera(cam_left)
+            cap_w = max(160, int(getattr(settings, "capture_width", plane.DEFAULT_CAM_W)))
+            cap_h = max(120, int(getattr(settings, "capture_height", plane.DEFAULT_CAM_H)))
+            print(f"\nOpening left camera ({cam_left}) at {cap_w}×{cap_h}...")
+            cap_l = plane.open_camera(cam_left, width=cap_w, height=cap_h)
             time.sleep(0.4)
-            print(f"Opening right camera ({cam_right})...")
-            cap_r = plane.open_camera(cam_right)
+            print(f"Opening right camera ({cam_right}) at {cap_w}×{cap_h}...")
+            cap_r = plane.open_camera(cam_right, width=cap_w, height=cap_h)
             plane.save_cameras(cam_left, cam_right)
 
             if ae_enabled:

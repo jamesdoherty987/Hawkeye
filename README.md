@@ -49,7 +49,8 @@ The Windows share is an optional fallback (and handy for syncing code).
 | Share fallback | `C:\HawkeyeShare\pi_events` ↔ `/mnt/share/pi_events` |
 
 Set Pi IP in `hawkeye.toml`: `preview_host = "192.168.137.147"`.  
-**Cams:** usually **`--left 0 --right 2`** (odd nodes are often metadata).
+**Cams:** usually **`--left 0 --right 2`** (odd nodes are often metadata).  
+**Capture:** `1280×800` full FOV (`[lens] capture_width/height` in toml). VGA `640×480` is a center crop — only use it if USB stalls. Re-Align after changing size.
 
 #### Every session — Pi (SSH)
 

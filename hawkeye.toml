@@ -47,6 +47,10 @@ datasheet_hfov_deg = 70.0
 datasheet_vfov_deg = 47.3
 datasheet_width = 1280
 datasheet_height = 800
+# UVC open size. 1280×800 = full ~70° HFOV. 640×480 is a center crop (~39°).
+# If dual-USB stalls on the Pi, temporarily set 640 / 480 and restart edge.
+capture_width = 1280
+capture_height = 800
 # Optional: once-per-rig checkerboard file (python -m hawkeye.lens_calib)
 # calib_path = "exports/stereo/lens_calib.json"
 

@@ -30,7 +30,7 @@ import cv2
 FULL_W, FULL_H = 1280, 800
 HFOV_FULL = 70.0
 VFOV_FULL = 47.3
-# What Hawkeye opens today
+# Previous Hawkeye default (center crop) — compare against full sensor
 APP_W, APP_H = 640, 480
 
 

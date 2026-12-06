@@ -139,8 +139,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.config:
         settings = get_settings(Path(args.config), reload=True)
-    else:
-        apply_settings(settings)
+    apply_settings(settings)
 
     if args.list:
         # USB cams only (never Pi ISP/codec nodes — those hang OpenCV)
@@ -229,8 +228,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
+    cap_w = max(160, int(getattr(settings, "capture_width", plane.DEFAULT_CAM_W)))
+    cap_h = max(120, int(getattr(settings, "capture_height", plane.DEFAULT_CAM_H)))
     try:
-        cap_l, cap_r = plane.open_camera_pair(cam_l, cam_r)
+        cap_l, cap_r = plane.open_camera_pair(
+            cam_l, cam_r, width=cap_w, height=cap_h,
+        )
     except RuntimeError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         print(
@@ -322,7 +325,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"\n  Hawkeye Pi capture\n"
-        f"  Cams     L={cam_l}  R={cam_r}  rotate={rotate_deg}\n"
+        f"  Cams     L={cam_l}  R={cam_r}  rotate={rotate_deg}  "
+        f"capture={cap_w}×{cap_h}\n"
         f"  LIVE     TCP {stream.advertised_ip}:{stream.port}  "
         f"target {preview_fps:.0f} fps + arm/disarm (HKCT)\n"
         f"  Clips    TCP → laptop :{clip_port} first"
@@ -429,6 +433,13 @@ def main(argv: list[str] | None = None) -> int:
     reopen_every_s = 3.0
     stale_logged_l = False
     stale_logged_r = False
+    # Raw UVC size before sideways rotate (H, W, C)
+    raw_black_shape = (cap_h, cap_w, 3)
+
+    def _black_raw(like: np.ndarray | None = None) -> np.ndarray:
+        if like is not None:
+            return np.zeros_like(like)
+        return np.zeros(raw_black_shape, dtype=np.uint8)
 
     def _try_reopen(side: str) -> bool:
         nonlocal last_reopen_l_t, last_reopen_r_t, stale_logged_l, stale_logged_r
@@ -451,7 +462,7 @@ def main(argv: list[str] | None = None) -> int:
             # unblocks a hung cap.read() on the reader thread.
             reader.drop_capture()
             time.sleep(0.35)
-            new_cap = plane.open_one_camera(spec)
+            new_cap = plane.open_one_camera(spec, width=cap_w, height=cap_h)
             try:
                 prefer_camera_auto_exposure(new_cap)
             except Exception:
@@ -496,9 +507,9 @@ def main(argv: list[str] | None = None) -> int:
             # Warmup: missing first frames is normal — only reopen after is_stale().
             if (not ok_l or raw_l is None) and reader_l.is_stale():
                 if ok_r and raw_r is not None:
-                    raw_l = np.zeros_like(raw_r)
+                    raw_l = _black_raw(raw_r)
                 elif raw_l is None:
-                    raw_l = np.zeros((480, 640, 3), dtype=np.uint8)
+                    raw_l = _black_raw()
                 if not stale_logged_l:
                     print(
                         f"  ! LEFT feed stale ({reader_l.stats()}) — "
@@ -510,17 +521,12 @@ def main(argv: list[str] | None = None) -> int:
             elif not ok_l or raw_l is None:
                 # Still warming up — hold last/black without reopen spam
                 if raw_l is None:
-                    raw_l = (
-                        np.zeros_like(raw_r) if raw_r is not None
-                        else np.zeros((480, 640, 3), dtype=np.uint8)
-                    )
+                    raw_l = _black_raw(raw_r)
             if (not ok_r or raw_r is None) and reader_r.is_stale():
                 if ok_l and raw_l is not None and raw_l.mean() > 1:
-                    raw_r = np.zeros_like(raw_l)
+                    raw_r = _black_raw(raw_l)
                 elif raw_r is None:
-                    raw_r = np.zeros_like(raw_l) if raw_l is not None else np.zeros(
-                        (480, 640, 3), dtype=np.uint8,
-                    )
+                    raw_r = _black_raw(raw_l)
                 if not stale_logged_r:
                     print(
                         f"  ! RIGHT feed stale ({reader_r.stats()}) — "
@@ -531,10 +537,7 @@ def main(argv: list[str] | None = None) -> int:
                 _try_reopen("R")
             elif not ok_r or raw_r is None:
                 if raw_r is None:
-                    raw_r = (
-                        np.zeros_like(raw_l) if raw_l is not None
-                        else np.zeros((480, 640, 3), dtype=np.uint8)
-                    )
+                    raw_r = _black_raw(raw_l)
 
             now = time.time()
             dt = max(1e-3, now - t_prev)

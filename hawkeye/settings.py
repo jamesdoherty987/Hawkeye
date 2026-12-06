@@ -41,6 +41,9 @@ class AppSettings:
     datasheet_vfov_deg: float = 47.3
     datasheet_width: int = 1280
     datasheet_height: int = 800
+    # UVC open size (OV9281: 1280×800 = full FOV; 640×480 ≈ center crop)
+    capture_width: int = 1280
+    capture_height: int = 800
 
     # pipeline
     process_every: int = 1
@@ -144,6 +147,8 @@ def load_settings(path: Path | None = None) -> AppSettings:
     s.datasheet_vfov_deg = _g(lens, "datasheet_vfov_deg", s.datasheet_vfov_deg)
     s.datasheet_width = _g(lens, "datasheet_width", s.datasheet_width)
     s.datasheet_height = _g(lens, "datasheet_height", s.datasheet_height)
+    s.capture_width = max(160, int(_g(lens, "capture_width", s.capture_width)))
+    s.capture_height = max(120, int(_g(lens, "capture_height", s.capture_height)))
 
     pipe = data.get("pipeline", {})
     s.process_every = max(1, min(4, _g(pipe, "process_every", s.process_every)))
@@ -244,6 +249,8 @@ def apply_settings(s: AppSettings) -> None:
     cfg.DATASHEET_VFOV_DEG = float(s.datasheet_vfov_deg)
     cfg.DATASHEET_WIDTH = int(s.datasheet_width)
     cfg.DATASHEET_HEIGHT = int(s.datasheet_height)
+    plane.DEFAULT_CAM_W = max(160, int(s.capture_width))
+    plane.DEFAULT_CAM_H = max(120, int(s.capture_height))
     cfg.HFOV_DEG = cfg.DATASHEET_VFOV_DEG if cfg.CAMERAS_SIDEWAYS else cfg.DATASHEET_HFOV_DEG
     cfg.VFOV_DEG = cfg.DATASHEET_HFOV_DEG if cfg.CAMERAS_SIDEWAYS else cfg.DATASHEET_VFOV_DEG
     cfg.NATIVE_WIDTH = cfg.DATASHEET_HEIGHT if cfg.CAMERAS_SIDEWAYS else cfg.DATASHEET_WIDTH
