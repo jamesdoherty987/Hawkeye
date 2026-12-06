@@ -189,10 +189,11 @@ class CtrlProtocolError(Exception):
 
 def _try_read_ctrl(sock: socket.socket) -> dict | None:
     """
-    Non-blocking read of one HKCT message.
+    Non-blocking poll for one HKCT message.
 
-    Returns None if no data waiting. Raises CtrlProtocolError if framing is bad
-    (partial/corrupt) so the server can close instead of desyncing forever.
+    Returns None if no data waiting. Raises CtrlProtocolError only for a real
+    peer close or corrupt framing — not for a short timeout mid-header (that
+    used to false-drop LIVE right after arm/disarm).
     """
     try:
         ready, _, _ = select.select([sock], [], [], 0.0)
@@ -200,19 +201,39 @@ def _try_read_ctrl(sock: socket.socket) -> dict | None:
         return None
     if not ready:
         return None
-    hdr = _recv_exact(sock, CTRL_HEADER.size)
-    if hdr is None:
-        raise CtrlProtocolError("ctrl header closed/timeout")
-    magic, ver, _res, jlen = CTRL_HEADER.unpack(hdr)
-    if magic != CTRL_MAGIC or ver != CTRL_VERSION or jlen > 8_000:
-        raise CtrlProtocolError("bad ctrl header")
-    body = _recv_exact(sock, jlen)
-    if body is None:
-        raise CtrlProtocolError("ctrl body closed/timeout")
+
+    # Peek: empty = peer closed; otherwise data is coming (may be partial).
     try:
-        return json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise CtrlProtocolError("bad ctrl json") from exc
+        peek = sock.recv(1, socket.MSG_PEEK)
+    except BlockingIOError:
+        return None
+    except OSError:
+        raise CtrlProtocolError("ctrl peek failed") from None
+    if not peek:
+        raise CtrlProtocolError("peer closed")
+
+    # Once the first byte is present, wait long enough for a full tiny HKCT.
+    old_timeout = sock.gettimeout()
+    try:
+        sock.settimeout(1.5)
+        hdr = _recv_exact(sock, CTRL_HEADER.size)
+        if hdr is None:
+            raise CtrlProtocolError("ctrl header closed")
+        magic, ver, _res, jlen = CTRL_HEADER.unpack(hdr)
+        if magic != CTRL_MAGIC or ver != CTRL_VERSION or jlen > 8_000:
+            raise CtrlProtocolError("bad ctrl header")
+        body = _recv_exact(sock, jlen)
+        if body is None:
+            raise CtrlProtocolError("ctrl body closed")
+        try:
+            return json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CtrlProtocolError("bad ctrl json") from exc
+    finally:
+        try:
+            sock.settimeout(old_timeout)
+        except OSError:
+            pass
 
 
 class PreviewServer:
