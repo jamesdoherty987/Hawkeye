@@ -557,15 +557,46 @@ def run_from_pi(
         enter_wait()
 
     def enter_wait() -> None:
-        nonlocal mode, phase, processing, current_pkg, last_poll_t
+        nonlocal mode, phase, processing, current_pkg, last_poll_t, process_outcome
         mode = Mode.PLAY
         phase = FromPiPhase.WAIT
         processing = False
         current_pkg = None
+        process_outcome = {
+            "id": process_id, "result": None, "error": None,
+            "done": False, "started": False,
+        }
         close_align_caps()
         close_call_window()
         last_poll_t = 0.0  # claim next queued clip on the next loop
         print("  -> LIVE watch  (waiting for next Pi clip)")
+
+    def skip_checking_shot() -> None:
+        """Dismiss CHECKING SHOT without waiting for YOLO (user Skip / Esc)."""
+        nonlocal process_id, process_outcome, queue_waiting
+        pkg_skip = current_pkg
+        process_id += 1  # ignore in-flight YOLO when it finishes
+        if pkg_skip is not None:
+            try:
+                pkg.mark_done(
+                    pkg_skip.path,
+                    call="skipped",
+                    message="skipped by user during check",
+                )
+            except OSError as exc:
+                print(f"  ! Could not mark skipped: {exc}")
+            print(f"  · Skipped check  {pkg_skip.event_id}")
+        enter_wait()
+        try:
+            queue_waiting = pkg.count_ready(
+                events_dir, min_mtime=accept_clips_after or None,
+            )
+        except OSError:
+            queue_waiting = max(0, queue_waiting)
+        if queue_waiting > 0:
+            _flash(f"Skipped — opening next ({queue_waiting} waiting)", 2.0)
+        else:
+            _flash("Skipped — back to live", 1.5)
 
     # LIVE = TCP stream from Pi. Last good frames kept if a packet blips.
     preview_cache_l: np.ndarray | None = None
@@ -648,7 +679,10 @@ def run_from_pi(
     accept_clips_after = 0.0
     live_grace_until = 0.0
     # Non-blocking YOLO job (main window stays on LIVE)
-    process_outcome: dict = {"result": None, "error": None, "done": False, "started": False}
+    process_id = 0
+    process_outcome: dict = {
+        "id": 0, "result": None, "error": None, "done": False, "started": False,
+    }
     process_t0 = 0.0
     call_window_open = False
 
@@ -815,27 +849,44 @@ def run_from_pi(
                 and not process_outcome["started"]
             ):
                 pkg_ref = current_pkg
+                process_id += 1
+                this_id = process_id
                 process_outcome = {
-                    "result": None, "error": None, "done": False, "started": True,
+                    "id": this_id,
+                    "result": None,
+                    "error": None,
+                    "done": False,
+                    "started": True,
                 }
                 process_t0 = time.time()
-                _flash("Checking the shot in the Call window - live view stays here", 4.0)
+                _flash(
+                    "Checking the shot — Skip / Esc if you don't want to wait",
+                    4.0,
+                )
                 print(
                     f"  Analyzing {pkg_ref.event_id} (YOLO) in Hawkeye Call window\n"
-                    f"     Main window stays on LIVE dual feed"
+                    f"     Main window stays on LIVE dual feed  ·  Skip / Esc to dismiss"
                 )
 
-                def _worker(pkg_local: pkg.EventPackage = pkg_ref) -> None:
+                def _worker(
+                    pkg_local: pkg.EventPackage = pkg_ref,
+                    job_id: int = this_id,
+                ) -> None:
+                    result = None
+                    error = None
                     try:
                         t0 = time.time()
-                        process_outcome["result"] = process_package(pkg_local)
+                        result = process_package(pkg_local)
                         print(
                             f"  · YOLO done in {time.time() - t0:.1f}s  "
                             f"{pkg_local.event_id}"
                         )
                     except Exception as exc:  # noqa: BLE001
-                        process_outcome["error"] = exc
-                    finally:
+                        error = exc
+                    # Drop result if user already skipped this check
+                    if process_outcome.get("id") == job_id:
+                        process_outcome["result"] = result
+                        process_outcome["error"] = error
                         process_outcome["done"] = True
 
                 threading.Thread(target=_worker, daemon=True).start()
@@ -866,7 +917,11 @@ def run_from_pi(
                         enter_result(result)
                 processing = False
                 process_outcome = {
-                    "result": None, "error": None, "done": False, "started": False,
+                    "id": process_id,
+                    "result": None,
+                    "error": None,
+                    "done": False,
+                    "started": False,
                 }
 
             # ── Always refresh LIVE dual feed for the main window ─────────────
@@ -1249,7 +1304,7 @@ def run_from_pi(
                     now,
                     lines=check_lines,
                     queue_waiting=queue_waiting,
-                    footer="Not frozen - please wait for the call",
+                    footer="Skip / Esc — don't wait  |  live cameras keep running",
                 )
                 call_l = call_combo  # single canvas shown in call window
                 call_r = None
@@ -1511,7 +1566,7 @@ def run_from_pi(
                     if queue_waiting > 0
                     else "LIVE — Call window is analyzing"
                 )
-                keys = ["Q quit"]
+                keys = ["Skip / Esc", "Q quit"]
             elif mode == Mode.RESULT:
                 eta = max(0.0, result_until - now) if result_until > now else 0.0
                 copy = _explain(last_event)
@@ -1631,6 +1686,7 @@ def run_from_pi(
                     color=call_col,
                     replay=(phase == FromPiPhase.REPLAY),
                     queue_waiting=queue_waiting,
+                    checking=(phase == FromPiPhase.PROCESS),
                 )
                 call_window_open = True
             elif call_window_open:
@@ -1717,6 +1773,14 @@ def run_from_pi(
                 o = cycle_and_save("right")
                 _flash(f"Right cam  {o.right.label()}  — saved (Pi LIVE follows ~1s)", 2.5)
                 print(f"  Cam orient  {o.label()}")
+                key = -1
+            # Skip CHECKING SHOT (Skip button / Esc / window X) — don't wait for YOLO
+            if (
+                key in (27, ord("x"), ord("X"))
+                and phase == FromPiPhase.PROCESS
+                and processing
+            ):
+                skip_checking_shot()
                 key = -1
             # Close replay/result first (Enter / Esc / Call Close / window X)
             if (

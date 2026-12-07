@@ -298,11 +298,12 @@ class CallWindow(QWidget):
         self.btn_slow = QPushButton("Slow-mo  (S)")
         self.btn_restart = QPushButton("Restart  (R)")
         self.btn_save = QPushButton("Save recording  (K)")
+        self.btn_skip = QPushButton("Skip  (Esc)")
         self.btn_close = QPushButton("Close  (Enter)")
         self.btn_replay = QPushButton("Replay  (I)")
         for b in (
             self.btn_play, self.btn_slow, self.btn_restart, self.btn_save,
-            self.btn_close, self.btn_replay,
+            self.btn_skip, self.btn_close, self.btn_replay,
         ):
             # Space must not activate focused buttons — it is play/pause
             b.setAutoDefault(False)
@@ -310,6 +311,7 @@ class CallWindow(QWidget):
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             row.addWidget(b)
         row.addStretch(1)
+        self.btn_skip.hide()
 
         layout.addWidget(self.title)
         layout.addWidget(self.detail)
@@ -320,21 +322,52 @@ class CallWindow(QWidget):
         self.btn_slow.clicked.connect(lambda: self.key_pressed.emit(ord("s")))
         self.btn_restart.clicked.connect(lambda: self.key_pressed.emit(ord("r")))
         self.btn_save.clicked.connect(lambda: self.key_pressed.emit(ord("k")))
+        self.btn_skip.clicked.connect(self._request_skip)
         self.btn_close.clicked.connect(self._request_close)
         self.btn_replay.clicked.connect(lambda: self.key_pressed.emit(ord("i")))
+        self._checking = False
 
     def _request_close(self) -> None:
         """Enter / Close button — always forward to the app loop."""
         self.key_pressed.emit(13)
 
+    def _request_skip(self) -> None:
+        """Skip analyzing / dismiss CHECKING SHOT without waiting."""
+        self.key_pressed.emit(27)
+
     def set_replay_transport_visible(self, visible: bool) -> None:
         """Show play/slow/restart/save only during instant replay."""
         for b in (self.btn_play, self.btn_slow, self.btn_restart, self.btn_save):
             b.setVisible(bool(visible))
+        # Already in replay — Restart rewinds; Replay (I) is for the call card only
+        if not self._checking:
+            self.btn_replay.setVisible(not bool(visible))
+
+    def set_checking_mode(self, checking: bool) -> None:
+        """CHECKING SHOT: Skip only — hide Close/Replay until a call exists."""
+        self._checking = bool(checking)
+        self.btn_skip.setVisible(self._checking)
+        if self._checking:
+            self.btn_close.hide()
+            self.btn_replay.hide()
+            self.set_replay_transport_visible(False)
+            self.btn_skip.setText("Skip  (Esc)")
+        else:
+            self.btn_close.show()
+            # Replay shown only when not already in transport (set by show_call)
+            self.btn_replay.show()
 
     def set_queue_next(self, waiting: int) -> None:
         """Close becomes Next when more clips are queued."""
         n = max(0, int(waiting))
+        if self._checking:
+            if n > 0:
+                self.btn_skip.setText(f"Skip  (Esc)  ·  {n} waiting")
+                self.setWindowTitle(f"Hawkeye Call  ·  checking  ·  {n} more waiting")
+            else:
+                self.btn_skip.setText("Skip  (Esc)")
+                self.setWindowTitle("Hawkeye Call  ·  checking")
+            return
         if n > 0:
             self.btn_close.setText(f"Next  (Enter)  ·  {n} waiting")
             self.setWindowTitle(f"Hawkeye Call  ·  {n} more waiting")
@@ -343,10 +376,13 @@ class CallWindow(QWidget):
             self.setWindowTitle("Hawkeye Call")
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        # Window X must close the replay in-app, not just hide the Qt window
+        # Window X: skip while checking, else close replay/result in-app
         # (otherwise the next frame's show_call() pops Call open again).
         if self.isVisible():
-            self.key_pressed.emit(13)
+            if self._checking:
+                self._request_skip()
+            else:
+                self.key_pressed.emit(13)
         event.accept()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -871,6 +907,7 @@ class HawkeyeShell:
         color: tuple[int, int, int] | None = None,
         replay: bool = False,
         queue_waiting: int = 0,
+        checking: bool = False,
     ) -> None:
         self.state.call_visible = True
         self.state.call_title = title
@@ -891,19 +928,27 @@ class HawkeyeShell:
                 css = "#f0aa50"
         qn = max(0, int(queue_waiting))
         shown_detail = detail or ""
-        if qn > 0:
+        if checking:
+            tip = "Skip if you don't want to wait"
+            if qn > 0:
+                tip = f"{tip}  ·  {qn} more waiting"
+            shown_detail = f"{shown_detail}  ·  {tip}" if shown_detail else tip
+        elif qn > 0:
             qbit = (
                 f"{qn} more clip{'s' if qn != 1 else ''} waiting — Enter for next"
             )
             shown_detail = f"{shown_detail}  ·  {qbit}" if shown_detail else qbit
         self.win.call.show_call(title, shown_detail, css)
-        self.win.call.set_replay_transport_visible(bool(replay))
+        self.win.call.set_checking_mode(bool(checking))
+        if not checking:
+            self.win.call.set_replay_transport_visible(bool(replay))
         self.win.call.set_queue_next(qn)
         self._sync()
 
     def hide_call(self) -> None:
         self.state.call_visible = False
         if self.win is not None:
+            self.win.call.set_checking_mode(False)
             self.win.call.set_replay_transport_visible(False)
             self.win.call.hide()
             self.win.raise_()
