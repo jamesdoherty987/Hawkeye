@@ -138,10 +138,8 @@ def prefer_short_shutter(cap: cv2.VideoCapture, *, label: str = "cam") -> str:
             bright,
             set_exp if set_exp is not None else 40.0,
             new_gain,
+            steps=8,
         )
-    if bright >= 0.0 and bright < SKY_DARK_MIN:
-        ae = prefer_camera_auto_exposure(cap)
-        return f"{label}: still too dark (bright≈{bright:.0f}) → {ae}"
 
     # Extra UVC knobs when exposure is already at the floor but sky is clipped
     if bright > SKY_BRIGHT_MAX:
@@ -160,6 +158,8 @@ def prefer_short_shutter(cap: cv2.VideoCapture, *, label: str = "cam") -> str:
     note = ""
     if bright > SKY_BRIGHT_MAX:
         note = " — hw floor, use software darken"
+    elif 0.0 <= bright < SKY_DARK_MIN:
+        note = " — hw dim, use software brighten"
     return (
         f"{label}: outdoor shutter ({exp_s} gain→{new_gain:.0f} "
         f"bright≈{bright:.0f}){note}"
@@ -168,7 +168,7 @@ def prefer_short_shutter(cap: cv2.VideoCapture, *, label: str = "cam") -> str:
 
 class SkySoftwareGain:
     """
-    Per-camera software darken when the sensor cannot stop down enough (sun/sky).
+    Per-camera software gain for sun (darken) or mismatched/dim cams (brighten).
 
     Cheap convertScaleAbs — safe for Pi LIVE; apply before motion / preview / REC.
     """
@@ -190,15 +190,21 @@ class SkySoftwareGain:
                 self.scale = float(
                     np.clip(0.45 * self.scale + 0.55 * want, 0.22, 1.0)
                 )
-        elif bright < SKY_DARK_MIN and self.scale < 0.98:
-            self.scale = float(np.clip(self.scale * 1.08, 0.22, 1.0))
-        elif SKY_DARK_MIN <= bright <= SKY_TARGET_BRIGHT + 15.0 and self.scale < 0.98:
+        elif bright < SKY_DARK_MIN:
+            # Hardware often won't match the other eye — boost in software
+            want = float(np.clip(SKY_TARGET_BRIGHT / max(bright, 1.0), 1.0, 3.5))
+            if old < 1.05:
+                self.scale = want
+            else:
+                self.scale = float(np.clip(0.4 * old + 0.6 * want, 1.0, 3.5))
+        elif abs(bright - SKY_TARGET_BRIGHT) < 20.0 and abs(self.scale - 1.0) > 0.05:
             # Ease back toward 1.0 once the scene is OK
-            self.scale = float(np.clip(self.scale * 1.03, 0.22, 1.0))
-        if abs(self.scale - old) < 0.02:
+            self.scale = float(np.clip(self.scale * 0.92 + 0.08, 0.22, 3.5))
+        if abs(self.scale - old) < 0.03:
             return None
+        tag = "brighten" if self.scale > 1.02 else "darken"
         return (
-            f"{self.label}: software darken ×{self.scale:.2f} "
+            f"{self.label}: software {tag} ×{self.scale:.2f} "
             f"(roi≈{bright:.0f})"
         )
 
@@ -210,10 +216,34 @@ class SkySoftwareGain:
     def apply(self, frame: np.ndarray | None) -> np.ndarray | None:
         if frame is None:
             return None
-        if self.scale >= 0.97:
+        if 0.97 <= self.scale <= 1.03:
             return frame
         # In-place-safe copy for shared buffers from the cam reader
         return cv2.convertScaleAbs(frame, alpha=float(self.scale), beta=0)
+
+
+def match_exposure_from_ref(
+    dark_cap: cv2.VideoCapture,
+    ref_cap: cv2.VideoCapture,
+    *,
+    label: str = "cam",
+) -> str | None:
+    """Copy exposure/gain from a good eye onto a dim eye (dual OV9281)."""
+    ref_exp = try_get(ref_cap, cv2.CAP_PROP_EXPOSURE, 0.0)
+    ref_gain = try_get(ref_cap, cv2.CAP_PROP_GAIN, 0.0)
+    if ref_exp <= 0 and ref_gain <= 0:
+        return None
+    force_manual_exposure_mode(dark_cap)
+    # Bias a bit brighter than the good eye so a weaker cam catches up
+    want_exp = float(ref_exp) * 1.35 if ref_exp > 1.0 else float(ref_exp)
+    want_gain = float(np.clip(ref_gain + 12.0, GAIN_MIN, GAIN_MAX))
+    try_set(dark_cap, cv2.CAP_PROP_EXPOSURE, want_exp)
+    try_set(dark_cap, cv2.CAP_PROP_GAIN, want_gain)
+    time.sleep(0.05)
+    return (
+        f"{label}: matched brighter eye "
+        f"(exp→{want_exp:g} gain→{want_gain:.0f})"
+    )
 
 
 def _darken_sky(
@@ -270,31 +300,29 @@ def _brighten_sky(
             break
         if platform.system() == "Linux":
             # Absolute-style: larger = brighter (typical UVC)
-            if cur_exp < 200.0:
-                nxt = max(cur_exp * 1.6, cur_exp + 15.0)
+            if cur_exp < 800.0:
+                nxt = max(cur_exp * 1.8, cur_exp + 25.0)
                 if try_set(cap, cv2.CAP_PROP_EXPOSURE, float(nxt)):
                     cur_exp = float(nxt)
                 else:
                     try_set(cap, cv2.CAP_PROP_EXPOSURE, min(-1.0, cur_exp + 1.0))
                     cur_exp = min(-1.0, cur_exp + 1.0)
-            elif cur_gain < GAIN_MAX - 0.5:
-                cur_gain = float(np.clip(cur_gain + 8.0, GAIN_MIN, GAIN_MAX))
+            if cur_gain < GAIN_MAX - 0.5:
+                cur_gain = float(np.clip(cur_gain + 10.0, GAIN_MIN, GAIN_MAX))
                 try_set(cap, cv2.CAP_PROP_GAIN, cur_gain)
-            else:
-                break
         else:
             if cur_exp < MAX_EXPOSURE - 0.1:
                 cur_exp = float(min(MAX_EXPOSURE, cur_exp + 1.0))
                 try_set(cap, cv2.CAP_PROP_EXPOSURE, cur_exp)
-            elif cur_gain < GAIN_MAX - 0.5:
-                cur_gain = float(np.clip(cur_gain + 8.0, GAIN_MIN, GAIN_MAX))
+            if cur_gain < GAIN_MAX - 0.5:
+                cur_gain = float(np.clip(cur_gain + 10.0, GAIN_MIN, GAIN_MAX))
                 try_set(cap, cv2.CAP_PROP_GAIN, cur_gain)
-            else:
-                break
         time.sleep(0.06)
         ok, frame = read_frame(cap, retries=3)
         if ok and frame is not None:
             cur_bright = frame_brightness(frame)
+        if cur_gain >= GAIN_MAX - 0.5 and cur_exp >= 750.0:
+            break
     return cur_bright, cur_exp, cur_gain
 
 

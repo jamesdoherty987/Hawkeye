@@ -31,6 +31,8 @@ from hawkeye.settings import apply_settings, get_settings
 from hawkeye.auto_exposure import (
     SkySoftwareGain,
     adapt_exposure_for_sky,
+    frame_brightness,
+    match_exposure_from_ref,
     prefer_short_shutter,
 )
 from hawkeye.sky_motion import SkyMotionDetector, is_significant_motion
@@ -256,16 +258,34 @@ def main(argv: list[str] | None = None) -> int:
     try:
         print(f"  {prefer_short_shutter(cap_l, label='L')}")
         print(f"  {prefer_short_shutter(cap_r, label='R')}")
-        # Seed software darken immediately if sun still clips at hw floor
-        for cap, gain in ((cap_l, sky_gain_l), (cap_r, sky_gain_r)):
-            ok_s, fr_s = cap.read()
-            if ok_s and fr_s is not None:
-                msg_s = gain.update_from_frame(fr_s)
-                if msg_s:
-                    print(f"  {msg_s}")
-                    outdoor_bright = True
-                if gain.scale < 0.95:
-                    outdoor_bright = True
+        # If one eye is fine and the other is black, copy exposure across
+        ok_l0, fr_l0 = cap_l.read()
+        ok_r0, fr_r0 = cap_r.read()
+        b_l = frame_brightness(fr_l0) if ok_l0 and fr_l0 is not None else -1.0
+        b_r = frame_brightness(fr_r0) if ok_r0 and fr_r0 is not None else -1.0
+        if b_l >= 70.0 and 0.0 <= b_r < 55.0:
+            msg = match_exposure_from_ref(cap_r, cap_l, label="R")
+            if msg:
+                print(f"  {msg}")
+            ok_r0, fr_r0 = cap_r.read()
+            b_r = frame_brightness(fr_r0) if ok_r0 and fr_r0 is not None else b_r
+        elif b_r >= 70.0 and 0.0 <= b_l < 55.0:
+            msg = match_exposure_from_ref(cap_l, cap_r, label="L")
+            if msg:
+                print(f"  {msg}")
+            ok_l0, fr_l0 = cap_l.read()
+            b_l = frame_brightness(fr_l0) if ok_l0 and fr_l0 is not None else b_l
+        # Seed software darken/brighten if hw still mismatched
+        for fr, gain in ((fr_l0, sky_gain_l), (fr_r0, sky_gain_r)):
+            if fr is None:
+                continue
+            msg_s = gain.update_from_frame(fr)
+            if msg_s:
+                print(f"  {msg_s}")
+            if gain.scale < 0.95:
+                outdoor_bright = True
+            if gain.scale > 1.05:
+                print(f"  {gain.label}: software brighten armed ×{gain.scale:.2f}")
     except Exception:
         pass
 
@@ -613,6 +633,24 @@ def main(argv: list[str] | None = None) -> int:
                         msg_r = adapt_exposure_for_sky(
                             reader_r.cap, raw_r, label="R",
                         )
+                        # Keep mismatched eyes closer (R often darker than L)
+                        try:
+                            bl = frame_brightness(raw_l) if raw_l is not None else -1.0
+                            br = frame_brightness(raw_r) if raw_r is not None else -1.0
+                            if bl >= 70.0 and 0.0 <= br < bl - 25.0:
+                                msg_m = match_exposure_from_ref(
+                                    reader_r.cap, reader_l.cap, label="R",
+                                )
+                                if msg_m:
+                                    print(f"  · {msg_m}", flush=True)
+                            elif br >= 70.0 and 0.0 <= bl < br - 25.0:
+                                msg_m = match_exposure_from_ref(
+                                    reader_l.cap, reader_r.cap, label="L",
+                                )
+                                if msg_m:
+                                    print(f"  · {msg_m}", flush=True)
+                        except Exception:
+                            pass
                         snapped = False
                         for fr, gain in ((raw_l, sky_gain_l), (raw_r, sky_gain_r)):
                             msg_s = gain.update_from_frame(fr)
