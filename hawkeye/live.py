@@ -127,7 +127,7 @@ class CamTrackState:
             self.source = ""
             if self.misses > KALMAN_MAX_MISSES:
                 self.reset()
-            return None
+                return None
             return self._coast_det()
 
         cx, cy = float(pick.cx), float(pick.cy)
@@ -137,7 +137,7 @@ class CamTrackState:
             self.misses += 1
             if self.misses > KALMAN_MAX_MISSES:
                 self.reset()
-            return None
+                return None
             return self._coast_det()
 
         self.kalman.update(cx, cy)
@@ -319,11 +319,11 @@ def run_yolo_pair(
     kw: dict = dict(
         conf=conf, imgsz=int(imgsz), verbose=False, iou=0.5, device=dev,
     )
-        if classes:
-            kw["classes"] = classes
-        results = model.predict([view_l, view_r], **kw)
-        boxes_l = results[0].boxes
-        boxes_r = results[1].boxes
+    if classes:
+        kw["classes"] = classes
+    results = model.predict([view_l, view_r], **kw)
+    boxes_l = results[0].boxes
+    boxes_r = results[1].boxes
     crop = bool(enable_crop)
     det_l = _fuse_side(
         view_l, model, boxes_l, mr_l, track_l, now, fps, conf, imgsz, True, crop,
@@ -740,16 +740,16 @@ def main() -> int:
             cap_h = max(120, int(getattr(settings, "capture_height", plane.DEFAULT_CAM_H)))
             print(f"\nOpening left camera ({cam_left}) at {cap_w}×{cap_h}...")
             cap_l = plane.open_camera(cam_left, width=cap_w, height=cap_h)
-        time.sleep(0.4)
+            time.sleep(0.4)
             print(f"Opening right camera ({cam_right}) at {cap_w}×{cap_h}...")
             cap_r = plane.open_camera(cam_right, width=cap_w, height=cap_h)
             plane.save_cameras(cam_left, cam_right)
 
-        if ae_enabled:
-            print("Starting sky auto-exposure (left)...")
-            ae_l = SoftwareAutoExposure(cap_l)
-            print("Starting sky auto-exposure (right)...")
-            ae_r = SoftwareAutoExposure(cap_r)
+            if ae_enabled:
+                print("Starting sky auto-exposure (left)...")
+                ae_l = SoftwareAutoExposure(cap_l)
+                print("Starting sky auto-exposure (right)...")
+                ae_r = SoftwareAutoExposure(cap_r)
                 # Hardware-only AE — software tone-map crushes ball contrast for YOLO.
                 ae_l.software_enabled = False
                 ae_r.software_enabled = False
@@ -774,8 +774,8 @@ def main() -> int:
             time.sleep(0.2)
 
         if want_video:
-        ok_l, probe_l = plane.read_cam(cap_l)
-        ok_r, probe_r = plane.read_cam(cap_r)
+            ok_l, probe_l = plane.read_cam(cap_l)
+            ok_r, probe_r = plane.read_cam(cap_r)
         else:
             ok_l, probe_l = cap_l.read(retries=20)
             ok_r, probe_r = cap_r.read(retries=20)
@@ -1198,8 +1198,8 @@ def main() -> int:
                 view_l, view_r = frame_l, frame_r
             elif mode != Mode.RESULT:
                 if want_video:
-                ok_l, next_l = plane.read_cam(cap_l)
-                ok_r, next_r = plane.read_cam(cap_r)
+                    ok_l, next_l = plane.read_cam(cap_l)
+                    ok_r, next_r = plane.read_cam(cap_r)
                 else:
                     # Best-effort L/R time sync (refresh older cam once).
                     ok_l, next_l, ok_r, next_r, _skew, _paired = plane.read_synced_pair(
@@ -1232,7 +1232,7 @@ def main() -> int:
                 if want_video:
                     ok_l, next_l = plane.read_cam(cap_l)
                     ok_r, next_r = plane.read_cam(cap_r)
-            else:
+                else:
                     ok_l, next_l, ok_r, next_r, _skew, _paired = plane.read_synced_pair(
                         cap_l, cap_r,
                     )
@@ -1244,7 +1244,7 @@ def main() -> int:
 
             if view_l is None or view_r is None:
                 time.sleep(0.02)
-                    continue
+                continue
 
             # Size / focal can change if rotate flips portrait; refresh cache then
             if (
@@ -1253,14 +1253,14 @@ def main() -> int:
                 or view_r.shape[1] != img_w_r
                 or view_r.shape[0] != img_h_r
             ):
-            img_w, img_h = view_l.shape[1], view_l.shape[0]
-            img_w_r, img_h_r = view_r.shape[1], view_r.shape[0]
-            if args.focal is not None:
-                focal_px = float(args.focal)
-                focal_r = focal_px * (img_w_r / img_w) if img_w else focal_px
-            else:
-                focal_px, _ = cfg.get_focal_px(img_w)
-                focal_r, _ = cfg.get_focal_px(img_w_r)
+                img_w, img_h = view_l.shape[1], view_l.shape[0]
+                img_w_r, img_h_r = view_r.shape[1], view_r.shape[0]
+                if args.focal is not None:
+                    focal_px = float(args.focal)
+                    focal_r = focal_px * (img_w_r / img_w) if img_w else focal_px
+                else:
+                    focal_px, _ = cfg.get_focal_px(img_w)
+                    focal_r, _ = cfg.get_focal_px(img_w_r)
                 invalidate_plane_cache()
 
             now = time.time()
@@ -1760,7 +1760,7 @@ def main() -> int:
                                 clicks.mode = (
                                     calib_now.post if calib_now.post in ("far", "near") else "far"
                                 )
-                        n = clicks.add(side, xy)
+                                n = clicks.add(side, xy)
                                 which = clicks.mode.upper()
                                 point = calib_now.point or ("BOTTOM" if n == 1 else "TOP")
                                 _flash(f"{side} {which} {point} marked", 1.2)
@@ -1817,7 +1817,7 @@ def main() -> int:
                     )
                     show_help = True
                     if mode not in (Mode.ALIGN, Mode.PLAY, Mode.RESULT, Mode.REPLAY):
-                    mode = Mode.HELP
+                        mode = Mode.HELP
                     print("  → HELP")
                 continue
 
@@ -1853,7 +1853,7 @@ def main() -> int:
                 elif key in (ord("a"), ord("A"), 81, 2):
                     replay_auto = False
                     step = max(1, int(round(max(fps_ema, 12.0) * 0.2)))
-                replay_idx = max(0, replay_idx - step)
+                    replay_idx = max(0, replay_idx - step)
                 elif key in (ord("d"), ord("D"), 83, 3):
                     replay_auto = False
                     step = max(1, int(round(max(fps_ema, 12.0) * 0.2)))
@@ -1890,7 +1890,7 @@ def main() -> int:
                 and last_event is not None
                 and should_open_instant_replay(last_event)
             ):
-                    mode = Mode.REPLAY
+                mode = Mode.REPLAY
                 result_until = 0.0
                 replay_idx = 0
                 replay_auto = True
