@@ -263,13 +263,13 @@ def main(argv: list[str] | None = None) -> int:
         ok_r0, fr_r0 = cap_r.read()
         b_l = frame_brightness(fr_l0) if ok_l0 and fr_l0 is not None else -1.0
         b_r = frame_brightness(fr_r0) if ok_r0 and fr_r0 is not None else -1.0
-        if b_l >= 70.0 and 0.0 <= b_r < 55.0:
+        if b_l >= 70.0 and 0.0 <= b_r < b_l - 25.0:
             msg = match_exposure_from_ref(cap_r, cap_l, label="R")
             if msg:
                 print(f"  {msg}")
             ok_r0, fr_r0 = cap_r.read()
             b_r = frame_brightness(fr_r0) if ok_r0 and fr_r0 is not None else b_r
-        elif b_r >= 70.0 and 0.0 <= b_l < 55.0:
+        elif b_r >= 70.0 and 0.0 <= b_l < b_r - 25.0:
             msg = match_exposure_from_ref(cap_l, cap_r, label="L")
             if msg:
                 print(f"  {msg}")
@@ -286,6 +286,17 @@ def main(argv: list[str] | None = None) -> int:
                 outdoor_bright = True
             if gain.scale > 1.05:
                 print(f"  {gain.label}: software brighten armed ×{gain.scale:.2f}")
+        # Relative mismatch: force software boost on the dim eye even if hw stalled
+        if b_l >= 70.0 and 0.0 <= b_r < b_l - 25.0 and sky_gain_r.scale < 1.2:
+            sky_gain_r.scale = float(
+                min(3.5, max(1.5, 95.0 / max(b_r, 1.0)))
+            )
+            print(f"  R: software brighten armed ×{sky_gain_r.scale:.2f} (vs L≈{b_l:.0f})")
+        elif b_r >= 70.0 and 0.0 <= b_l < b_r - 25.0 and sky_gain_l.scale < 1.2:
+            sky_gain_l.scale = float(
+                min(3.5, max(1.5, 95.0 / max(b_l, 1.0)))
+            )
+            print(f"  L: software brighten armed ×{sky_gain_l.scale:.2f} (vs R≈{b_r:.0f})")
     except Exception:
         pass
 

@@ -94,7 +94,8 @@ def prefer_camera_auto_exposure(cap: cv2.VideoCapture) -> str:
 # Outdoor LIVE/decide target — keep sky from clipping so the ball stays visible
 SKY_TARGET_BRIGHT = 95.0
 SKY_BRIGHT_MAX = 125.0
-SKY_DARK_MIN = 40.0
+# Was 40: R often stalled ~40–45 while L≈100, so adapt/software stopped early
+SKY_DARK_MIN = 58.0
 
 
 def prefer_short_shutter(cap: cv2.VideoCapture, *, label: str = "cam") -> str:
@@ -197,6 +198,10 @@ class SkySoftwareGain:
                 self.scale = want
             else:
                 self.scale = float(np.clip(0.4 * old + 0.6 * want, 1.0, 3.5))
+        elif bright < SKY_TARGET_BRIGHT - 20.0 and old > 1.05:
+            # Hold a mild boost while still a bit dim (avoid dropping at 58+)
+            want = float(np.clip(SKY_TARGET_BRIGHT / max(bright, 1.0), 1.0, 3.5))
+            self.scale = float(np.clip(0.7 * old + 0.3 * want, 1.0, 3.5))
         elif abs(bright - SKY_TARGET_BRIGHT) < 20.0 and abs(self.scale - 1.0) > 0.05:
             # Ease back toward 1.0 once the scene is OK
             self.scale = float(np.clip(self.scale * 0.92 + 0.08, 0.22, 3.5))
@@ -228,21 +233,37 @@ def match_exposure_from_ref(
     *,
     label: str = "cam",
 ) -> str | None:
-    """Copy exposure/gain from a good eye onto a dim eye (dual OV9281)."""
+    """
+    Boost a dim eye. Never copy a short shutter from the bright eye — when L
+    is fine at exp~90 and R is black at exp~230, copying L would make R worse.
+    """
+    dark_exp = try_get(dark_cap, cv2.CAP_PROP_EXPOSURE, 0.0)
+    dark_gain = try_get(dark_cap, cv2.CAP_PROP_GAIN, 0.0)
     ref_exp = try_get(ref_cap, cv2.CAP_PROP_EXPOSURE, 0.0)
     ref_gain = try_get(ref_cap, cv2.CAP_PROP_GAIN, 0.0)
-    if ref_exp <= 0 and ref_gain <= 0:
-        return None
     force_manual_exposure_mode(dark_cap)
-    # Bias a bit brighter than the good eye so a weaker cam catches up
-    want_exp = float(ref_exp) * 1.35 if ref_exp > 1.0 else float(ref_exp)
-    want_gain = float(np.clip(ref_gain + 12.0, GAIN_MIN, GAIN_MAX))
-    try_set(dark_cap, cv2.CAP_PROP_EXPOSURE, want_exp)
+
+    # Absolute UVC (Linux): larger exp = brighter. Only ever raise the dim eye.
+    if dark_exp > 1.0 or ref_exp > 1.0:
+        floor = max(dark_exp, 40.0)
+        want_exp = min(800.0, max(floor * 1.45, floor + 50.0))
+    else:
+        # Log-style: less-negative = brighter
+        want_exp = min(MAX_EXPOSURE, max(dark_exp + 1.0, ref_exp + 1.0, DEFAULT_EXPOSURE))
+
+    want_gain = float(
+        np.clip(max(dark_gain + 12.0, ref_gain + 16.0, 24.0), GAIN_MIN, GAIN_MAX)
+    )
+    # No-op if already at/above targets
+    if abs(want_exp - dark_exp) < 1.0 and abs(want_gain - dark_gain) < 1.0:
+        return None
+
+    try_set(dark_cap, cv2.CAP_PROP_EXPOSURE, float(want_exp))
     try_set(dark_cap, cv2.CAP_PROP_GAIN, want_gain)
     time.sleep(0.05)
     return (
-        f"{label}: matched brighter eye "
-        f"(exp→{want_exp:g} gain→{want_gain:.0f})"
+        f"{label}: boosted dim eye "
+        f"(exp {dark_exp:g}→{want_exp:g} gain {dark_gain:.0f}→{want_gain:.0f})"
     )
 
 
