@@ -169,49 +169,38 @@ def prefer_short_shutter(cap: cv2.VideoCapture, *, label: str = "cam") -> str:
 
 class SkySoftwareGain:
     """
-    Per-camera software gain for sun (darken) or mismatched/dim cams (brighten).
+    Per-camera software gain so displayed brightness ≈ shared target.
 
-    Cheap convertScaleAbs — safe for Pi LIVE; apply before motion / preview / REC.
+    Always drives bright×scale → target (not sticky boost). Pair with
+    balance_stereo_software_gains() so L and R match each other.
     """
 
     def __init__(self, *, label: str = "cam") -> None:
         self.label = label
         self.scale = 1.0
 
-    def update_from_brightness(self, bright: float) -> str | None:
-        if bright < 0:
+    def set_toward_target(
+        self, bright: float, *, target: float = SKY_TARGET_BRIGHT
+    ) -> str | None:
+        if bright < 1.0:
             return None
         old = self.scale
-        if bright > SKY_BRIGHT_MAX:
-            want = float(np.clip(SKY_TARGET_BRIGHT / max(bright, 1.0), 0.22, 1.0))
-            # First hit: snap hard so sun/sky isn't left blown for minutes
-            if old > 0.97:
-                self.scale = want
-            else:
-                self.scale = float(
-                    np.clip(0.45 * self.scale + 0.55 * want, 0.22, 1.0)
-                )
-        elif bright < SKY_DARK_MIN:
-            # Hardware often won't match the other eye — boost in software
-            want = float(np.clip(SKY_TARGET_BRIGHT / max(bright, 1.0), 1.0, 3.5))
-            if old < 1.05:
-                self.scale = want
-            else:
-                self.scale = float(np.clip(0.4 * old + 0.6 * want, 1.0, 3.5))
-        elif bright < SKY_TARGET_BRIGHT - 20.0 and old > 1.05:
-            # Hold a mild boost while still a bit dim (avoid dropping at 58+)
-            want = float(np.clip(SKY_TARGET_BRIGHT / max(bright, 1.0), 1.0, 3.5))
-            self.scale = float(np.clip(0.7 * old + 0.3 * want, 1.0, 3.5))
-        elif abs(bright - SKY_TARGET_BRIGHT) < 20.0 and abs(self.scale - 1.0) > 0.05:
-            # Ease back toward 1.0 once the scene is OK
-            self.scale = float(np.clip(self.scale * 0.92 + 0.08, 0.22, 3.5))
+        want = float(np.clip(target / bright, 0.22, 3.5))
+        # Snap hard on first correction; otherwise ease so LIVE doesn't flicker
+        if abs(old - 1.0) < 0.05 and abs(want - 1.0) > 0.12:
+            self.scale = want
+        else:
+            self.scale = float(np.clip(0.35 * old + 0.65 * want, 0.22, 3.5))
         if abs(self.scale - old) < 0.03:
             return None
         tag = "brighten" if self.scale > 1.02 else "darken"
         return (
             f"{self.label}: software {tag} ×{self.scale:.2f} "
-            f"(roi≈{bright:.0f})"
+            f"(roi≈{bright:.0f}→{bright * self.scale:.0f})"
         )
+
+    def update_from_brightness(self, bright: float) -> str | None:
+        return self.set_toward_target(bright, target=SKY_TARGET_BRIGHT)
 
     def update_from_frame(self, frame: np.ndarray | None) -> str | None:
         if frame is None or not getattr(frame, "size", 0):
@@ -227,6 +216,42 @@ class SkySoftwareGain:
         return cv2.convertScaleAbs(frame, alpha=float(self.scale), beta=0)
 
 
+def balance_stereo_software_gains(
+    gain_l: SkySoftwareGain,
+    gain_r: SkySoftwareGain,
+    bright_l: float,
+    bright_r: float,
+    *,
+    target: float | None = None,
+) -> list[str]:
+    """
+    Drive L and R to the same displayed brightness.
+
+    Sensors/lenses differ, so hardware AE alone won't match — software scale
+    equalizes both eyes to one target (shared mid / SKY_TARGET).
+    """
+    msgs: list[str] = []
+    vals = [b for b in (bright_l, bright_r) if b >= 0.0]
+    if not vals:
+        return msgs
+    if target is None:
+        # Prefer shared mid of the two raw ROIs, clamped to outdoor band
+        mid = float(sum(vals) / len(vals))
+        target = float(np.clip(mid, 70.0, SKY_TARGET_BRIGHT))
+        # If one eye is fine and the other is way off, lock to the good eye
+        if bright_l >= 70.0 and 0.0 <= bright_r < bright_l - 20.0:
+            target = float(np.clip(bright_l, 70.0, SKY_TARGET_BRIGHT))
+        elif bright_r >= 70.0 and 0.0 <= bright_l < bright_r - 20.0:
+            target = float(np.clip(bright_r, 70.0, SKY_TARGET_BRIGHT))
+    for bright, gain in ((bright_l, gain_l), (bright_r, gain_r)):
+        if bright < 0.0:
+            continue
+        msg = gain.set_toward_target(bright, target=target)
+        if msg:
+            msgs.append(msg)
+    return msgs
+
+
 def match_exposure_from_ref(
     dark_cap: cv2.VideoCapture,
     ref_cap: cv2.VideoCapture,
@@ -234,27 +259,20 @@ def match_exposure_from_ref(
     label: str = "cam",
 ) -> str | None:
     """
-    Boost a dim eye. Never copy a short shutter from the bright eye — when L
-    is fine at exp~90 and R is black at exp~230, copying L would make R worse.
+    Mild hardware nudge on a dim eye. Software balance does the real matching —
+    never copy a short shutter from the bright eye (that would darken R further).
     """
     dark_exp = try_get(dark_cap, cv2.CAP_PROP_EXPOSURE, 0.0)
     dark_gain = try_get(dark_cap, cv2.CAP_PROP_GAIN, 0.0)
-    ref_exp = try_get(ref_cap, cv2.CAP_PROP_EXPOSURE, 0.0)
-    ref_gain = try_get(ref_cap, cv2.CAP_PROP_GAIN, 0.0)
     force_manual_exposure_mode(dark_cap)
 
-    # Absolute UVC (Linux): larger exp = brighter. Only ever raise the dim eye.
-    if dark_exp > 1.0 or ref_exp > 1.0:
-        floor = max(dark_exp, 40.0)
-        want_exp = min(800.0, max(floor * 1.45, floor + 50.0))
+    # Absolute UVC (Linux): larger exp = brighter. Small step only.
+    if dark_exp > 1.0:
+        want_exp = min(800.0, dark_exp * 1.2 + 20.0)
     else:
-        # Log-style: less-negative = brighter
-        want_exp = min(MAX_EXPOSURE, max(dark_exp + 1.0, ref_exp + 1.0, DEFAULT_EXPOSURE))
+        want_exp = min(MAX_EXPOSURE, dark_exp + 1.0)
 
-    want_gain = float(
-        np.clip(max(dark_gain + 12.0, ref_gain + 16.0, 24.0), GAIN_MIN, GAIN_MAX)
-    )
-    # No-op if already at/above targets
+    want_gain = float(np.clip(dark_gain + 6.0, GAIN_MIN, GAIN_MAX))
     if abs(want_exp - dark_exp) < 1.0 and abs(want_gain - dark_gain) < 1.0:
         return None
 
@@ -262,7 +280,7 @@ def match_exposure_from_ref(
     try_set(dark_cap, cv2.CAP_PROP_GAIN, want_gain)
     time.sleep(0.05)
     return (
-        f"{label}: boosted dim eye "
+        f"{label}: hw nudge dim eye "
         f"(exp {dark_exp:g}→{want_exp:g} gain {dark_gain:.0f}→{want_gain:.0f})"
     )
 

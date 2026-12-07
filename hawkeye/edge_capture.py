@@ -31,6 +31,7 @@ from hawkeye.settings import apply_settings, get_settings
 from hawkeye.auto_exposure import (
     SkySoftwareGain,
     adapt_exposure_for_sky,
+    balance_stereo_software_gains,
     frame_brightness,
     match_exposure_from_ref,
     prefer_short_shutter,
@@ -258,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         print(f"  {prefer_short_shutter(cap_l, label='L')}")
         print(f"  {prefer_short_shutter(cap_r, label='R')}")
-        # If one eye is fine and the other is black, copy exposure across
+        # Mild hw nudge if one eye is still much darker (sensors differ)
         ok_l0, fr_l0 = cap_l.read()
         ok_r0, fr_r0 = cap_r.read()
         b_l = frame_brightness(fr_l0) if ok_l0 and fr_l0 is not None else -1.0
@@ -275,28 +276,13 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  {msg}")
             ok_l0, fr_l0 = cap_l.read()
             b_l = frame_brightness(fr_l0) if ok_l0 and fr_l0 is not None else b_l
-        # Seed software darken/brighten if hw still mismatched
-        for fr, gain in ((fr_l0, sky_gain_l), (fr_r0, sky_gain_r)):
-            if fr is None:
-                continue
-            msg_s = gain.update_from_frame(fr)
-            if msg_s:
-                print(f"  {msg_s}")
-            if gain.scale < 0.95:
-                outdoor_bright = True
-            if gain.scale > 1.05:
-                print(f"  {gain.label}: software brighten armed ×{gain.scale:.2f}")
-        # Relative mismatch: force software boost on the dim eye even if hw stalled
-        if b_l >= 70.0 and 0.0 <= b_r < b_l - 25.0 and sky_gain_r.scale < 1.2:
-            sky_gain_r.scale = float(
-                min(3.5, max(1.5, 95.0 / max(b_r, 1.0)))
-            )
-            print(f"  R: software brighten armed ×{sky_gain_r.scale:.2f} (vs L≈{b_l:.0f})")
-        elif b_r >= 70.0 and 0.0 <= b_l < b_r - 25.0 and sky_gain_l.scale < 1.2:
-            sky_gain_l.scale = float(
-                min(3.5, max(1.5, 95.0 / max(b_l, 1.0)))
-            )
-            print(f"  L: software brighten armed ×{sky_gain_l.scale:.2f} (vs R≈{b_r:.0f})")
+        # Same displayed target on both eyes (sensors/lenses won't match in hw)
+        for msg_s in balance_stereo_software_gains(
+            sky_gain_l, sky_gain_r, b_l, b_r,
+        ):
+            print(f"  {msg_s}")
+        if sky_gain_l.scale < 0.95 or sky_gain_r.scale < 0.95:
+            outdoor_bright = True
     except Exception:
         pass
 
@@ -644,10 +630,10 @@ def main(argv: list[str] | None = None) -> int:
                         msg_r = adapt_exposure_for_sky(
                             reader_r.cap, raw_r, label="R",
                         )
-                        # Keep mismatched eyes closer (R often darker than L)
+                        bl = frame_brightness(raw_l) if raw_l is not None else -1.0
+                        br = frame_brightness(raw_r) if raw_r is not None else -1.0
+                        # Mild hw nudge only — software balance equalizes display
                         try:
-                            bl = frame_brightness(raw_l) if raw_l is not None else -1.0
-                            br = frame_brightness(raw_r) if raw_r is not None else -1.0
                             if bl >= 70.0 and 0.0 <= br < bl - 25.0:
                                 msg_m = match_exposure_from_ref(
                                     reader_r.cap, reader_l.cap, label="R",
@@ -662,15 +648,14 @@ def main(argv: list[str] | None = None) -> int:
                                     print(f"  · {msg_m}", flush=True)
                         except Exception:
                             pass
-                        snapped = False
-                        for fr, gain in ((raw_l, sky_gain_l), (raw_r, sky_gain_r)):
-                            msg_s = gain.update_from_frame(fr)
-                            if msg_s:
-                                print(f"  · {msg_s}", flush=True)
-                                snapped = True
-                        if snapped:
+                        bal = balance_stereo_software_gains(
+                            sky_gain_l, sky_gain_r, bl, br,
+                        )
+                        if bal:
                             motion_l.reset()
                             motion_r.reset()
+                            for msg_s in bal:
+                                print(f"  · {msg_s}", flush=True)
                         if msg_l:
                             print(f"  · {msg_l}", flush=True)
                         if msg_r:
