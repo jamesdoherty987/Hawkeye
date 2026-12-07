@@ -105,6 +105,9 @@ class EventResult:
     n_stereo: int = 0
     frames_l: list[np.ndarray] = field(default_factory=list)
     frames_r: list[np.ndarray] = field(default_factory=list)
+    # Pre-plane-bake copies for Save (K) — no posts/plane burned in
+    frames_l_clean: list[np.ndarray] = field(default_factory=list)
+    frames_r_clean: list[np.ndarray] = field(default_factory=list)
     dets: list[FrameDet] = field(default_factory=list)
     saved_path: str | None = None
     message: str = ""
@@ -577,7 +580,8 @@ def save_kept_recording(
     Keep a replay clip on disk for later (operator Save / K).
 
     Writes exports/stereo/saved/event_<stamp>_<call>/ with left.mp4, right.mp4,
-    side_by_side.mp4, and meta.json. Uses current frames (plane baked if already).
+    side_by_side.mp4 (plane/posts if already baked for replay), matching
+    *_clean.mp4 when pre-bake frames were kept, and meta.json.
     """
     if not result.frames_l or not result.frames_r:
         return None
@@ -595,24 +599,45 @@ def save_kept_recording(
     clip_fps = float(fps or getattr(result, "clip_fps", 0) or 15.0)
     clip_fps = float(np.clip(clip_fps, 8.0, 60.0))
 
+    def _side_by_side(
+        frames_l: list[np.ndarray], frames_r: list[np.ndarray],
+    ) -> list[np.ndarray]:
+        h = max(frames_l[0].shape[0], frames_r[0].shape[0])
+
+        def fit(img: np.ndarray) -> np.ndarray:
+            if img.shape[0] == h:
+                return img
+            scale = h / img.shape[0]
+            return cv2.resize(
+                img,
+                (max(1, int(img.shape[1] * scale)), h),
+                interpolation=cv2.INTER_AREA,
+            )
+
+        return [np.hstack([fit(fl), fit(fr)]) for fl, fr in zip(frames_l, frames_r)]
+
     left_path = folder / "left.mp4"
     right_path = folder / "right.mp4"
     side_path = folder / "side_by_side.mp4"
     _write_mp4(left_path, list(result.frames_l), clip_fps)
     _write_mp4(right_path, list(result.frames_r), clip_fps)
+    _write_mp4(side_path, _side_by_side(result.frames_l, result.frames_r), clip_fps)
 
-    h = max(result.frames_l[0].shape[0], result.frames_r[0].shape[0])
+    clean_l = list(getattr(result, "frames_l_clean", None) or [])
+    clean_r = list(getattr(result, "frames_r_clean", None) or [])
+    # Live / unbaked: frames are already clean — still write *_clean for a stable layout
+    if (not clean_l or not clean_r) and not getattr(result, "planes_baked", False):
+        clean_l = list(result.frames_l)
+        clean_r = list(result.frames_r)
 
-    def fit(img: np.ndarray) -> np.ndarray:
-        if img.shape[0] == h:
-            return img
-        scale = h / img.shape[0]
-        return cv2.resize(
-            img, (max(1, int(img.shape[1] * scale)), h), interpolation=cv2.INTER_AREA,
-        )
-
-    paired = [np.hstack([fit(fl), fit(fr)]) for fl, fr in zip(result.frames_l, result.frames_r)]
-    _write_mp4(side_path, paired, clip_fps)
+    left_clean = right_clean = side_clean = None
+    if clean_l and clean_r and len(clean_l) == len(clean_r):
+        left_clean = folder / "left_clean.mp4"
+        right_clean = folder / "right_clean.mp4"
+        side_clean = folder / "side_by_side_clean.mp4"
+        _write_mp4(left_clean, clean_l, clip_fps)
+        _write_mp4(right_clean, clean_r, clip_fps)
+        _write_mp4(side_clean, _side_by_side(clean_l, clean_r), clip_fps)
 
     payload = {
         "call": call,
@@ -626,6 +651,10 @@ def save_kept_recording(
         "left": left_path.name,
         "right": right_path.name,
         "side_by_side": side_path.name,
+        "left_clean": left_clean.name if left_clean else None,
+        "right_clean": right_clean.name if right_clean else None,
+        "side_by_side_clean": side_clean.name if side_clean else None,
+        "planes_baked": bool(getattr(result, "planes_baked", False)),
         "kept_at": datetime.now().isoformat(timespec="seconds"),
     }
     (folder / "meta.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")

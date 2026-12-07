@@ -443,7 +443,14 @@ def run_from_pi(
                     f"{copy.short} — Space pause · S slow · K save · Enter close",
                     4.0,
                 )
-            # Bake plane once into clip frames (replay just copies + paints ball)
+            # Keep clean frames for Save (K), then bake plane for replay
+            try:
+                result.frames_l_clean = [f.copy() for f in result.frames_l]
+                result.frames_r_clean = [f.copy() for f in result.frames_r]
+            except Exception as exc:  # noqa: BLE001
+                print(f"  ! Clean frame snapshot failed: {exc}")
+                result.frames_l_clean = []
+                result.frames_r_clean = []
             try:
                 fl0 = result.frames_l[0]
                 fr0 = result.frames_r[0]
