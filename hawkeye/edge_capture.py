@@ -274,8 +274,8 @@ def main(argv: list[str] | None = None) -> int:
     motion_diff = int(settings.motion_diff_threshold)
     motion_mask = float(settings.motion_max_mask_frac)
     if outdoor_bright:
-        motion_diff = min(motion_diff, 28)
-        motion_mask = max(motion_mask, 0.085)
+        motion_diff = min(motion_diff, 22)
+        motion_mask = max(motion_mask, 0.12)
         print(
             f"  Outdoor motion  diff≤{motion_diff}  "
             f"max_mask≥{motion_mask:.3f}  (sun/USB-tolerant)",
@@ -720,6 +720,13 @@ def main(argv: list[str] | None = None) -> int:
                     motion = False
                     status_reason = "shake"
                     status_note = "Ignored — whole-frame shake / light pop"
+                    if now - last_reason_log_t >= 2.0:
+                        last_reason_log_t = now
+                        print(
+                            "  · Motion blocked (shake/USB pop) — "
+                            "waiting for a clean ball streak",
+                            flush=True,
+                        )
                 elif hit_l and hit_r:
                     one_hits = 0
                     both_hits += 1

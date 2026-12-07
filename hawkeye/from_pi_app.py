@@ -146,7 +146,9 @@ def run_from_pi(
         h_right = float(data.get("h_right_deg", -abs(h_left)))
         v_ang = float(data.get("v_angle_deg", v_ang))
         extend_up = float(data.get("extend_up_m", extend_up))
-        if data.get("baseline_m") is not None:
+        if data.get("baseline_m") is not None and not gaa_mode:
+            # GAA flag wins — don't let an old compact/stacked plane.json
+            # shrink posts to ~0.18 m on a real pitch.
             baseline = float(data["baseline_m"])
             goal_txt = goal_label(gaa_mode, baseline, behind)
         rd = int(data.get("rotate_deg", rotate_deg))
@@ -249,7 +251,14 @@ def run_from_pi(
             _flash(f"Lock failed — {short}", 4.5)
             print(f"  Plane lock failed — {note}")
             return False
-        apply_baseline(new_b)
+        # Keep GAA 6.5 m (or CLI baseline) when stereo only sees a stacked view
+        if gaa_mode and note.startswith("stacked_view"):
+            print(
+                f"  Align stacked_view measured ~{float(new_b):.3f}m — "
+                f"keeping GAA baseline {baseline:.2f}m",
+            )
+        else:
+            apply_baseline(new_b)
         snap_l, snap_r = sl, sr
         aligned = True
         plane.save_plane(
