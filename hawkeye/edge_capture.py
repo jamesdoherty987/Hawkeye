@@ -28,7 +28,11 @@ from hawkeye import stereo_config as cfg
 from hawkeye import stereo_plane_calib as plane
 from hawkeye.cam_orient import load_cam_orient, orient_side
 from hawkeye.settings import apply_settings, get_settings
-from hawkeye.auto_exposure import adapt_exposure_for_sky, prefer_short_shutter
+from hawkeye.auto_exposure import (
+    SkySoftwareGain,
+    adapt_exposure_for_sky,
+    prefer_short_shutter,
+)
 from hawkeye.sky_motion import SkyMotionDetector, is_significant_motion
 
 WINDOW = "Hawkeye Edge (Pi)"
@@ -246,25 +250,51 @@ def main(argv: list[str] | None = None) -> int:
     if isinstance(cam_l, int) and isinstance(cam_r, int):
         plane.save_cameras(cam_l, cam_r)
 
+    sky_gain_l = SkySoftwareGain(label="L")
+    sky_gain_r = SkySoftwareGain(label="R")
+    outdoor_bright = False
     try:
         print(f"  {prefer_short_shutter(cap_l, label='L')}")
         print(f"  {prefer_short_shutter(cap_r, label='R')}")
+        # Seed software darken immediately if sun still clips at hw floor
+        for cap, gain in ((cap_l, sky_gain_l), (cap_r, sky_gain_r)):
+            ok_s, fr_s = cap.read()
+            if ok_s and fr_s is not None:
+                msg_s = gain.update_from_frame(fr_s)
+                if msg_s:
+                    print(f"  {msg_s}")
+                    outdoor_bright = True
+                if gain.scale < 0.95:
+                    outdoor_bright = True
     except Exception:
         pass
+
+    # Outdoor sun + USB MJPEG glitches look like "whole-frame shake" and
+    # block REC forever — relax mask / diff a bit when we know it's bright.
+    motion_diff = int(settings.motion_diff_threshold)
+    motion_mask = float(settings.motion_max_mask_frac)
+    if outdoor_bright:
+        motion_diff = min(motion_diff, 28)
+        motion_mask = max(motion_mask, 0.085)
+        print(
+            f"  Outdoor motion  diff≤{motion_diff}  "
+            f"max_mask≥{motion_mask:.3f}  (sun/USB-tolerant)",
+            flush=True,
+        )
 
     motion_l = SkyMotionDetector(
         warmup_frames=settings.motion_warmup_frames,
         min_blob_area=settings.motion_min_blob_area,
         max_blob_area=settings.motion_max_blob_area,
-        diff_threshold=settings.motion_diff_threshold,
-        max_mask_frac=settings.motion_max_mask_frac,
+        diff_threshold=motion_diff,
+        max_mask_frac=motion_mask,
     )
     motion_r = SkyMotionDetector(
         warmup_frames=settings.motion_warmup_frames,
         min_blob_area=settings.motion_min_blob_area,
         max_blob_area=settings.motion_max_blob_area,
-        diff_threshold=settings.motion_diff_threshold,
-        max_mask_frac=settings.motion_max_mask_frac,
+        diff_threshold=motion_diff,
+        max_mask_frac=motion_mask,
     )
     hit_need = max(1, int(settings.motion_hit_frames))
     # One-cam: same as both-cam when hit_frames=1 — preroll covers the lead-in
@@ -309,8 +339,6 @@ def main(argv: list[str] | None = None) -> int:
     last_new_frame_t = time.time()
     last_sky_adapt_t = 0.0
     sky_adapt_every_s = 2.5
-    # L/R timestamp sync — skip REC pairs that are too far apart in time
-    max_skew_s = float(plane.MAX_PAIR_SKEW_S)
     skew_sum_ms = 0.0
     skew_max_ms = 0.0
     skew_n = 0
@@ -543,6 +571,8 @@ def main(argv: list[str] | None = None) -> int:
 
             now = time.time()
             dt = max(1e-3, now - t_prev)
+            now = time.time()
+            dt = max(1e-3, now - t_prev)
             t_prev = now
             if paired and skew_s < 900.0:
                 skew_ms = skew_s * 1000.0
@@ -566,8 +596,13 @@ def main(argv: list[str] | None = None) -> int:
                 cam_fps_ema = float(
                     np.clip(0.9 * cam_fps_ema + 0.1 * (1.0 / cam_dt), 12.0, 30.0)
                 )
-                # Slow outdoor AE — pull down blown sky without per-frame cost
-                if (now - last_sky_adapt_t) >= sky_adapt_every_s and not recording:
+                # Only adapt while disarmed — scale/exp pops look like shake
+                # and block motion→REC (no clips → no laptop replay).
+                if (
+                    (now - last_sky_adapt_t) >= sky_adapt_every_s
+                    and not recording
+                    and not detect_armed
+                ):
                     last_sky_adapt_t = now
                     try:
                         msg_l = adapt_exposure_for_sky(
@@ -576,14 +611,28 @@ def main(argv: list[str] | None = None) -> int:
                         msg_r = adapt_exposure_for_sky(
                             reader_r.cap, raw_r, label="R",
                         )
+                        snapped = False
+                        for fr, gain in ((raw_l, sky_gain_l), (raw_r, sky_gain_r)):
+                            msg_s = gain.update_from_frame(fr)
+                            if msg_s:
+                                print(f"  · {msg_s}", flush=True)
+                                snapped = True
+                        if snapped:
+                            motion_l.reset()
+                            motion_r.reset()
                         if msg_l:
                             print(f"  · {msg_l}", flush=True)
                         if msg_r:
                             print(f"  · {msg_r}", flush=True)
                     except Exception:
                         pass
-            fps_ema = cam_fps_ema
-            preroll_n = max(8, min(120, int(pre_roll_s * max(cam_fps_ema, 15.0))))
+
+            # Sensor at hw floor outdoors → software darken for LIVE/motion/REC
+            if raw_l is not None:
+                raw_l = sky_gain_l.apply(raw_l)
+            if raw_r is not None:
+                raw_r = sky_gain_r.apply(raw_r)
+
             if preroll_l.maxlen != preroll_n:
                 preroll_l = deque(preroll_l, maxlen=preroll_n)
                 preroll_r = deque(preroll_r, maxlen=preroll_n)

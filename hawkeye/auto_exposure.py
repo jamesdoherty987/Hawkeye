@@ -135,11 +135,77 @@ def prefer_short_shutter(cap: cv2.VideoCapture, *, label: str = "cam") -> str:
         ae = prefer_camera_auto_exposure(cap)
         return f"{label}: short shutter too dark (bright≈{bright:.0f}) → {ae}"
 
+    # Extra UVC knobs when exposure is already at the floor but sky is clipped
+    if bright > SKY_BRIGHT_MAX:
+        for prop, val in (
+            (cv2.CAP_PROP_BRIGHTNESS, 0),
+            (cv2.CAP_PROP_CONTRAST, 32),
+            (cv2.CAP_PROP_GAMMA, 80),
+        ):
+            try_set(cap, prop, float(val))
+        time.sleep(0.05)
+        ok2, frame2 = read_frame(cap, retries=3)
+        if ok2 and frame2 is not None:
+            bright = frame_brightness(frame2)
+
     exp_s = f"exp={set_exp:g}" if set_exp is not None else "exp=unchanged"
+    note = ""
+    if bright > SKY_BRIGHT_MAX:
+        note = " — hw floor, use software darken"
     return (
         f"{label}: outdoor shutter ({exp_s} gain→{new_gain:.0f} "
-        f"bright≈{bright:.0f})"
+        f"bright≈{bright:.0f}){note}"
     )
+
+
+class SkySoftwareGain:
+    """
+    Per-camera software darken when the sensor cannot stop down enough (sun/sky).
+
+    Cheap convertScaleAbs — safe for Pi LIVE; apply before motion / preview / REC.
+    """
+
+    def __init__(self, *, label: str = "cam") -> None:
+        self.label = label
+        self.scale = 1.0
+
+    def update_from_brightness(self, bright: float) -> str | None:
+        if bright < 0:
+            return None
+        old = self.scale
+        if bright > SKY_BRIGHT_MAX:
+            want = float(np.clip(SKY_TARGET_BRIGHT / max(bright, 1.0), 0.22, 1.0))
+            # First hit: snap hard so sun/sky isn't left blown for minutes
+            if old > 0.97:
+                self.scale = want
+            else:
+                self.scale = float(
+                    np.clip(0.45 * self.scale + 0.55 * want, 0.22, 1.0)
+                )
+        elif bright < SKY_DARK_MIN and self.scale < 0.98:
+            self.scale = float(np.clip(self.scale * 1.08, 0.22, 1.0))
+        elif SKY_DARK_MIN <= bright <= SKY_TARGET_BRIGHT + 15.0 and self.scale < 0.98:
+            # Ease back toward 1.0 once the scene is OK
+            self.scale = float(np.clip(self.scale * 1.03, 0.22, 1.0))
+        if abs(self.scale - old) < 0.02:
+            return None
+        return (
+            f"{self.label}: software darken ×{self.scale:.2f} "
+            f"(roi≈{bright:.0f})"
+        )
+
+    def update_from_frame(self, frame: np.ndarray | None) -> str | None:
+        if frame is None or not getattr(frame, "size", 0):
+            return None
+        return self.update_from_brightness(frame_brightness(frame))
+
+    def apply(self, frame: np.ndarray | None) -> np.ndarray | None:
+        if frame is None:
+            return None
+        if self.scale >= 0.97:
+            return frame
+        # In-place-safe copy for shared buffers from the cam reader
+        return cv2.convertScaleAbs(frame, alpha=float(self.scale), beta=0)
 
 
 def _darken_sky(
@@ -203,7 +269,8 @@ def adapt_exposure_for_sky(
 
     if bright > SKY_BRIGHT_MAX:
         new_bright, new_exp, new_gain = _darken_sky(cap, bright, exp, gain, steps=2)
-        if abs(new_bright - bright) < 1.0 and new_gain == gain and new_exp == exp:
+        # At hw floor the numbers barely move — stay quiet (software darken handles it)
+        if abs(new_bright - bright) < 3.0 and abs(new_gain - gain) < 0.5:
             return None
         return (
             f"{label}: sky bright {bright:.0f}→{new_bright:.0f} "
