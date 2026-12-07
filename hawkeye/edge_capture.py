@@ -339,6 +339,8 @@ def main(argv: list[str] | None = None) -> int:
     last_new_frame_t = time.time()
     last_sky_adapt_t = 0.0
     sky_adapt_every_s = 2.5
+    # L/R timestamp sync — skip REC pairs that are too far apart in time
+    max_skew_s = float(plane.MAX_PAIR_SKEW_S)
     skew_sum_ms = 0.0
     skew_max_ms = 0.0
     skew_n = 0
