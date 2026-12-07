@@ -91,41 +91,131 @@ def prefer_camera_auto_exposure(cap: cv2.VideoCapture) -> str:
     return "camera AE unchanged"
 
 
+# Outdoor LIVE/decide target — keep sky from clipping so the ball stays visible
+SKY_TARGET_BRIGHT = 95.0
+SKY_BRIGHT_MAX = 125.0
+SKY_DARK_MIN = 40.0
+
+
 def prefer_short_shutter(cap: cv2.VideoCapture, *, label: str = "cam") -> str:
     """
-    One-shot bias toward a short shutter so fast balls smear less.
+    One-shot outdoor bias: short shutter + pull gain down if the sky is blown.
 
-    Manual exposure + a bit of gain. Called once at open — does not run in the
-    LIVE loop (preview FPS unchanged). If the frame ends up too dark, fall back
-    to camera AE so LIVE stays usable without IR.
+    Called at cam open (and on reopen). Keeps LIVE FPS by not running every
+    frame — pair with adapt_exposure_for_sky() for slow sun changes.
     """
     force_manual_exposure_mode(cap)
-    # Linux UVC often wants small absolute values; Windows uses log (-13…-1).
-    candidates = (
-        (40.0, 80.0, 20.0, 100.0, -11.0, -10.0, -9.0)
-        if platform.system() == "Linux"
-        else (-11.0, -10.0, -9.0, 40.0, 80.0, 20.0, 100.0)
-    )
+    # Prefer shorter first outdoors. Linux UVC often uses absolute; Win = log.
+    if platform.system() == "Linux":
+        candidates = (20.0, 40.0, 10.0, 5.0, 80.0, 100.0, -13.0, -12.0, -11.0)
+    else:
+        candidates = (-13.0, -12.0, -11.0, -10.0, 20.0, 40.0, 10.0, 5.0)
+
     set_exp = None
     for exp in candidates:
         if try_set(cap, cv2.CAP_PROP_EXPOSURE, float(exp)):
-            set_exp = exp
+            set_exp = float(exp)
             break
+
+    # Start with low gain outdoors — bumping gain blows out sun/sky
     gain = try_get(cap, cv2.CAP_PROP_GAIN, 0.0)
-    new_gain = float(np.clip(max(gain, 8.0) + 8.0, GAIN_MIN, GAIN_MAX))
+    new_gain = float(np.clip(min(gain, 8.0), GAIN_MIN, 16.0))
     try_set(cap, cv2.CAP_PROP_GAIN, new_gain)
-    time.sleep(0.05)
+    time.sleep(0.08)
     ok, frame = read_frame(cap, retries=4)
     bright = frame_brightness(frame) if ok and frame is not None else -1.0
-    if bright >= 0.0 and bright < 35.0:
-        # Too dark for usable LIVE/YOLO — restore camera AE
+
+    # Still too bright → walk exposure/gain down a few steps
+    if bright > SKY_BRIGHT_MAX:
+        bright, set_exp, new_gain = _darken_sky(
+            cap, bright, set_exp if set_exp is not None else gain, new_gain,
+        )
+
+    if bright >= 0.0 and bright < SKY_DARK_MIN:
         ae = prefer_camera_auto_exposure(cap)
         return f"{label}: short shutter too dark (bright≈{bright:.0f}) → {ae}"
+
     exp_s = f"exp={set_exp:g}" if set_exp is not None else "exp=unchanged"
     return (
-        f"{label}: short shutter ({exp_s} gain→{new_gain:.0f} "
+        f"{label}: outdoor shutter ({exp_s} gain→{new_gain:.0f} "
         f"bright≈{bright:.0f})"
     )
+
+
+def _darken_sky(
+    cap: cv2.VideoCapture,
+    bright: float,
+    exp: float,
+    gain: float,
+    *,
+    steps: int = 6,
+) -> tuple[float, float, float]:
+    """Pull exposure/gain down until ROI is near SKY_TARGET_BRIGHT."""
+    cur_exp, cur_gain, cur_bright = float(exp), float(gain), float(bright)
+    for _ in range(max(1, steps)):
+        if cur_bright <= SKY_TARGET_BRIGHT:
+            break
+        # Prefer cutting gain first, then shorten exposure
+        if cur_gain > GAIN_MIN + 0.5:
+            cur_gain = float(np.clip(cur_gain - 8.0, GAIN_MIN, GAIN_MAX))
+            try_set(cap, cv2.CAP_PROP_GAIN, cur_gain)
+        else:
+            if platform.system() == "Linux":
+                # Absolute-style: smaller = darker
+                nxt = max(1.0, cur_exp * 0.55) if cur_exp > 1.5 else cur_exp
+                if abs(nxt - cur_exp) < 0.05 and cur_exp > 1.0:
+                    nxt = max(1.0, cur_exp - 5.0)
+                # Also try more-negative log-style if absolute stalls
+                if not try_set(cap, cv2.CAP_PROP_EXPOSURE, float(nxt)):
+                    try_set(cap, cv2.CAP_PROP_EXPOSURE, max(-13.0, cur_exp - 1.0))
+                    nxt = max(-13.0, cur_exp - 1.0)
+                cur_exp = float(nxt)
+            else:
+                cur_exp = float(max(MIN_EXPOSURE, cur_exp - 1.0))
+                try_set(cap, cv2.CAP_PROP_EXPOSURE, cur_exp)
+        time.sleep(0.06)
+        ok, frame = read_frame(cap, retries=3)
+        if ok and frame is not None:
+            cur_bright = frame_brightness(frame)
+    return cur_bright, cur_exp, cur_gain
+
+
+def adapt_exposure_for_sky(
+    cap: cv2.VideoCapture,
+    frame: np.ndarray | None,
+    *,
+    label: str = "cam",
+) -> str | None:
+    """
+    Lightweight LIVE nudge when the sky ROI is blown out or too dark.
+
+    Returns a short status string when it changes something, else None.
+    """
+    if frame is None or not getattr(frame, "size", 0):
+        return None
+    bright = frame_brightness(frame)
+    if SKY_DARK_MIN <= bright <= SKY_BRIGHT_MAX:
+        return None
+
+    force_manual_exposure_mode(cap)
+    exp = try_get(cap, cv2.CAP_PROP_EXPOSURE, DEFAULT_EXPOSURE)
+    gain = try_get(cap, cv2.CAP_PROP_GAIN, 0.0)
+
+    if bright > SKY_BRIGHT_MAX:
+        new_bright, new_exp, new_gain = _darken_sky(cap, bright, exp, gain, steps=2)
+        if abs(new_bright - bright) < 1.0 and new_gain == gain and new_exp == exp:
+            return None
+        return (
+            f"{label}: sky bright {bright:.0f}→{new_bright:.0f} "
+            f"(exp={new_exp:g} gain={new_gain:.0f})"
+        )
+
+    # Too dark — small gain bump only (keep shutter short)
+    new_gain = float(np.clip(gain + 4.0, GAIN_MIN, 32.0))
+    if abs(new_gain - gain) < 0.5:
+        return None
+    try_set(cap, cv2.CAP_PROP_GAIN, new_gain)
+    return f"{label}: sky dark {bright:.0f} → gain {gain:.0f}→{new_gain:.0f}"
 
 
 def nudge_if_too_dark(

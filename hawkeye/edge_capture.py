@@ -28,7 +28,7 @@ from hawkeye import stereo_config as cfg
 from hawkeye import stereo_plane_calib as plane
 from hawkeye.cam_orient import load_cam_orient, orient_side
 from hawkeye.settings import apply_settings, get_settings
-from hawkeye.auto_exposure import prefer_short_shutter
+from hawkeye.auto_exposure import adapt_exposure_for_sky, prefer_short_shutter
 from hawkeye.sky_motion import SkyMotionDetector, is_significant_motion
 
 WINDOW = "Hawkeye Edge (Pi)"
@@ -307,6 +307,8 @@ def main(argv: list[str] | None = None) -> int:
     last_cam_seq_r = -1
     cam_fps_ema = 25.0
     last_new_frame_t = time.time()
+    last_sky_adapt_t = 0.0
+    sky_adapt_every_s = 2.5
     # L/R timestamp sync — skip REC pairs that are too far apart in time
     max_skew_s = float(plane.MAX_PAIR_SKEW_S)
     skew_sum_ms = 0.0
@@ -564,6 +566,22 @@ def main(argv: list[str] | None = None) -> int:
                 cam_fps_ema = float(
                     np.clip(0.9 * cam_fps_ema + 0.1 * (1.0 / cam_dt), 12.0, 30.0)
                 )
+                # Slow outdoor AE — pull down blown sky without per-frame cost
+                if (now - last_sky_adapt_t) >= sky_adapt_every_s and not recording:
+                    last_sky_adapt_t = now
+                    try:
+                        msg_l = adapt_exposure_for_sky(
+                            reader_l.cap, raw_l, label="L",
+                        )
+                        msg_r = adapt_exposure_for_sky(
+                            reader_r.cap, raw_r, label="R",
+                        )
+                        if msg_l:
+                            print(f"  · {msg_l}", flush=True)
+                        if msg_r:
+                            print(f"  · {msg_r}", flush=True)
+                    except Exception:
+                        pass
             fps_ema = cam_fps_ema
             preroll_n = max(8, min(120, int(pre_roll_s * max(cam_fps_ema, 15.0))))
             if preroll_l.maxlen != preroll_n:
