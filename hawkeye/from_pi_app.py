@@ -251,10 +251,11 @@ def run_from_pi(
             _flash(f"Lock failed — {short}", 4.5)
             print(f"  Plane lock failed — {note}")
             return False
-        # Keep GAA 6.5 m (or CLI baseline) when stereo only sees a stacked view
-        if gaa_mode and note.startswith("stacked_view"):
+        # GAA width is known (6.5 m) — never let click triangulation overwrite it.
+        # Measuring is useful for custom/test goals only.
+        if gaa_mode:
             print(
-                f"  Align stacked_view measured ~{float(new_b):.3f}m — "
+                f"  Align measured ~{float(new_b):.3f}m — "
                 f"keeping GAA baseline {baseline:.2f}m",
             )
         else:
@@ -268,7 +269,13 @@ def run_from_pi(
             v_left=v_ang, v_right=v_ang,
             snap_l=snap_l, snap_r=snap_r,
         )
-        if note.startswith("stacked_view"):
+        if gaa_mode:
+            finish = (
+                f"Plane locked  GAA {baseline:.2f}m — Enter to process clip"
+                if current_pkg is not None and not align_from_live
+                else f"Plane locked  GAA {baseline:.2f}m — Enter for live"
+            )
+        elif note.startswith("stacked_view"):
             finish = (
                 f"Locked stacked view ({baseline:.2f}m config) — Enter to process"
                 if current_pkg is not None and not align_from_live
@@ -675,9 +682,17 @@ def run_from_pi(
     queue_waiting = 0
     last_queue_t = 0.0
     queue_every_s = 1.0
-    # After Enter: show LIVE first; ignore backlog clips from earlier sessions
-    accept_clips_after = 0.0
+    # Session window from launch — never poll day-old READY clips (was 0.0/epoch)
+    accept_clips_after = time.time() - 180.0
     live_grace_until = 0.0
+    try:
+        skipped_old = pkg.skip_ready_before(events_dir, accept_clips_after)
+        if skipped_old:
+            print(
+                f"  Skipped {skipped_old} older clip(s) waiting from before this session"
+            )
+    except OSError:
+        pass
     # Non-blocking YOLO job (main window stays on LIVE)
     process_id = 0
     process_outcome: dict = {
@@ -1827,13 +1842,19 @@ def run_from_pi(
                 if mode == Mode.ALIGN:
                     if aligned and key != 27:
                         if current_pkg is not None and not align_from_live:
+                            # Process this clip only — do not silently arm Detect
                             close_align_caps()
                             phase = FromPiPhase.PROCESS
                             processing = True
                             mode = Mode.PLAY
-                            detect_armed = True
-                            _set_detect(True)
-                            _flash("Checking this shot...", 2.0)
+                            _flash(
+                                "Checking this shot…  (Detect stays as it was — press D to arm)",
+                                2.5,
+                            )
+                            print(
+                                "  -> Checking aligned clip — "
+                                f"detect {'ON' if detect_armed else 'OFF'}"
+                            )
                         else:
                             # LIVE Align done — stay detect-OFF until user presses D
                             close_align_caps()

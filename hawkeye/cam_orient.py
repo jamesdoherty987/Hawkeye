@@ -232,3 +232,20 @@ def cycle_and_save(side: str) -> CamOrient:
     o = cycle_side(load_cam_orient(reload=True), side)
     save_cam_orient(o)
     return o
+
+
+def cycle_both_matched_and_save() -> CamOrient:
+    """
+    Advance left one step and copy that orient onto right.
+
+    Legacy O key = both cams together (not two independent cycles).
+    """
+    o = cycle_side(load_cam_orient(reload=True), "left")
+    matched = CamOrient(
+        left=o.left,
+        right=SideOrient(rotate_deg=o.left.rotate_deg, flip_ud=o.left.flip_ud),
+        path=o.path,
+        mtime=o.mtime,
+    )
+    save_cam_orient(matched)
+    return matched

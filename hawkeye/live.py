@@ -49,6 +49,7 @@ from hawkeye.ball_kalman import BallKalman
 from hawkeye.ball_physics import BallFlightModel
 from hawkeye.app_common import (
     Mode,
+    can_replay,
     lock_align_geometry as _lock_align_geometry,
     nudge_click_pts as _nudge_click_pts,
     pin_from_clicks as _pin_from_clicks,
@@ -59,7 +60,12 @@ from hawkeye.app_common import (
 from hawkeye.qt_shell import HawkeyeShell
 from hawkeye.settings import apply_settings, get_settings, goal_label, resolve_goal_rig
 from hawkeye.sky_motion import SkyMotionDetector, is_significant_motion
-from hawkeye.cam_orient import cycle_and_save, load_cam_orient, orient_side
+from hawkeye.cam_orient import (
+    cycle_and_save,
+    cycle_both_matched_and_save,
+    load_cam_orient,
+    orient_side,
+)
 from hawkeye.lens_calib import load_lens_calib, undistort_pair
 from hawkeye.stereo_calibrate import make_proj_for_side
 
@@ -149,10 +155,8 @@ class CamTrackState:
         if self.flight.point_count > 0:
             last_t = self.flight._points[-1][0]
             if abs(time_s - last_t) <= 1e-6:
-                self.misses = 0
-                self.source = pick.source
-                self.track_id = pick.track_id
-                return _pick_to_det(pick)
+                # Same wall-clock tick — nudge so the arc still gets this hit
+                time_s = float(last_t) + 1e-4
         self.flight.add(time_s, cx, cy)
         self.misses = 0
         self.source = pick.source
@@ -909,15 +913,27 @@ def main() -> int:
                 _flash(f"Lock failed — {short}", 4.5)
                 print(f"  Plane lock failed — {note}")
                 return False
-            apply_baseline(new_b)
+            # GAA width is known (6.5 m) — don't replace it with a bad stereo measure
+            if gaa_mode:
+                print(
+                    f"  Align measured ~{float(new_b):.3f}m — "
+                    f"keeping GAA baseline {baseline:.2f}m",
+                )
+            else:
+                apply_baseline(new_b)
             snap_l, snap_r = sl, sr
             goal_txt = goal_label(gaa_mode, baseline, behind)
             invalidate_plane_cache()
             just_locked = True
             persist_plane_if_ready()
-            if note.startswith("stacked_view"):
+            if gaa_mode:
                 _flash(
-                    f"Locked (stacked view) {baseline:.2f}m config width — Enter when yellow looks right",
+                    f"Plane locked  {baseline:.2f}m GAA — Enter when yellow looks right",
+                    4.0,
+                )
+            elif note.startswith("stacked_view"):
+                _flash(
+                    f"Locked (stacked view) {baseline:.2f}m config — Enter when yellow looks right",
                     4.0,
                 )
             else:
@@ -1012,8 +1028,17 @@ def main() -> int:
             h_right = float(data.get("h_right_deg", -abs(h_left)))
             v_angle = float(data.get("v_angle_deg", v_angle))
             extend_up = float(data.get("extend_up_m", extend_up))
-            if data.get("baseline_m") is not None:
+            if data.get("baseline_m") is not None and not gaa_mode:
+                # GAA flag wins — don't let an old compact plane.json shrink posts
                 apply_baseline(float(data["baseline_m"]))
+                goal_txt = goal_label(gaa_mode, baseline, behind)
+            elif gaa_mode and data.get("baseline_m") is not None:
+                old_b = float(data["baseline_m"])
+                if abs(old_b - baseline) > 0.05:
+                    print(
+                        f"  plane.json baseline {old_b:.3f}m ignored — "
+                        f"keeping GAA {baseline:.2f}m",
+                    )
                 goal_txt = goal_label(gaa_mode, baseline, behind)
             # behind_m stays from hawkeye.toml / --behind — Align never moves it
             rd = int(data.get("rotate_deg", rotate_deg))
@@ -1841,15 +1866,23 @@ def main() -> int:
                 elif key in (ord("r"), ord("R")):
                     replay_idx = 0
                     replay_auto = True
-                    replay_speed = replay_speed
+                    replay_speed = 1.0
                     replay_last_advance = time.time()
                     _flash("Replay restart", 1.0)
                 elif key in (ord("s"), ord("S")):
-                    replay_speed = 0.35 if replay_speed >= 0.75 else 1.0
-                    _flash(
-                        "Slow-mo" if replay_speed < 0.75 else "Normal speed",
-                        1.2,
+                    # Match from-pi: 1x → 0.35x → 0.15x → 1x
+                    if replay_speed >= 0.9:
+                        replay_speed = 0.35
+                    elif replay_speed >= 0.25:
+                        replay_speed = 0.15
+                    else:
+                        replay_speed = 1.0
+                    label = (
+                        "Slow-mo"
+                        if 0.25 <= replay_speed < 0.9
+                        else ("Ultra slow" if replay_speed < 0.25 else "Normal speed")
                     )
+                    _flash(label, 1.2)
                 elif key in (ord("a"), ord("A"), 81, 2):
                     replay_auto = False
                     step = max(1, int(round(max(fps_ema, 12.0) * 0.2)))
@@ -1888,8 +1921,9 @@ def main() -> int:
                 key in (ord("i"), ord("I"))
                 and mode not in (Mode.HELP, Mode.START, Mode.REPLAY)
                 and last_event is not None
-                and should_open_instant_replay(last_event)
+                and can_replay(last_event)
             ):
+                # Manual I: any clip with frames (auto-open still needs ball evidence)
                 mode = Mode.REPLAY
                 result_until = 0.0
                 replay_idx = 0
@@ -1975,9 +2009,8 @@ def main() -> int:
                 _flash(f"Right cam  {o.right.label()}", 2.0)
                 print(f"  Cam orient  {o.label()}")
             elif key in (ord("o"), ord("O")):
-                # Cycle both cams together (legacy O key)
-                cycle_and_save("left")
-                o = cycle_and_save("right")
+                # Cycle both cams together — keep L/R matched (not independent steps)
+                o = cycle_both_matched_and_save()
                 rotate_deg = o.left.rotate_deg
                 flip_ud = o.left.flip_ud
                 clicks.clear()
@@ -2018,10 +2051,18 @@ def main() -> int:
                     h_right = float(data.get("h_right_deg", -abs(h_left)))
                     v_angle = float(data.get("v_angle_deg", v_angle))
                     extend_up = float(data.get("extend_up_m", extend_up))
-                    if data.get("baseline_m") is not None:
+                    if data.get("baseline_m") is not None and not gaa_mode:
                         apply_baseline(float(data["baseline_m"]))
                         goal_txt = goal_label(gaa_mode, baseline, behind)
-                    # Keep toml/--behind — Align loads measured baseline + snaps
+                    elif gaa_mode and data.get("baseline_m") is not None:
+                        old_b = float(data["baseline_m"])
+                        if abs(old_b - baseline) > 0.05:
+                            print(
+                                f"  plane.json baseline {old_b:.3f}m ignored — "
+                                f"keeping GAA {baseline:.2f}m",
+                            )
+                        goal_txt = goal_label(gaa_mode, baseline, behind)
+                    # Keep toml/--behind — Align loads snaps; GAA keeps 6.5 m
                     rd = int(data.get("rotate_deg", rotate_deg))
                     if rd in (0, 90, 270):
                         rotate_deg = rd

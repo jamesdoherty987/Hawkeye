@@ -590,9 +590,8 @@ def main(argv: list[str] | None = None) -> int:
 
             now = time.time()
             dt = max(1e-3, now - t_prev)
-            now = time.time()
-            dt = max(1e-3, now - t_prev)
             t_prev = now
+            fps_ema = float(np.clip(0.9 * fps_ema + 0.1 * (1.0 / dt), 1.0, 60.0))
             if paired and skew_s < 900.0:
                 skew_ms = skew_s * 1000.0
                 skew_sum_ms += skew_ms
@@ -1048,7 +1047,8 @@ def main(argv: list[str] | None = None) -> int:
                     col = (180, 180, 180)
                 cv2.putText(
                     panel,
-                    f"EDGE {status}  pub={published}  fps={fps_ema:.0f}",
+                    f"EDGE {status}  pub={published}  "
+                    f"cam={cam_fps_ema:.0f}Hz loop={fps_ema:.0f}",
                     (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2, cv2.LINE_AA,
                 )
                 cv2.imshow(WINDOW, panel)
