@@ -31,7 +31,7 @@ class AppSettings:
     baseline_m: float = 1.0
     behind_m: float = COMPACT_BEHIND_M
     h_angle_deg: float = 90.0
-    v_angle_deg: float = 55.0
+    v_angle_deg: float = 60.0
     ball_diameter_m: float = 0.22
     cameras_sideways: bool = True
     sideways_rotate_deg: int = 90

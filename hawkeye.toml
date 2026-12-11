@@ -34,7 +34,7 @@ h_angle_deg = 90.0             # aim across goal toward far post
 #   • far post across near optical axis (bar itself usually out of frame)
 #   • near post along the upper/edge ray (looking up that post)
 #   • crossbar not in view (FOV isn't 90°)
-v_angle_deg = 55.0
+v_angle_deg = 60.0
 ball_diameter_m = 0.22         # football; sliotar later ≈ 0.07
 cameras_sideways = true
 sideways_rotate_deg = 90       # 90 CW / 270 CCW / 0 off (default until UI saves)

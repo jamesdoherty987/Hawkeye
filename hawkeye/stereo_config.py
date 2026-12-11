@@ -69,7 +69,7 @@ BASELINE_M: float = 1.00       # centre-to-centre camera separation (metres)
 # Defaults: 2 cm compact/test goal; 5 cm when --gaa-goal / gaa_goal (6.5 m posts).
 CAM_BEHIND_POST_M: float = 0.02
 H_ANGLE_DEG: float = 90.0      # aim across goal toward far post (0° = into field)
-V_ANGLE_DEG: float = 55.0      # tilt upward from horizontal (degrees)
+V_ANGLE_DEG: float = 60.0      # tilt upward from horizontal (degrees)
 BALL_DIAMETER_M: float = 0.22  # football; bbox centre is not the 3D centre
 BALL_RADIUS_M: float = BALL_DIAMETER_M / 2.0
 

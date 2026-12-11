@@ -454,7 +454,7 @@ def run_from_pi(
                     f"{copy.short} — {qn} more waiting · Enter for next",
                     4.0,
                 )
-            else:
+        else:
                 _flash(
                     f"{copy.short} — Space pause · S slow · K save · Enter close",
                     4.0,
@@ -763,7 +763,7 @@ def run_from_pi(
                     break
                 if key in (13, ord(" "), ord("p"), ord("P")):
                     started = True
-                    mode = Mode.PLAY
+                        mode = Mode.PLAY
                     phase = FromPiPhase.WAIT
                     shell.show_main()
                     # Keep clips from the last 3 minutes so a shot just before
@@ -877,8 +877,8 @@ def run_from_pi(
                 _flash(
                     "Checking the shot — Skip / Esc if you don't want to wait",
                     4.0,
-                )
-                print(
+                    )
+                    print(
                     f"  Analyzing {pkg_ref.event_id} (YOLO) in Hawkeye Call window\n"
                     f"     Main window stays on LIVE dual feed  ·  Skip / Esc to dismiss"
                 )
@@ -896,7 +896,7 @@ def run_from_pi(
                             f"  · YOLO done in {time.time() - t0:.1f}s  "
                             f"{pkg_local.event_id}"
                         )
-                    except Exception as exc:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
                         error = exc
                     # Drop result if user already skipped this check
                     if process_outcome.get("id") == job_id:
@@ -917,9 +917,9 @@ def run_from_pi(
                 if process_outcome["error"] is not None:
                     exc = process_outcome["error"]
                     if current_pkg is not None:
-                        pkg.mark_failed(current_pkg.path, str(exc))
+                    pkg.mark_failed(current_pkg.path, str(exc))
                         print(f"  ✗ ERROR {current_pkg.event_id}: {exc}")
-                        _flash(f"Failed — see {current_pkg.event_id}/FAILED", 3.0)
+                    _flash(f"Failed — see {current_pkg.event_id}/FAILED", 3.0)
                     enter_wait()
                 else:
                     result = process_outcome["result"]
@@ -1206,13 +1206,13 @@ def run_from_pi(
                         view_r = preview_cache_r.copy()
                         got_pair = True
                 else:
+                ok_l, fr_l = plane.read_cam(align_cap_l)
+                ok_r, fr_r = plane.read_cam(align_cap_r)
+                if not ok_l or fr_l is None or not ok_r or fr_r is None:
+                    plane.seek_videos(align_cap_l, align_cap_r, 0, align_n)
                     ok_l, fr_l = plane.read_cam(align_cap_l)
                     ok_r, fr_r = plane.read_cam(align_cap_r)
-                    if not ok_l or fr_l is None or not ok_r or fr_r is None:
-                        plane.seek_videos(align_cap_l, align_cap_r, 0, align_n)
-                        ok_l, fr_l = plane.read_cam(align_cap_l)
-                        ok_r, fr_r = plane.read_cam(align_cap_r)
-                    if ok_l and fr_l is not None and ok_r and fr_r is not None:
+                if ok_l and fr_l is not None and ok_r and fr_r is not None:
                         view_l, view_r = undistort_pair(
                             orient_side(fr_l, "left"),
                             orient_side(fr_r, "right"),
@@ -1238,7 +1238,7 @@ def run_from_pi(
                         half = baseline / 2.0
                         vp_l = plane.resolve_post_vp(Po1, clicks.far_l, clicks.near_l)
                         vp_r = plane.resolve_post_vp(Po2, clicks.far_r, clicks.near_r)
-                        if snap_l is not None:
+                    if snap_l is not None:
                             pin_l = pin_xl = pin2_l = pin2_xl = None
                             if len(clicks.far_l) >= 2:
                                 pin_l, pin_xl = pin_from_clicks(
@@ -1248,14 +1248,14 @@ def run_from_pi(
                                 pin2_l, pin2_xl = pin_from_clicks(
                                     Po1, clicks.near_l, baseline, extend_up, -half,
                                 )
-                            ov = plane.build_plane_overlay(
-                                disp_l.shape[:2], Po1, baseline, extend_up,
-                                pos_ol, pos_or, "L", affine=snap_l, posts_only=True,
+                        ov = plane.build_plane_overlay(
+                            disp_l.shape[:2], Po1, baseline, extend_up,
+                            pos_ol, pos_or, "L", affine=snap_l, posts_only=True,
                                 pin_uv=pin_l, pin_post_x=pin_xl, pin_vp=vp_l,
                                 pin2_uv=pin2_l, pin2_post_x=pin2_xl,
-                            )
-                            plane.stamp_plane_overlay(disp_l, ov)
-                        if snap_r is not None:
+                        )
+                        plane.stamp_plane_overlay(disp_l, ov)
+                    if snap_r is not None:
                             pin_r = pin_xr = pin2_r = pin2_xr = None
                             if len(clicks.far_r) >= 2:
                                 pin_r, pin_xr = pin_from_clicks(
@@ -1265,13 +1265,13 @@ def run_from_pi(
                                 pin2_r, pin2_xr = pin_from_clicks(
                                     Po2, clicks.near_r, baseline, extend_up, +half,
                                 )
-                            ov = plane.build_plane_overlay(
-                                disp_r.shape[:2], Po2, baseline, extend_up,
-                                pos_ol, pos_or, "R", affine=snap_r, posts_only=True,
+                        ov = plane.build_plane_overlay(
+                            disp_r.shape[:2], Po2, baseline, extend_up,
+                            pos_ol, pos_or, "R", affine=snap_r, posts_only=True,
                                 pin_uv=pin_r, pin_post_x=pin_xr, pin_vp=vp_r,
                                 pin2_uv=pin2_r, pin2_post_x=pin2_xr,
-                            )
-                            plane.stamp_plane_overlay(disp_r, ov)
+                        )
+                        plane.stamp_plane_overlay(disp_r, ov)
                     clicks.draw_on(disp_l, disp_r, Po1, Po2, pos_ol, pos_or)
                     ui.draw_calib_coach(disp_l, disp_r, calib, now, toast="")
                 else:
@@ -1716,11 +1716,11 @@ def run_from_pi(
                         if prev is not None:
                             idx = float(xy[0] - prev[0])
                             idy = float(xy[1] - prev[1])
-                            if side == "L":
+                        if side == "L":
                                 snap_l = plane.nudge_affine(snap_l, idx, idy)
                                 clicks.far_l = nudge_click_pts(clicks.far_l, idx, idy)
                                 clicks.near_l = nudge_click_pts(clicks.near_l, idx, idy)
-                            else:
+                        else:
                                 snap_r = plane.nudge_affine(snap_r, idx, idy)
                                 clicks.far_r = nudge_click_pts(clicks.far_r, idx, idy)
                                 clicks.near_r = nudge_click_pts(clicks.near_r, idx, idy)
@@ -1732,7 +1732,7 @@ def run_from_pi(
                             if aligned:
                                 try_lock_plane_from_clicks()
                                 _flash("Posts nudged — plane updated", 1.2)
-                        else:
+                                else:
                             calib_now = ui.get_calib_step(
                                 len(clicks.far_l), len(clicks.far_r),
                                 snap_l is not None, snap_r is not None,
@@ -1748,7 +1748,7 @@ def run_from_pi(
                                 clicks.mode = (
                                     calib_now.post if calib_now.post in ("far", "near") else "far"
                                 )
-                                n = clicks.add(side, xy)
+                            n = clicks.add(side, xy)
                                 which = clicks.mode.upper()
                                 point = calib_now.point or ("BOTTOM" if n == 1 else "TOP")
                                 _flash(f"{side} {which} {point} marked", 1.2)
@@ -1843,10 +1843,10 @@ def run_from_pi(
                     if aligned and key != 27:
                         if current_pkg is not None and not align_from_live:
                             # Process this clip only — do not silently arm Detect
-                            close_align_caps()
+                    close_align_caps()
                             phase = FromPiPhase.PROCESS
-                            processing = True
-                            mode = Mode.PLAY
+                    processing = True
+                    mode = Mode.PLAY
                             _flash(
                                 "Checking this shot…  (Detect stays as it was — press D to arm)",
                                 2.5,
@@ -1919,7 +1919,7 @@ def run_from_pi(
                     if path:
                         _flash(f"Saved recording → {path}", 4.0)
                         print(f"  ✓ Kept recording  {path}")
-                    else:
+                else:
                         _flash("Could not save recording (no frames)", 2.5)
                 elif key in (ord("r"), ord("R")):
                     replay_idx = 0
