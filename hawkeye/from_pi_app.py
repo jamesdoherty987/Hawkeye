@@ -37,6 +37,7 @@ from hawkeye import ui
 from hawkeye.app_common import (
     Mode,
     advance_replay_clock,
+    align_rig_health,
     bake_replay_planes,
     build_replay_sbs_cache,
     can_replay,
@@ -101,6 +102,7 @@ def _no_ball_reason(result: ev.EventResult) -> str:
     """Plain-language why Call/replay was skipped after a Pi motion clip."""
     msg = (result.message or "").lower()
     n_frames = int(getattr(result, "n_frames", 0) or len(getattr(result, "frames_l", []) or []))
+    n_stereo = int(getattr(result, "n_stereo", 0) or 0)
     if "yolo_hits=0" in msg or "yolo_hits=0/" in msg.replace(" ", ""):
         return (
             f"Motion clip ({n_frames} frames) but no ball found — "
@@ -110,11 +112,11 @@ def _no_ball_reason(result: ev.EventResult) -> str:
         return "Clip files unreadable — check the share"
     if n_frames and n_frames < ev.MIN_TRACK_FRAMES:
         return f"Clip too short ({n_frames} frames) — not a shot"
+    # Ball seen but Call gate wants stereo / crossing
+    if event_ball_evidence(result) and n_stereo < 2 and result.crossing_xyz is None:
+        return "no stereo / weak 3D — staying on live (I still opens Replay)"
     if "no stereo" in msg or result.banner in ("NO 3D", "NO DEPTH"):
-        return (
-            "No ball locked for replay — motion only, "
-            "or ball not visible to the detector"
-        )
+        return "No 3D lock — staying on live"
     return "No ball evidence in clip — staying on live"
 
 
@@ -269,14 +271,31 @@ def run_from_pi(
             v_left=v_ang, v_right=v_ang,
             snap_l=snap_l, snap_r=snap_r,
         )
+        measured = None
+        try:
+            est, _ = plane.estimate_posts_from_clicks(clicks, P1, P2)
+            if est is not None:
+                measured = float(est[0])
+        except Exception:  # noqa: BLE001
+            measured = None
+        health_lvl, health_msg = align_rig_health(
+            clicks,
+            baseline_m=baseline,
+            behind_m=behind,
+            measured_span_m=measured,
+        )
         finish = (
             f"Plane locked  {baseline:.2f}m — Enter to process clip"
             if current_pkg is not None and not align_from_live
             else f"Plane locked  {baseline:.2f}m — Enter for live"
         )
-        _flash(finish, 3.5)
         print(f"  {note}")
+        print(f"  Rig  [{health_lvl}] {health_msg}")
         print(f"  Align locked - {finish}")
+        if health_lvl == "warn":
+            _flash(f"Plane locked — check: {health_msg}", 5.0)
+        else:
+            _flash(finish, 3.5)
         return True
 
     # Align-on-event video caps
@@ -384,6 +403,11 @@ def run_from_pi(
             img_w, img_h = vl.shape[1], vl.shape[0]
             wr, hr = vr.shape[1], vr.shape[0]
             P1, P2, Po1, Po2, focal_px, focal_r = build_projs(img_w, img_h, wr, hr)
+        # Same stereo gate as local live (stacked / looking-up → allow mono)
+        stereo_gate = not (
+            clicks.looks_like_stacked_posts()
+            or clicks.stereo_width_unusable(0.15)
+        )
         return ev.decide_from_video_files(
             package.left,
             package.right,
@@ -399,6 +423,8 @@ def run_from_pi(
             yolo_stride=1,
             rotate_deg=event_rotate,
             device=yolo_device,
+            require_stereo=stereo_gate,
+            z_plane=0.0,
             # Source mp4s already in pi_events; operator K keeps a copy
             auto_save=False,
         )
@@ -526,12 +552,34 @@ def run_from_pi(
                         replay=True,
                         queue_waiting=qn,
                     )
+                    xyz0 = None
+                    side0 = ""
+                    fx0 = getattr(result, "frame_xyz", None) or []
+                    if fx0 and fx0[0] is not None:
+                        xyz0 = fx0[0]
+                        side0 = plane.plane_side_label(xyz0[2])
+                    elif result.crossing_xyz is not None:
+                        xyz0 = result.crossing_xyz
+                        side0 = "crossing"
+                    shell.set_call_metrics(
+                        ui.format_frame_metrics(
+                            xyz0, pos_l, pos_r,
+                            side_label=side0,
+                            frame_i=0,
+                            frame_n=max(
+                                len(replay_sbs_cache), len(result.frames_l), 1,
+                            ),
+                            crossing_xyz=result.crossing_xyz,
+                            baseline_m=baseline,
+                            call_banner=copy.short,
+                        )
+                    )
                 # Reset AFTER Call open — otherwise catch-up skips the whole clip
                 replay_last_advance = time.time()
             except Exception as exc:  # noqa: BLE001
                 print(f"  ! Could not open Call window for replay: {exc}")
             return
-        # Motion-only / no ball evidence — stay on live
+        # Weak / no evidence — stay on live (Replay I still works)
         why = _no_ball_reason(result)
         print(
             f"  * DECISION  {copy.short}  - no replay  ({why})  "
@@ -598,6 +646,7 @@ def run_from_pi(
     preview_miss_since = 0.0
     preview_hz = 0.0
     preview_last_mt = 0.0
+    ir_hint_until = 0.0  # rate-limit dark LIVE toast
     stream_client: pstream.PreviewClient | None = None
     stream_host = str(getattr(settings, "preview_host", "") or "").strip()
     stream_port = int(getattr(settings, "preview_port", pstream.DEFAULT_PORT) or pstream.DEFAULT_PORT)
@@ -1086,6 +1135,23 @@ def run_from_pi(
                 preview_cache_l, preview_cache_r = undistort_pair(
                     preview[0], preview[1], lens,
                 )
+                # Dark / NOIR LIVE — same reminder as local live
+                if (
+                    aligned
+                    and phase == FromPiPhase.WAIT
+                    and now >= ir_hint_until
+                    and preview_cache_l is not None
+                ):
+                    med = float(
+                        np.median(cv2.cvtColor(preview_cache_l, cv2.COLOR_BGR2GRAY))
+                    )
+                    if med < 48.0:
+                        ir_hint_until = now + 45.0
+                        _flash(
+                            "Dark LIVE feed — add IR flood / light at the goal mouth",
+                            3.5,
+                        )
+                        print(f"  · Dark L median={med:.0f} — IR / light hint")
                 if stream_client is not None:
                     nfr = int(stream_client.frames)
                     if nfr != stream_frames_seen:
@@ -1838,6 +1904,9 @@ def run_from_pi(
                             side_label=distance_side,
                             frame_i=replay_idx,
                             frame_n=n_rep,
+                            crossing_xyz=getattr(last_event, "crossing_xyz", None),
+                            baseline_m=baseline,
+                            call_banner=getattr(last_event, "banner", "") or "",
                         )
                     )
                     shell.set_call_transport(
@@ -1930,13 +1999,20 @@ def run_from_pi(
                 go_start_menu()
                 key = -1
             if key in (1001, ord("[")):
-                o = cycle_and_save("left")
-                _flash(f"Left cam  {o.left.label()}  — saved (Pi LIVE follows ~1s)", 2.5)
+                # Writes cam_orient.json — Pi LIVE/clips pick it up (~1s)
+                o = cycle_and_save("left", base=load_cam_orient(reload=True))
+                _flash(
+                    f"Left cam  {o.left.label()}  — saved (Pi LIVE follows ~1s)",
+                    2.5,
+                )
                 print(f"  Cam orient  {o.label()}")
                 key = -1
             if key in (1002, ord("]")):
-                o = cycle_and_save("right")
-                _flash(f"Right cam  {o.right.label()}  — saved (Pi LIVE follows ~1s)", 2.5)
+                o = cycle_and_save("right", base=load_cam_orient(reload=True))
+                _flash(
+                    f"Right cam  {o.right.label()}  — saved (Pi LIVE follows ~1s)",
+                    2.5,
+                )
                 print(f"  Cam orient  {o.label()}")
                 key = -1
             # Leave CHECKING SHOT (Back / Close / Esc / Enter) — don't get stuck

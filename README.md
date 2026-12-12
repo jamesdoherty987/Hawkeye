@@ -104,6 +104,8 @@ python hawkeye.py --from-pi
 
 Laptop dials the Pi LIVE port and listens for clip uploads on `:8767` into `pi_events_dir`.
 
+**Keep laptop + Pi on the same git checkout** (or sync with `scripts/sync_to_pi.ps1`). Call/Align/decide run on the laptop — pull the latest Hawkeye code there. The Pi only needs a re-sync when `hawkeye/edge_capture.py` (or shared config) changes; UI-only laptop changes do not require a Pi reboot.
+
 **Per-camera rotate / flip:** In the live UI use **L ⟳** / **R ⟳** (cycles 90° / flip / 270°…). Saves `exports/stereo/cam_orient.json` and `C:\HawkeyeShare\cam_orient.json` so the Pi LIVE stream follows within ~1s. Re-Align after you change orientation.
 
 #### In the app
@@ -121,6 +123,18 @@ Stop Pi with **Ctrl+C**.
 Edit **`hawkeye.toml`** for rig geometry (`gaa_goal`, baseline, behind), FOV, YOLO, motion, etc. Alignment snaps save to `exports/stereo/plane.json`. CLI overrides toml.
 
 Camera pick order (local live): CLI → last saved pair → first two devices that open.
+
+### Stereo geometry (do not “fix” in software)
+
+World frame used by triangulation:
+
+- **Posts / green mouth** at **Z = 0**
+- **Cameras** at **Z = −behind** (a few cm behind the wood), looking into the field (**+Z**)
+- Ball path for a shot: **+Z (field) → 0 (plane) → −Z (through)**
+
+Mount cams **behind the goal**, not on the field side. Wrong-side mounts make Call Z look “behind” the green plane; do **not** add ad-hoc Z offsets (`+radius`, `z_plane=−behind`, etc.) to paper over that.
+
+Align draws the green overlay with a convenience `behind=0` model so the posts don’t slide when you change lens offset — triangulation still uses the real camera poses.
 
 ### Flow
 
@@ -167,6 +181,7 @@ python tools/review_video.py dataset/football/videos/football_000003.mp4
 python tools/extract_frames.py
 python tools/test_detect.py
 python tools/run_demo_goal.py   # stereo GOAL demo (also Start → Demo clip)
+python tools/validate_shots.py  # known-shot Call check (samples/validation)
 python tools/track_video.py dataset/football/videos/football_000003.mp4
 python tools/stereo_record.py --left 0 --right 1
 python tools/plane_overlay.py --left 0 --right 1

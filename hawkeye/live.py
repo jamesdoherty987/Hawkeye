@@ -51,8 +51,10 @@ from hawkeye.ball_physics import BallFlightModel
 from hawkeye.app_common import (
     Mode,
     advance_replay_clock,
+    align_rig_health,
     build_replay_sbs_cache,
     can_replay,
+    event_ball_evidence,
     lock_align_geometry as _lock_align_geometry,
 
     nudge_click_pts as _nudge_click_pts,
@@ -355,6 +357,25 @@ def run_yolo_pair(
     return det_l, det_r
 
 
+def _moving_ball_hit(det_l, det_r, track_l: CamTrackState, track_r: CamTrackState) -> bool:
+    """
+    True when CHECK should arm REC.
+
+    Require a YOLO hit that fusion tied to motion (yolo+motion / yolo+crop).
+    Bare static YOLO (posts, brackets) must not start a clip that ends before
+    the real ball arrives.
+    """
+    if det_l is None and det_r is None:
+        return False
+    for tr, det in ((track_l, det_l), (track_r, det_r)):
+        if det is None:
+            continue
+        src = str(getattr(tr, "source", "") or "")
+        if "motion" in src or "crop" in src:
+            return True
+    return False
+
+
 def _start_record_from_hit(
     record: ev.RecordBuffer,
     preroll: ev.PreRoll,
@@ -646,10 +667,12 @@ def main() -> int:
     preferred_replay_speed = 1.0  # sticky — restart / new replay keep last choice
     replay_last_advance = 0.0
     replay_sbs_cache: list[np.ndarray] = []
+    ir_hint_until = 0.0  # rate-limit dark-feed / IR toast
     result_until = 0.0  # RESULT hold only when used; replay does not auto-close
     motion_cool_until = 0.0  # ignore motion after false CHECK
     yolo_stride_i = 0
     last_yolo_dets: tuple = (None, None)
+    decide_clip_frames = 0  # frames in the clip currently being decided
     raw_wh_l = (
         int(getattr(settings, "capture_width", plane.DEFAULT_CAM_W)),
         int(getattr(settings, "capture_height", plane.DEFAULT_CAM_H)),
@@ -782,6 +805,9 @@ def main() -> int:
     ae_l = ae_r = None
     cap_l = cap_r = None
     video_n = 0
+    video_play_fps = 0.0
+    video_next_t = 0.0  # wall-clock deadline for next file-frame advance
+    video_eof = False  # offline clips play once — freeze on last frame
     try:
         if want_video:
             path_l = plane.resolve_media_path(args.video_left, "Video")
@@ -793,6 +819,17 @@ def main() -> int:
             src_label_l, src_label_r = path_l.name, path_r.name
             video_n = min(plane.video_frame_count(cap_l), plane.video_frame_count(cap_r))
             plane.seek_videos(cap_l, cap_r, 0, video_n)
+            # Pace to source capture rate — uncapped file reads run ~90fps on Mac
+            # and break motion / Kalman / decide timing that assume real time.
+            video_play_fps = min(
+                plane.resolve_video_play_fps(cap_l, path_l),
+                plane.resolve_video_play_fps(cap_r, path_r),
+            )
+            fps_ema = float(video_play_fps)
+            print(
+                f"  Playback paced at {video_play_fps:.1f} fps "
+                f"({video_n} frames ≈ {video_n / max(video_play_fps, 1.0):.1f}s, play once)"
+            )
             # File playback: skip camera AE (no UVC exposure controls)
             ae_enabled = False
         else:
@@ -852,8 +889,17 @@ def main() -> int:
 
         lens = load_lens_calib()
         cam_orient = load_cam_orient(reload=True)
+        # Offline clips: prefer sidecar meta orient (raw UVC + capture rotate/flip)
+        video_orient_locked = False
+        if want_video:
+            from hawkeye.cam_orient import orient_from_clip_meta
+            meta_o = orient_from_clip_meta(path_l.parent / "meta.json")
+            if meta_o is not None:
+                cam_orient = meta_o
+                video_orient_locked = True
+                print(f"  Orient     {cam_orient.label()}  (clip meta)")
         # Seed from CLI/global if no saved per-cam file yet
-        if cam_orient.path is None:
+        if not video_orient_locked and cam_orient.path is None:
             from hawkeye.cam_orient import CamOrient, SideOrient, save_cam_orient
             side = SideOrient(rotate_deg=rotate_deg, flip_ud=flip_ud).normalized()
             cam_orient = CamOrient(
@@ -861,7 +907,8 @@ def main() -> int:
                 right=SideOrient(**side.to_dict()),
             )
             save_cam_orient(cam_orient)
-        print(f"  Orient     {cam_orient.label()}")
+        if not video_orient_locked:
+            print(f"  Orient     {cam_orient.label()}")
         view_l = orient_side(probe_l, "left", cam_orient)
         view_r = orient_side(probe_r, "right", cam_orient)
         view_l, view_r = undistort_pair(view_l, view_r, lens)
@@ -965,11 +1012,28 @@ def main() -> int:
             invalidate_plane_cache()
             just_locked = True
             persist_plane_if_ready()
-            _flash(
-                f"Plane locked  {baseline:.2f}m — Enter when yellow looks right",
-                3.5,
+            measured = None
+            try:
+                est, _ = plane.estimate_posts_from_clicks(clicks, cur_p1, cur_p2)
+                if est is not None:
+                    measured = float(est[0])
+            except Exception:  # noqa: BLE001
+                measured = None
+            health_lvl, health_msg = align_rig_health(
+                clicks,
+                baseline_m=baseline,
+                behind_m=behind,
+                measured_span_m=measured,
             )
             print(f"  {note}")
+            print(f"  Rig  [{health_lvl}] {health_msg}")
+            if health_lvl == "warn":
+                _flash(f"Plane locked — check: {health_msg}", 5.0)
+            else:
+                _flash(
+                    f"Plane locked  {baseline:.2f}m — Enter when yellow looks right",
+                    3.5,
+                )
             return True
 
         def ensure_plane_overlays(
@@ -1214,13 +1278,15 @@ def main() -> int:
 
         def leave_start() -> None:
             """Enter app from splash — Align if needed, else Play."""
-            nonlocal mode, show_help, started, return_mode
+            nonlocal mode, show_help, started, return_mode, video_next_t, video_eof
             started = True
             show_help = False
             if shell is not None:
                 shell.show_main()
             if want_video and cap_l is not None and cap_r is not None:
                 plane.seek_videos(cap_l, cap_r, 0, video_n)
+                video_next_t = 0.0
+                video_eof = False
             if snap_l is not None and snap_r is not None:
                 enter_watch()
                 print("  -> WATCH")
@@ -1267,20 +1333,30 @@ def main() -> int:
             if shell is not None:
                 shell.request_quit()
 
+        def _ui_sleep(s: float) -> bool:
+            """Pump Qt during waits so Quit/Close respond. False = quit."""
+            if shell is not None:
+                return bool(shell.sleep(s))
+            time.sleep(s)
+            return True
+
         while shell.running:
             worker.pump()
+            force_rec_end = False
 
             # ── Start screen: no video advance / no processing ──────────────
             if mode == Mode.START and not started:
                 # Never surface a decide result while parked on Start
                 _ = worker.pop_result()
                 shell.render()
+                if not shell.running:
+                    break
                 key = shell.poll_key()
                 if key in (ord("q"), ord("Q")):
                     break
                 if key == 27:
-                    # Esc on Start does nothing — Q quits
-                    continue
+                    # Esc on Start = Quit (same as Quit button)
+                    break
                 if key == 1003:  # KEY_DEMO
                     launch_demo_clip()
                     continue
@@ -1297,6 +1373,7 @@ def main() -> int:
             if done is not None:
                 last_event = done
                 processing_hint = False
+                decide_clip_frames = 0
                 copy = ui.explain_call(
                     done.banner,
                     call_value=done.call.value,
@@ -1306,7 +1383,7 @@ def main() -> int:
                     f"  Event -> {copy.short}  "
                     f"({done.message})  saved={done.saved_path}"
                 )
-                # Instant replay when motion clip has any ball evidence
+                # Instant replay only with stereo / crossing evidence
                 if should_open_instant_replay(done):
                     _prep_replay(done)
                     _flash(
@@ -1348,13 +1425,21 @@ def main() -> int:
                                         side_label=side0,
                                         frame_i=0,
                                         frame_n=len(replay_sbs_cache),
+                                        crossing_xyz=done.crossing_xyz,
+                                        baseline_m=baseline,
+                                        call_banner=copy.short,
                                     )
                                 )
                     except Exception as exc:  # noqa: BLE001
                         print(f"  ! Could not open Call window for replay: {exc}")
                 else:
+                    why = (
+                        "no stereo / weak 3D"
+                        if event_ball_evidence(done)
+                        else "no ball in clip"
+                    )
                     _flash(
-                        f"{copy.short} — no ball in clip, staying on watch",
+                        f"{copy.short} — {why}, staying on watch",
                         3.0,
                     )
                     enter_watch()
@@ -1389,13 +1474,8 @@ def main() -> int:
                         replay_sbs_cache = []
                 n_rep = min(n_rep, len(replay_sbs_cache) or n_rep)
                 clip_fps = float(getattr(last_event, "clip_fps", 0) or 0) or max(fps_ema, 12.0)
-                if want_video and cap_l is not None:
-                    try:
-                        vf = float(plane.video_fps(cap_l) or 0.0)
-                        if vf >= 8.0:
-                            clip_fps = vf
-                    except Exception:
-                        pass
+                if want_video and video_play_fps >= 8.0:
+                    clip_fps = float(video_play_fps)
                 clip_fps = float(np.clip(clip_fps, 8.0, 60.0))
                 now_rep = time.time()
                 replay_idx, replay_auto, replay_last_advance = advance_replay_clock(
@@ -1413,36 +1493,80 @@ def main() -> int:
                 ring_call = last_event.call.value
                 view_l, view_r = frame_l, frame_r
             elif mode != Mode.RESULT:
-                if want_video:
+                if want_video and video_eof and frame_l is not None and frame_r is not None:
+                    # Hold last raw frame, but re-orient so L/R ⟳ still works
+                    view_l = orient_side(frame_l, "left", cam_orient)
+                    view_r = orient_side(frame_r, "right", cam_orient)
+                    view_l, view_r = undistort_pair(view_l, view_r, lens)
+                    if not _ui_sleep(0.03):
+                        break
+                elif want_video:
+                    # Hold to source FPS so offline clips behave like live capture.
+                    if video_play_fps >= 5.0:
+                        period = 1.0 / video_play_fps
+                        now_p = time.time()
+                        if video_next_t <= 0.0:
+                            video_next_t = now_p
+                        delay = video_next_t - now_p
+                        if delay > 0.0:
+                            if not _ui_sleep(min(delay, period)):
+                                break
+                        now_p = time.time()
+                        video_next_t += period
+                        if video_next_t < now_p - period:
+                            video_next_t = now_p + period
                     ok_l, next_l = plane.read_cam(cap_l)
                     ok_r, next_r = plane.read_cam(cap_r)
+                    if not ok_l or next_l is None or not ok_r or next_r is None:
+                        video_eof = True
+                        print("  Video ended (play once — no loop)")
+                        _flash("Clip finished", 2.0)
+                        if (
+                            mode == Mode.PLAY
+                            and play_phase == ev.PlayPhase.RECORD
+                            and len(record.frames_l) >= ev.MIN_TRACK_FRAMES
+                        ):
+                            force_rec_end = True
+                            record.note_flight_motion(time.time())
+                        elif view_l is None or view_r is None:
+                            if not _ui_sleep(0.02):
+                                break
+                            continue
+                        # else: fall through with frozen view_l/view_r
+                    else:
+                        if ae_l is not None and ae_enabled:
+                            next_l = ae_l.process(next_l)
+                        if ae_r is not None and ae_enabled:
+                            next_r = ae_r.process(next_r)
+                        frame_l, frame_r = next_l, next_r
+                        raw_wh_l = (frame_l.shape[1], frame_l.shape[0])
+                        raw_wh_r = (frame_r.shape[1], frame_r.shape[0])
+                        if not video_orient_locked:
+                            cam_orient = load_cam_orient()
+                        view_l = orient_side(frame_l, "left", cam_orient)
+                        view_r = orient_side(frame_r, "right", cam_orient)
+                        view_l, view_r = undistort_pair(view_l, view_r, lens)
                 else:
                     # Best-effort L/R time sync (refresh older cam once).
                     ok_l, next_l, ok_r, next_r, _skew, _paired = plane.read_synced_pair(
                         cap_l, cap_r,
                     )
-                if want_video and (not ok_l or next_l is None or not ok_r or next_r is None):
-                    plane.seek_videos(cap_l, cap_r, 0, video_n)
-                    ok_l, next_l = plane.read_cam(cap_l)
-                    ok_r, next_r = plane.read_cam(cap_r)
-                    track_l.reset()
-                    track_r.reset()
-                    motion_l, motion_r = _make_motion()
-                    motion_hits = 0
-                if not ok_l or next_l is None or not ok_r or next_r is None:
-                    time.sleep(0.02)
-                    continue
-                if ae_l is not None and ae_enabled:
-                    next_l = ae_l.process(next_l)
-                if ae_r is not None and ae_enabled:
-                    next_r = ae_r.process(next_r)
-                frame_l, frame_r = next_l, next_r
-                raw_wh_l = (frame_l.shape[1], frame_l.shape[0])
-                raw_wh_r = (frame_r.shape[1], frame_r.shape[0])
-                cam_orient = load_cam_orient()
-                view_l = orient_side(frame_l, "left", cam_orient)
-                view_r = orient_side(frame_r, "right", cam_orient)
-                view_l, view_r = undistort_pair(view_l, view_r, lens)
+                    if not ok_l or next_l is None or not ok_r or next_r is None:
+                        if not _ui_sleep(0.02):
+                            break
+                        continue
+                    if ae_l is not None and ae_enabled:
+                        next_l = ae_l.process(next_l)
+                    if ae_r is not None and ae_enabled:
+                        next_r = ae_r.process(next_r)
+                    frame_l, frame_r = next_l, next_r
+                    raw_wh_l = (frame_l.shape[1], frame_l.shape[0])
+                    raw_wh_r = (frame_r.shape[1], frame_r.shape[0])
+                    if not video_orient_locked:
+                        cam_orient = load_cam_orient()
+                    view_l = orient_side(frame_l, "left", cam_orient)
+                    view_r = orient_side(frame_r, "right", cam_orient)
+                    view_l, view_r = undistort_pair(view_l, view_r, lens)
             elif view_l is None or view_r is None:
                 # RESULT with no frozen frame yet — grab one
                 if want_video:
@@ -1453,13 +1577,18 @@ def main() -> int:
                         cap_l, cap_r,
                     )
                 if ok_l and next_l is not None and ok_r and next_r is not None:
-                    cam_orient = load_cam_orient()
+                    if not video_orient_locked:
+                        cam_orient = load_cam_orient()
                     view_l = orient_side(next_l, "left", cam_orient)
                     view_r = orient_side(next_r, "right", cam_orient)
                     view_l, view_r = undistort_pair(view_l, view_r, lens)
 
             if view_l is None or view_r is None:
-                time.sleep(0.02)
+                if shell is not None:
+                    if not shell.sleep(0.02):
+                        break
+                else:
+                    time.sleep(0.02)
                 continue
 
             # Size / focal can change if rotate flips portrait; refresh cache then
@@ -1511,6 +1640,15 @@ def main() -> int:
                 and snap_r is not None
                 and clicks.both_posts_ready()
             )
+
+            # Dark / NOIR feed — toast rarely (README IR advice)
+            if mode == Mode.PLAY and aligned and time.time() >= ir_hint_until:
+                med = float(np.median(cv2.cvtColor(view_l, cv2.COLOR_BGR2GRAY)))
+                if med < 48.0:
+                    ir_hint_until = time.time() + 45.0
+                    _flash("Dark feed — add IR flood / light at the goal mouth", 3.5)
+                    print(f"  · Dark L median={med:.0f} — IR / light hint")
+
             # During Align: only show yellow posts after BOTH far+near are locked
             # (otherwise it looks like one-post Align is already finished).
             if show_plane and mode != Mode.START:
@@ -1610,26 +1748,33 @@ def main() -> int:
                         motion_hits = 0
                         print("  motion -> CHECK")
                         det_l, det_r = _maybe_yolo(force=True)
-                        if det_l is not None or det_r is not None:
+                        # Arm only on a mover-confirmed ball (not static phantom YOLO)
+                        if _moving_ball_hit(det_l, det_r, track_l, track_r):
                             n_pre = _start_record_from_hit(
                                 record, preroll, now, view_l, view_r, det_l, det_r,
                             )
+                            if has_motion:
+                                record.note_flight_motion(now)
                             play_phase = ev.PlayPhase.RECORD
                             phase_name = "REC"
                             yolo_stride_i = 0
+                            _flash("Ball detected — recording", 1.8)
                             print(f"  ball → REC  (preroll={n_pre})")
 
                 elif play_phase == ev.PlayPhase.CONFIRM:
                     preroll.push(view_l, view_r)
                     phase_name = "CHECK"
                     det_l, det_r = _maybe_yolo()
-                    if det_l is not None or det_r is not None:
+                    if _moving_ball_hit(det_l, det_r, track_l, track_r):
                         n_pre = _start_record_from_hit(
                             record, preroll, now, view_l, view_r, det_l, det_r,
                         )
+                        if has_motion:
+                            record.note_flight_motion(now)
                         play_phase = ev.PlayPhase.RECORD
                         phase_name = "REC"
                         yolo_stride_i = 0
+                        _flash("Ball detected — recording", 1.8)
                         print(f"  ball → REC  (preroll={n_pre})")
                     elif now > confirm_until:
                         play_phase = ev.PlayPhase.WATCH
@@ -1659,11 +1804,32 @@ def main() -> int:
                         # Placeholder dets — quality retrack replaces before decide
                         record.dets.append(ev.FrameDet(det_l=None, det_r=None))
                         if moving:
-                            record.last_det_l = now
-                            record.last_det_r = now
+                            record.note_flight_motion(now)
                     rec_frames_ui = len(record.frames_l)
 
-                    if record.both_lost(now, lost_s) or len(record.frames_l) >= max_frames:
+                    # Ghost arm (YOLO hit, then silence before the real flight):
+                    # drop buffer and keep watching so we don't decide on preroll-only.
+                    wait_flight_s = max(float(confirm_s) + 1.0, float(lost_s) + 1.5)
+                    if record.false_arm_timeout(now, wait_flight_s):
+                        print(
+                            f"  REC cancel — no flight motion after arm "
+                            f"({len(record.frames_l)} frames)"
+                        )
+                        record.clear()
+                        preroll.clear()
+                        play_phase = ev.PlayPhase.WATCH
+                        track_l.reset()
+                        track_r.reset()
+                        last_yolo_dets = (None, None)
+                        motion_cool_until = now + motion_cooldown_s
+                        _flash("False arm — still watching", 1.2)
+                        continue
+
+                    if (
+                        force_rec_end
+                        or record.both_lost(now, lost_s)
+                        or len(record.frames_l) >= max_frames
+                    ):
                         n = len(record.frames_l)
                         if n >= ev.MIN_TRACK_FRAMES and record.frames_l:
                             bw = record.frames_l[0].shape[1]
@@ -1678,48 +1844,39 @@ def main() -> int:
                             Pb2 = make_proj_for_side(
                                 "right", pos_r, h_right, v_angle, fx_r, br, bhr,
                             )
-                            # Offline video: use file FPS so replay matches source timing
+                            # Offline video: use paced source FPS (not Mac loop rate)
                             decide_fps = float(fps_ema)
-                            if want_video and cap_l is not None:
-                                try:
-                                    vf = float(plane.video_fps(cap_l) or 0.0)
-                                    if vf >= 8.0:
-                                        decide_fps = vf
-                                except Exception:
-                                    pass
-                            # Quality retrack: YOLO+motion every recorded frame
-                            # (live REC may have been coarse; decide/replay must not be)
+                            if want_video and video_play_fps >= 8.0:
+                                decide_fps = float(video_play_fps)
+                            # Quality retrack runs on the decide worker (UI stays live)
                             decide_dets = list(record.dets)
-                            if ensure_model() and model is not None:
-                                _flash("Quality retrack — every frame…", 2.0)
+                            do_retrack = bool(ensure_model() and model is not None)
+                            stereo_gate = not (
+                                clicks.looks_like_stacked_posts()
+                                or clicks.stereo_width_unusable(0.15)
+                            )
+                            if do_retrack:
+                                _flash("Processing — quality retrack…", 2.0)
                                 print(
-                                    f"  · Quality retrack on {n} frames "
-                                    f"(YOLO every frame, conf≤{track_conf:.2f})…"
+                                    f"  · Quality retrack queued ({n} frames, "
+                                    f"conf≤{track_conf:.2f}"
+                                    f"{'' if stereo_gate else ', mono fallback'})"
                                 )
-                                try:
-                                    decide_dets, st = ev.track_clip_quality(
-                                        record.frames_l, record.frames_r,
-                                        model=model,
-                                        ball_classes=ball_classes,
-                                        imgsz=yolo_imgsz,
-                                        conf=track_conf,
-                                        device=plane.resolve_yolo_device(),
-                                        P1=Pb1, P2=Pb2,
-                                        pos_l=pos_l, pos_r=pos_r,
-                                    )
-                                    print(
-                                        f"  · Retrack done  hits "
-                                        f"L={st.get('hits_l')} R={st.get('hits_r')} "
-                                        f"both={st.get('hits_both')} / {st.get('n')}"
-                                    )
-                                except Exception as exc:  # noqa: BLE001
-                                    print(f"  ! Quality retrack failed, using live dets: {exc}")
-                                    decide_dets = list(record.dets)
+                            # Posts / green at Z=0; cams at Z=−behind.
                             ok = worker.submit(
                                 decide_dets, record.frames_l, record.frames_r,
                                 Pb1, Pb2, pos_l, pos_r, baseline, decide_fps,
+                                z_plane=0.0,
+                                quality_retrack=do_retrack,
+                                model=model if do_retrack else None,
+                                ball_classes=ball_classes,
+                                imgsz=yolo_imgsz,
+                                conf=track_conf,
+                                require_stereo=stereo_gate,
                             )
                             processing_hint = True
+                            decide_clip_frames = int(n)
+                            _flash("Ball locked — processing…", 2.5)
                             if ok:
                                 print(f"  REC end → decide ({n} frames)")
                             else:
@@ -1945,6 +2102,13 @@ def main() -> int:
                                 side_label=distance_side,
                                 frame_i=replay_idx,
                                 frame_n=n_rep,
+                                crossing_xyz=(
+                                    last_event.crossing_xyz if last_event else None
+                                ),
+                                baseline_m=baseline,
+                                call_banner=(
+                                    last_event.banner if last_event else ""
+                                ),
                             )
                         )
                         shell.set_call_transport(
@@ -1971,17 +2135,28 @@ def main() -> int:
                         )
                     except Exception:
                         pass
-            elif live_ball_busy:
-                # Stay on live cams — small loading strip as early as CHECK/REC
+            elif live_ball_busy or worker.busy or processing_hint:
+                # Stay on live cams — clear status while we detect / decide
                 if worker.busy or processing_hint:
-                    load_msg = "Preparing replay…"
-                    load_hint = "Working out the call · Close / Esc to stay on live"
+                    load_msg = "Ball locked — working out the call…"
+                    if decide_clip_frames > 0:
+                        load_hint = (
+                            f"Quality-tracking {decide_clip_frames} frames · "
+                            "replay opens when ready"
+                        )
+                    else:
+                        load_hint = (
+                            "Tracking every frame · replay opens when ready"
+                        )
                 elif play_phase == ev.PlayPhase.RECORD:
-                    load_msg = "Recording — replay coming…"
-                    load_hint = "Clip buffering · Close / Esc dismisses this notice"
+                    n_rec = len(record.frames_l)
+                    load_msg = "Ball detected — recording…"
+                    load_hint = (
+                        f"{n_rec} frames · call runs when the ball leaves view"
+                    )
                 else:
-                    load_msg = "Possible ball — checking…"
-                    load_hint = "Confirming shot · Close / Esc dismisses this notice"
+                    load_msg = "Motion — confirming ball…"
+                    load_hint = "Checking both cameras for the ball"
                 shell.set_loading(True, load_msg, hint=load_hint)
                 if mode not in (Mode.RESULT, Mode.REPLAY):
                     shell.hide_call()
@@ -2059,6 +2234,8 @@ def main() -> int:
                         drag_last.pop(side, None)
 
             shell.render()
+            if not shell.running:
+                break
             key = shell.poll_key()
             if key in (255, -1):
                 key = -1
@@ -2189,10 +2366,16 @@ def main() -> int:
                     replay_idx = min(n_rep - 1, replay_idx + 5)
                     replay_last_advance = time.time()
             elif key in (ord("a"), ord("A")) and mode not in (Mode.HELP, Mode.REPLAY, Mode.START):
+                # Re-line always restarts the wizard — mis-clicks must not stick
                 show_help = False
                 result_until = 0.0
+                clicks.clear()
+                snap_l = snap_r = None
+                just_locked = False
+                invalidate_plane_cache()
                 mode = Mode.ALIGN
-                print("  → ALIGN")
+                _flash("Re-line — mark FAR then NEAR posts on both cameras", 2.5)
+                print("  → ALIGN (cleared clicks)")
             elif key in (10, 13, ord("p"), ord("P"), 27):  # Enter / P / Esc
                 if mode == Mode.HELP:
                     show_help = False
@@ -2291,20 +2474,34 @@ def main() -> int:
                 else:
                     _flash("Mark far + near on both cameras first", 2.0)
             elif key in (1001,):
-                o = cycle_and_save("left")
-                rotate_deg = o.left.rotate_deg
-                flip_ud = o.left.flip_ud
-                _flash(f"Left cam  {o.left.label()}", 2.0)
-                print(f"  Cam orient  {o.label()}")
+                # Cycle from on-screen orient (clip meta), not a stale cam_orient.json
+                cam_orient = cycle_and_save("left", base=cam_orient)
+                video_orient_locked = True
+                rotate_deg = cam_orient.left.rotate_deg
+                flip_ud = cam_orient.left.flip_ud
+                invalidate_plane_cache()
+                if frame_l is not None and frame_r is not None:
+                    view_l = orient_side(frame_l, "left", cam_orient)
+                    view_r = orient_side(frame_r, "right", cam_orient)
+                    view_l, view_r = undistort_pair(view_l, view_r, lens)
+                _flash(f"Left cam  {cam_orient.left.label()}", 2.0)
+                print(f"  Cam orient  {cam_orient.label()}")
             elif key in (1002,):
-                o = cycle_and_save("right")
-                _flash(f"Right cam  {o.right.label()}", 2.0)
-                print(f"  Cam orient  {o.label()}")
+                cam_orient = cycle_and_save("right", base=cam_orient)
+                video_orient_locked = True
+                invalidate_plane_cache()
+                if frame_l is not None and frame_r is not None:
+                    view_l = orient_side(frame_l, "left", cam_orient)
+                    view_r = orient_side(frame_r, "right", cam_orient)
+                    view_l, view_r = undistort_pair(view_l, view_r, lens)
+                _flash(f"Right cam  {cam_orient.right.label()}", 2.0)
+                print(f"  Cam orient  {cam_orient.label()}")
             elif key in (ord("o"), ord("O")):
-                # Cycle both cams together — keep L/R matched (not independent steps)
-                o = cycle_both_matched_and_save()
-                rotate_deg = o.left.rotate_deg
-                flip_ud = o.left.flip_ud
+                # Cycle both cams together — keep L/R matched
+                cam_orient = cycle_both_matched_and_save(base=cam_orient)
+                video_orient_locked = True
+                rotate_deg = cam_orient.left.rotate_deg
+                flip_ud = cam_orient.left.flip_ud
                 clicks.clear()
                 snap_l = snap_r = None
                 just_locked = False
@@ -2315,7 +2512,7 @@ def main() -> int:
                 show_help = False
                 mode = Mode.ALIGN
                 invalidate_plane_cache()
-                print(f"  Cam orient  {o.label()} → ALIGN")
+                print(f"  Cam orient  {cam_orient.label()} → ALIGN")
             elif key in (ord("r"), ord("R")) and mode == Mode.ALIGN:
                 h_left = float(cfg.H_ANGLE_DEG)
                 h_right = -float(cfg.H_ANGLE_DEG)

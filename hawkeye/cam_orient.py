@@ -119,6 +119,43 @@ def default_paths() -> list[Path]:
     ]
 
 
+def orient_from_clip_meta(meta_path: Path | str | None) -> CamOrient | None:
+    """
+    Build CamOrient from an edge/event meta.json (rotate_left_deg / flip_*).
+
+    Offline --video-* clips are raw UVC frames; meta records the orient used
+    at capture. Returns None when meta is missing or has no rotate fields.
+    """
+    if meta_path is None:
+        return None
+    p = Path(meta_path)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not any(
+        k in data
+        for k in (
+            "rotate_left_deg", "rotate_right_deg", "rotate_deg",
+            "flip_left", "flip_right", "flip_ud",
+        )
+    ):
+        return None
+    rot = int(data.get("rotate_deg", cfg.SIDEWAYS_ROTATE_DEG))
+    flip = bool(data.get("flip_ud", cfg.FLIP_UD))
+    left = SideOrient(
+        rotate_deg=int(data.get("rotate_left_deg", rot)),
+        flip_ud=bool(data.get("flip_left", flip)),
+    ).normalized()
+    right = SideOrient(
+        rotate_deg=int(data.get("rotate_right_deg", rot)),
+        flip_ud=bool(data.get("flip_right", flip)),
+    ).normalized()
+    return CamOrient(left=left, right=right, path=p)
+
+
 def load_cam_orient(
     path: Path | str | None = None,
     *,
@@ -228,24 +265,29 @@ def cycle_side(orient: CamOrient, side: str) -> CamOrient:
     return CamOrient(left=orient.left, right=new_side, path=orient.path, mtime=orient.mtime)
 
 
-def cycle_and_save(side: str) -> CamOrient:
-    o = cycle_side(load_cam_orient(reload=True), side)
-    save_cam_orient(o)
-    return o
+def cycle_and_save(side: str, base: CamOrient | None = None) -> CamOrient:
+    """
+    Advance one camera and save.
+
+    Pass ``base`` to cycle from the on-screen orient (clip meta / live memory).
+    Without it, reloads from cam_orient.json.
+    """
+    cur = base if base is not None else load_cam_orient(reload=True)
+    return save_cam_orient(cycle_side(cur, side))
 
 
-def cycle_both_matched_and_save() -> CamOrient:
+def cycle_both_matched_and_save(base: CamOrient | None = None) -> CamOrient:
     """
     Advance left one step and copy that orient onto right.
 
     Legacy O key = both cams together (not two independent cycles).
     """
-    o = cycle_side(load_cam_orient(reload=True), "left")
+    cur = base if base is not None else load_cam_orient(reload=True)
+    o = cycle_side(cur, "left")
     matched = CamOrient(
         left=o.left,
         right=SideOrient(rotate_deg=o.left.rotate_deg, flip_ud=o.left.flip_ud),
         path=o.path,
         mtime=o.mtime,
     )
-    save_cam_orient(matched)
-    return matched
+    return save_cam_orient(matched)

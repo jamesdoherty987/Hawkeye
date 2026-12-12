@@ -273,6 +273,58 @@ def print_mode_banner(mode: str, detail: str = "") -> None:
     print(line)
 
 
+def align_rig_health(
+    clicks: plane.ClickState,
+    *,
+    baseline_m: float,
+    behind_m: float,
+    measured_span_m: float | None = None,
+) -> tuple[str, str]:
+    """
+    One-line Align health after lock.
+
+    Returns (level, message) where level is ok | warn | bad.
+    Warns on collapsed stereo width / stacked looking-up; reminds behind-goal mount.
+    """
+    half = float(baseline_m) * 0.5
+    bits = [
+        f"width {float(baseline_m):.2f}m",
+        f"behind {float(behind_m) * 100:.0f}cm",
+        f"posts ±{half:.2f}m",
+    ]
+    if measured_span_m is not None and float(measured_span_m) > 0.01:
+        bits.append(f"stereo~{float(measured_span_m):.2f}m")
+
+    stacked = bool(clicks.looks_like_stacked_posts())
+    span = float(measured_span_m) if measured_span_m is not None else 0.0
+    collapsed = bool(clicks.stereo_width_unusable(span))
+
+    if collapsed and not stacked:
+        return (
+            "warn",
+            " · ".join(bits)
+            + " — stereo width collapsed (check L/R swap or field-side cams)",
+        )
+    if stacked:
+        return (
+            "ok",
+            " · ".join(bits)
+            + " — looking-up / stacked posts OK · cams must be behind the goal",
+        )
+    # Far/near image order hint: from behind goal, far post is across the mouth
+    sep = clicks.far_near_image_sep_px()
+    if sep is not None and max(float(sep[0]), float(sep[1])) < 25.0:
+        return (
+            "warn",
+            " · ".join(bits)
+            + " — far/near marks almost overlap (re-click posts)",
+        )
+    return (
+        "ok",
+        " · ".join(bits) + " — cams behind goal, facing field",
+    )
+
+
 def event_has_ball(result) -> bool:
     """True if YOLO saw a ball on at least one frame (either camera)."""
     dets = getattr(result, "dets", None) or []
@@ -310,13 +362,26 @@ def can_replay(result) -> bool:
 
 def should_open_instant_replay(result) -> bool:
     """
-    Auto-open Call after decide when frames exist and there is ball evidence.
+    Auto-open Call after decide when the clip has real stereo / a crossing.
 
-    Replay button / I still uses can_replay() so motion clips remain reviewable.
+    YOLO-only or sparse NO_3D clips stay on live with a toast — Replay (I) can
+    still open them manually via can_replay().
     """
     if not can_replay(result):
         return False
-    return bool(event_ball_evidence(result))
+    if not event_ball_evidence(result):
+        return False
+    n_stereo = int(getattr(result, "n_stereo", 0) or 0)
+    if getattr(result, "crossing_xyz", None) is not None:
+        return True
+    if n_stereo >= 2:
+        return True
+    # Decisive banners with almost no 3D still get a Call (rare)
+    call = getattr(result, "call", None)
+    name = (getattr(call, "value", None) or str(call or "")).upper()
+    if name in ("GOAL", "WIDE", "POST"):
+        return n_stereo >= 1
+    return False
 
 
 # Rebuilt only when clip size / align changes — stamping every replay frame

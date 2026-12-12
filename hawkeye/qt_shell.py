@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Callable
+import time
 
 import cv2
 import numpy as np
@@ -269,18 +270,18 @@ QLabel#camTitleActive {
 }
 QLabel#status { font-size: 17px; color: #f0f0f4; }
 QFrame#loadingBar {
-    background-color: #1e1a14;
-    border: 1px solid #5a4a28;
+    background-color: #241c10;
+    border: 1px solid #c4892a;
     border-radius: 10px;
 }
 QLabel#loadingText {
-    font-size: 15px;
-    font-weight: 600;
-    color: #f0aa50;
+    font-size: 16px;
+    font-weight: 700;
+    color: #ffc060;
 }
 QLabel#loadingHint {
-    font-size: 12px;
-    color: #9a9ea6;
+    font-size: 13px;
+    color: #c8b090;
 }
 QPushButton#loadingCancel {
     background-color: #2a2a30;
@@ -332,15 +333,16 @@ QPushButton#ctaDone {
 QPushButton#ctaDone:hover { background-color: #8ad69c; }
 QWidget#callWin { background-color: #141418; }
 QLabel#callTitle { font-size: 22px; font-weight: 700; }
-QLabel#callDetail { font-size: 13px; color: #9a9ea6; }
+QLabel#callDetail { font-size: 13px; color: #9a9ea6; padding: 0 2px; }
 QLabel#callMetrics {
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 600;
     color: #e8ecf2;
     background-color: #1c1e26;
     border: 1px solid #3a3f4a;
     border-radius: 6px;
-    padding: 6px 10px;
+    padding: 10px 14px;
+    margin: 2px 0 4px 0;
 }
 QLabel#callFrame {
     font-size: 12px;
@@ -533,22 +535,27 @@ class CallPage(QWidget):
         self.detail = QLabel("")
         self.detail.setObjectName("callDetail")
         self.detail.setWordWrap(True)
-        self.detail.setMaximumHeight(36)
+        self.detail.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum,
+        )
 
         self.image = QLabel()
         self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.image.setMinimumHeight(520)
+        self.image.setMinimumHeight(360)
         self.image.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.image.setStyleSheet(
             "background-color: #0e0e12; border: 1px solid #2a2c34; border-radius: 8px;"
         )
 
-        # Per-frame distance / XYZ — one compact line above controls
+        # Crossing + XYZ strip under the video (must not be height-capped)
         self.metrics = QLabel("")
         self.metrics.setObjectName("callMetrics")
         self.metrics.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.metrics.setWordWrap(True)
-        self.metrics.setMaximumHeight(48)
+        self.metrics.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum,
+        )
+        self.metrics.setMinimumHeight(64)
         self.metrics.hide()
 
         self.timeline = QSlider(Qt.Orientation.Horizontal)
@@ -1069,6 +1076,7 @@ class MainWindow(QMainWindow):
         self.btn_demo.setVisible(demo_ok)
         self.btn_quit_start = QPushButton("Quit")
         self.btn_quit_start.setFixedWidth(110)
+        self.btn_quit_start.setToolTip("Exit Hawkeye")
         self.btn_quit_start.clicked.connect(self._quit_clicked)
         start_row.addWidget(self.btn_start)
         start_row.addWidget(self.btn_config)
@@ -1163,13 +1171,13 @@ class MainWindow(QMainWindow):
         # Small loading strip — stay on live cams; no full-screen Call takeover
         self.loading_bar = QFrame()
         self.loading_bar.setObjectName("loadingBar")
-        self.loading_bar.setFixedHeight(52)
+        self.loading_bar.setFixedHeight(58)
         load_row = QHBoxLayout(self.loading_bar)
-        load_row.setContentsMargins(14, 8, 14, 8)
+        load_row.setContentsMargins(16, 8, 14, 8)
         load_row.setSpacing(12)
-        self.loading_text = QLabel("Loading…")
+        self.loading_text = QLabel("Ball detected…")
         self.loading_text.setObjectName("loadingText")
-        self.loading_hint = QLabel("Replay opens when ready")
+        self.loading_hint = QLabel("Recording / processing — replay opens when ready")
         self.loading_hint.setObjectName("loadingHint")
         load_copy = QVBoxLayout()
         load_copy.setSpacing(0)
@@ -1231,10 +1239,11 @@ class MainWindow(QMainWindow):
         self.btn_i = QPushButton("I  Replay")
         self.btn_enter = QPushButton("Enter")
         self.btn_close = QPushButton("Close")
-        self.btn_close.setToolTip("Close overlay / loading (Esc)")
+        self.btn_close.setToolTip("Close → Start / dismiss overlay (Esc)")
         self.btn_home = QPushButton("Home")
         self.btn_home.setToolTip("Back to Start menu")
-        self.btn_q = QPushButton("Q  Quit")
+        self.btn_q = QPushButton("Quit")
+        self.btn_q.setToolTip("Exit Hawkeye")
         self.btn_d.clicked.connect(lambda: self._push_key(ord("d")))
         self.btn_a.clicked.connect(lambda: self._push_key(ord("a")))
         self.btn_rot_l.clicked.connect(lambda: self._push_key(self.KEY_ROT_L))
@@ -1318,7 +1327,7 @@ class MainWindow(QMainWindow):
         return cfg
 
     def _close_clicked(self) -> None:
-        """Always-available Close: leave Call/loading/Align, else same as Enter."""
+        """Always-available Close: leave Call/loading/Align, else back to Start."""
         if getattr(self, "page", "") == "call":
             self._push_key(13)
         elif getattr(self, "loading_bar", None) is not None and self.loading_bar.isVisible():
@@ -1326,7 +1335,8 @@ class MainWindow(QMainWindow):
         elif getattr(self, "align_strip", None) is not None and self.align_strip.isVisible():
             self._push_key(27)
         else:
-            self._push_key(13)
+            # Live Watch / Play — Esc returns to Start
+            self._push_key(27)
 
     def _push_key(self, code: int) -> None:
         self._keys.append(int(code))
@@ -1338,8 +1348,10 @@ class MainWindow(QMainWindow):
         self._speeds.append(float(speed))
 
     def _quit_clicked(self) -> None:
-        self._push_key(ord("q"))
+        # Flag first so the live loop exits even if close is delayed
         self._quit = True
+        self._keys.clear()
+        self._keys.append(ord("q"))
         self.close()
 
     def _on_cam_mouse(self, side: str, x: int, y: int, kind: str, dragging: bool) -> None:
@@ -1357,10 +1369,7 @@ class MainWindow(QMainWindow):
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self._push_key(13)
         elif key == Qt.Key.Key_Escape:
-            # Esc while fullscreen (not on Call) exits fullscreen first
-            if self.isFullScreen() and self.stack.currentIndex() != self.PAGE_CALL:
-                self.showNormal()
-                return
+            # Esc always leaves (Close). F11 toggles fullscreen — don't eat Esc.
             self._push_key(27)
         elif key == Qt.Key.Key_Home:
             self._push_key(self.KEY_HOME)
@@ -1471,6 +1480,22 @@ class HawkeyeShell:
     def render(self) -> None:
         if self.app is not None:
             self.app.processEvents()
+
+    def sleep(self, seconds: float) -> bool:
+        """
+        Sleep while pumping Qt so Quit/Close stay responsive.
+        Returns False if the user quit during the wait.
+        """
+        end = time.time() + max(0.0, float(seconds))
+        while time.time() < end:
+            if not self.running:
+                return False
+            self.render()
+            left = end - time.time()
+            if left <= 0.0:
+                break
+            time.sleep(min(0.016, left))
+        return self.running
 
     def show_start(self) -> None:
         self._page = "start"
@@ -1808,12 +1833,13 @@ class HawkeyeShell:
                 phase_tag = "LEFT"
             else:
                 phase_tag = "RIGHT"
+            checklist = "FAR post → NEAR post → Enter when yellow matches wood"
             w.align_steps.setText(
                 "  ".join(dots)
                 + (
-                    "   READY"
+                    f"   READY  ·  {checklist}"
                     if ready
-                    else f"   {phase_tag}  {min(step + 1, 8)}/8"
+                    else f"   {phase_tag}  {min(step + 1, 8)}/8  ·  {checklist}"
                 )
             )
             w.align_title.setText(
@@ -1822,9 +1848,9 @@ class HawkeyeShell:
             w.align_detail.setText(
                 s.align_detail
                 or (
-                    "Plane locked from your posts · drag to nudge · Enter finishes"
+                    "Plane locked · drag to nudge · cams behind goal · Enter finishes"
                     if ready
-                    else ""
+                    else checklist
                 )
             )
             if getattr(w, "btn_align_back", None) is not None:
@@ -1855,11 +1881,25 @@ class HawkeyeShell:
             if getattr(w, "btn_align_back", None) is not None:
                 w.btn_align_back.hide()
 
-        # Footer Close only when it does something useful (loading / Align leave)
+        # Close on every screen (live, Align, loading, Call) — not the same as Quit
         if getattr(w, "btn_close", None) is not None:
-            show_close = bool(s.loading or aligning)
-            w.btn_close.setVisible(show_close)
-            w.btn_close.setEnabled(show_close)
+            w.btn_close.setVisible(True)
+            w.btn_close.setEnabled(True)
+            if s.loading:
+                w.btn_close.setText("Close")
+                w.btn_close.setToolTip("Dismiss processing — stay on live (Esc)")
+            elif aligning:
+                w.btn_close.setText("Close")
+                w.btn_close.setToolTip("Leave Align (Esc)")
+            elif s.call_visible:
+                w.btn_close.setText("Close")
+                w.btn_close.setToolTip("Close Call / replay → live (Enter / Esc)")
+            else:
+                w.btn_close.setText("Close")
+                w.btn_close.setToolTip("Close → Start menu (Esc)")
+        if getattr(w, "btn_q", None) is not None:
+            w.btn_q.setText("Quit")
+            w.btn_q.setToolTip("Exit Hawkeye")
 
     def poll_key(self) -> int:
         if self.win is not None and self.win._keys:
