@@ -202,47 +202,38 @@ def lock_align_geometry(
     snap_l: np.ndarray | None,
     snap_r: np.ndarray | None,
 ) -> tuple[
-    float | None,
+    bool,
     np.ndarray | None,
     np.ndarray | None,
     str,
 ]:
     """
-    Both-post Align → measured baseline + overlay snaps.
+    Both-post Align → overlay snaps only.
 
-    Returns (new_baseline, snap_l, snap_r, note) on success.
-    Looking up the goal / side-entry near post: stereo mouth width is often
-    unusable; we lock overlays to the clicks and keep the config goal width
-    (note starts with "stacked_view"). Other stereo failures still return
-    (None, …, error).
+    Absolute scale is always hawkeye.toml / CLI ``baseline_m`` (never rewritten
+    from post triangulation). Returns (ok, snap_l, snap_r, note).
     """
     if not clicks.both_posts_ready():
-        return None, snap_l, snap_r, "Need far+near bar/sky marks on both cameras (8 clicks)"
+        return False, snap_l, snap_r, "Need far+near bar/sky marks on both cameras (8 clicks)"
 
-    est, note = plane.estimate_posts_from_clicks(clicks, P1, P2)
-    used_config_width = False
-    if est is None:
-        if (
-            note.startswith("stacked_view")
-            or clicks.looks_like_stacked_posts()
-            or clicks.stereo_width_unusable(0.0)
-        ):
-            new_baseline = float(_baseline)
-            used_config_width = True
-            note = (
-                f"stacked_view — config width {new_baseline:.3f}m "
-                f"(wonky/side near post or stacked view; "
-                f"stereo can't measure mouth width) "
-                f"[{note}]"
-            )
-            print(f"  Plane lock stacked view — {note}")
-        else:
-            return None, snap_l, snap_r, note
-    else:
-        new_baseline, _lx, _rx = est
+    # Optional sanity check — failures other than stacked/side view still block lock
+    _est, check_note = plane.estimate_posts_from_clicks(clicks, P1, P2)
+    if _est is None and not (
+        check_note.startswith("stacked_view")
+        or clicks.looks_like_stacked_posts()
+        or clicks.stereo_width_unusable(0.0)
+    ):
+        return False, snap_l, snap_r, check_note
 
-    half = new_baseline / 2.0
+    baseline = float(_baseline)
+    half = baseline / 2.0
     y_hi = max(float(extend_up), plane.POST_RAY_Y_HI * 0.25, 8.0)
+    note = f"overlay snaps · config width {baseline:.3f}m"
+    if _est is not None:
+        measured, _lx, _rx = _est
+        note = f"{note} (Align stereo ~{float(measured):.3f}m ignored for scale)"
+    elif check_note:
+        note = f"{note} [{check_note}]"
 
     # Snap each cam to its far upright; near is often too short for a stable snap
     aff_l, _m, snote_l, _px = plane.overlay_snap_to_clicks(
@@ -255,7 +246,7 @@ def lock_align_geometry(
         if aff_l is not None:
             snote_l = f"(near) {snote_l}"
     if aff_l is None:
-        return None, snap_l, snap_r, f"Left overlay snap failed — {snote_l}"
+        return False, snap_l, snap_r, f"Left overlay snap failed — {snote_l}"
     print(f"  Left overlay  {snote_l}")
 
     aff_r, _m, snote_r, _px = plane.overlay_snap_to_clicks(
@@ -268,14 +259,11 @@ def lock_align_geometry(
         if aff_r is not None:
             snote_r = f"(near) {snote_r}"
     if aff_r is None:
-        return None, snap_l, snap_r, f"Right overlay snap failed — {snote_r}"
+        return False, snap_l, snap_r, f"Right overlay snap failed — {snote_r}"
     print(f"  Right overlay  {snote_r}")
 
-    if used_config_width:
-        print(f"  Plane locked (stacked view)  {note}")
-    else:
-        print(f"  Plane locked from posts  {note}")
-    return float(new_baseline), aff_l, aff_r, note
+    print(f"  Plane locked from posts  {note}")
+    return True, aff_l, aff_r, note
 
 
 def print_mode_banner(mode: str, detail: str = "") -> None:
@@ -497,3 +485,103 @@ def bake_replay_planes(
             snap_l=snap_l, snap_r=snap_r, clicks=clicks,
             align_wh=align_wh,
         )
+
+
+def advance_replay_clock(
+    *,
+    replay_idx: int,
+    n_frames: int,
+    replay_auto: bool,
+    replay_speed: float,
+    replay_last_advance: float,
+    clip_fps: float,
+    now: float,
+    max_catch_up: int = 12,
+) -> tuple[int, bool, float]:
+    """
+    Advance replay to stay on wall-clock time (VLC-like).
+
+    If the UI fell behind, jump multiple frames in one tick so the ball box
+    stays on the frame that matches the clock — never a stale previous box.
+    """
+    if not replay_auto or n_frames < 1:
+        return int(replay_idx), bool(replay_auto), float(replay_last_advance)
+    fps = float(np.clip(float(clip_fps) or 15.0, 8.0, 60.0))
+    step_s = (1.0 / fps) / max(0.15, float(replay_speed))
+    if step_s <= 1e-9:
+        return int(replay_idx), bool(replay_auto), float(replay_last_advance)
+    elapsed = float(now) - float(replay_last_advance)
+    steps = int(elapsed / step_s) if elapsed > 0.0 else 0
+    steps = max(0, min(int(max_catch_up), steps))
+    idx = int(replay_idx)
+    auto = bool(replay_auto)
+    last = float(replay_last_advance)
+    if steps > 0:
+        idx = min(n_frames - 1, idx + steps)
+        last += steps * step_s
+        # Avoid huge drift after a long hitch
+        if now - last > step_s * 2.0:
+            last = now - step_s
+        if idx >= n_frames - 1:
+            auto = False
+            idx = n_frames - 1
+    return idx, auto, last
+
+
+def build_replay_sbs_cache(
+    result,
+    *,
+    Po1: np.ndarray,
+    Po2: np.ndarray,
+    pos_ol: np.ndarray,
+    pos_or: np.ndarray,
+    baseline: float,
+    extend_up: float,
+    snap_l: np.ndarray | None,
+    snap_r: np.ndarray | None,
+    clicks: plane.ClickState,
+    align_wh: tuple[int, int] | None = None,
+) -> list[np.ndarray]:
+    """
+    Pre-render side-by-side replay frames: plane + trail + ball box per index.
+
+    Playback then only blits cache[i] (+ light chrome), so Call stays smooth and
+    the yellow box is locked to the same frame as the image (no paint lag).
+    """
+    from hawkeye import ui  # local — avoid import cycles at module load
+
+    frames_l = list(getattr(result, "frames_l", None) or [])
+    frames_r = list(getattr(result, "frames_r", None) or [])
+    n = min(len(frames_l), len(frames_r))
+    if n < 1:
+        return []
+    dets = list(getattr(result, "dets", None) or [])
+    planes_baked = bool(getattr(result, "planes_baked", False))
+    uv_l = getattr(result, "frame_uv_l", None)
+    uv_r = getattr(result, "frame_uv_r", None)
+    cross_l = getattr(result, "crossing_uv_l", None)
+    cross_r = getattr(result, "crossing_uv_r", None)
+    out: list[np.ndarray] = []
+    for i in range(n):
+        fl = frames_l[i].copy()
+        fr = frames_r[i].copy()
+        if not planes_baked:
+            stamp_replay_planes(
+                fl, fr,
+                Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+                baseline=baseline, extend_up=extend_up,
+                snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                align_wh=align_wh,
+            )
+        ui.paint_triangulation_trail(
+            fl, uv_l, i, crossing_uv=cross_l,
+        )
+        ui.paint_triangulation_trail(
+            fr, uv_r, i, crossing_uv=cross_r,
+        )
+        if i < len(dets):
+            fd = dets[i]
+            ui.paint_ball_det(fl, getattr(fd, "det_l", None))
+            ui.paint_ball_det(fr, getattr(fd, "det_r", None))
+        out.append(plane.side_by_side_full(fl, fr)[0])
+    return out

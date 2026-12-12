@@ -34,8 +34,12 @@ Motion → YOLO → decide all happen on this PC.
 ### 2) Offline video pair (no cameras)
 
 ```bash
+python tools/run_demo_goal.py   # bundled samples/demo_goal (known GOAL)
+# or any pair:
 python hawkeye.py --video-left exports/stereo/pairs/pair_…_left.mp4 --video-right exports/stereo/pairs/pair_…_right.mp4
 ```
+
+From the Start screen: **Demo clip**. **Home** / Esc returns to Start (Q still quits).
 
 ### 3) Pi → laptop (Ethernet) — **usual day-to-day run**
 
@@ -162,6 +166,7 @@ python tools/record_video.py
 python tools/review_video.py dataset/football/videos/football_000003.mp4
 python tools/extract_frames.py
 python tools/test_detect.py
+python tools/run_demo_goal.py   # stereo GOAL demo (also Start → Demo clip)
 python tools/track_video.py dataset/football/videos/football_000003.mp4
 python tools/stereo_record.py --left 0 --right 1
 python tools/plane_overlay.py --left 0 --right 1

@@ -19,6 +19,15 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from hawkeye.compute import (
+    configure_runtime,
+    describe_compute,
+    warn_cpu_torch_with_nvidia,
+)
+
+_COMPUTE = configure_runtime(edge=False)
+warn_cpu_torch_with_nvidia()
+
 from hawkeye import clip_stream as cstream
 from hawkeye import event_package as pkg
 from hawkeye import event_pipeline as ev
@@ -27,19 +36,28 @@ from hawkeye import stereo_plane_calib as plane
 from hawkeye import ui
 from hawkeye.app_common import (
     Mode,
+    advance_replay_clock,
+    bake_replay_planes,
+    build_replay_sbs_cache,
+    can_replay,
+    event_ball_evidence,
     lock_align_geometry,
     nudge_click_pts,
     pin_from_clicks,
     print_mode_banner,
-    event_ball_evidence,
-    can_replay,
     should_open_instant_replay,
-    bake_replay_planes,
     stamp_replay_planes,
 )
+from hawkeye import demo_clip
 from hawkeye import preview_stream as pstream
 from hawkeye.qt_shell import HawkeyeShell
-from hawkeye.settings import AppSettings, goal_label
+from hawkeye.settings import (
+    AppSettings,
+    apply_settings,
+    goal_label,
+    resolve_goal_rig,
+    save_config_from_ui,
+)
 from hawkeye.cam_orient import cycle_and_save, load_cam_orient, orient_side
 from hawkeye.lens_calib import load_lens_calib, undistort_pair
 from hawkeye.stereo_calibrate import make_proj_for_side
@@ -146,11 +164,15 @@ def run_from_pi(
         h_right = float(data.get("h_right_deg", -abs(h_left)))
         v_ang = float(data.get("v_angle_deg", v_ang))
         extend_up = float(data.get("extend_up_m", extend_up))
-        if data.get("baseline_m") is not None and not gaa_mode:
-            # GAA flag wins — don't let an old compact/stacked plane.json
-            # shrink posts to ~0.18 m on a real pitch.
-            baseline = float(data["baseline_m"])
-            goal_txt = goal_label(gaa_mode, baseline, behind)
+        # baseline_m stays from settings/CLI — plane.json must not rewrite scale
+        if data.get("baseline_m") is not None:
+            stored_b = float(data["baseline_m"])
+            if abs(stored_b - baseline) > 0.05:
+                print(
+                    f"  plane.json baseline {stored_b:.3f}m ignored — "
+                    f"keeping config {baseline:.2f}m"
+                )
+        goal_txt = goal_label(gaa_mode, baseline, behind)
         rd = int(data.get("rotate_deg", rotate_deg))
         if rd in (0, 90, 270):
             rotate_deg = rd
@@ -179,8 +201,10 @@ def run_from_pi(
     popup_until = 0.0  # big Call decision card; clears when expired
     replay_idx = 0
     replay_auto = False  # user starts playback; no auto-run-off
-    replay_speed = 1.0  # 1.0 normal, 0.35 slow-mo
+    replay_speed = 1.0  # current clip speed
+    preferred_replay_speed = 1.0  # sticky across restart / new replays
     replay_last_advance = 0.0
+    replay_sbs_cache: list[np.ndarray] = []
     toast = ""
     toast_until = 0.0
     fps_ema = 30.0
@@ -221,21 +245,6 @@ def run_from_pi(
 
     P1, P2, Po1, Po2, focal_px, focal_r = build_projs(img_w, img_h, img_w, img_h)
 
-    def apply_baseline(new_baseline: float) -> None:
-        nonlocal baseline, pos_l, pos_r, pos_ol, pos_or, goal_txt
-        nonlocal P1, P2, Po1, Po2, focal_px, focal_r
-        baseline = float(new_baseline)
-        xyz_l2, xyz_r2 = cfg.camera_positions(baseline, behind)
-        pos_l = np.array(xyz_l2)
-        pos_r = np.array(xyz_r2)
-        xyz_ol2, xyz_or2 = cfg.camera_positions(baseline, 0.0)
-        pos_ol = np.array(xyz_ol2)
-        pos_or = np.array(xyz_or2)
-        goal_txt = goal_label(gaa_mode, baseline, behind)
-        P1, P2, Po1, Po2, focal_px, focal_r = build_projs(
-            img_w, img_h, img_w, img_h,
-        )
-
     def try_lock_plane_from_clicks() -> bool:
         nonlocal snap_l, snap_r, aligned, P1, P2, Po1, Po2, focal_px, focal_r
         if not clicks.both_posts_ready():
@@ -243,23 +252,14 @@ def run_from_pi(
         P1, P2, Po1, Po2, focal_px, focal_r = build_projs(
             img_w, img_h, img_w, img_h,
         )
-        new_b, sl, sr, note = lock_align_geometry(
+        ok, sl, sr, note = lock_align_geometry(
             clicks, P1, P2, Po1, Po2, baseline, extend_up, snap_l, snap_r,
         )
-        if new_b is None:
+        if not ok:
             short = note if len(note) <= 90 else note[:87] + "..."
             _flash(f"Lock failed — {short}", 4.5)
             print(f"  Plane lock failed — {note}")
             return False
-        # GAA width is known (6.5 m) — never let click triangulation overwrite it.
-        # Measuring is useful for custom/test goals only.
-        if gaa_mode:
-            print(
-                f"  Align measured ~{float(new_b):.3f}m — "
-                f"keeping GAA baseline {baseline:.2f}m",
-            )
-        else:
-            apply_baseline(new_b)
         snap_l, snap_r = sl, sr
         aligned = True
         plane.save_plane(
@@ -269,24 +269,11 @@ def run_from_pi(
             v_left=v_ang, v_right=v_ang,
             snap_l=snap_l, snap_r=snap_r,
         )
-        if gaa_mode:
-            finish = (
-                f"Plane locked  GAA {baseline:.2f}m — Enter to process clip"
-                if current_pkg is not None and not align_from_live
-                else f"Plane locked  GAA {baseline:.2f}m — Enter for live"
-            )
-        elif note.startswith("stacked_view"):
-            finish = (
-                f"Locked stacked view ({baseline:.2f}m config) — Enter to process"
-                if current_pkg is not None and not align_from_live
-                else f"Locked stacked view ({baseline:.2f}m config) — Enter for live"
-            )
-        else:
-            finish = (
-                "Plane locked — drag, Enter to process clip"
-                if current_pkg is not None and not align_from_live
-                else "Plane locked — drag, Enter for live view"
-            )
+        finish = (
+            f"Plane locked  {baseline:.2f}m — Enter to process clip"
+            if current_pkg is not None and not align_from_live
+            else f"Plane locked  {baseline:.2f}m — Enter for live"
+        )
         _flash(finish, 3.5)
         print(f"  {note}")
         print(f"  Align locked - {finish}")
@@ -428,7 +415,7 @@ def run_from_pi(
     def enter_result(result: ev.EventResult) -> None:
         nonlocal mode, phase, result_until, popup_until, last_event
         nonlocal replay_idx, replay_auto, replay_speed, replay_last_advance
-        nonlocal Po1, Po2, focal_px, focal_r, img_w, img_h
+        nonlocal Po1, Po2, focal_px, focal_r, img_w, img_h, replay_sbs_cache
         last_event = result
         copy = _explain(result)
         evidence = event_ball_evidence(result)
@@ -438,7 +425,7 @@ def run_from_pi(
             phase = FromPiPhase.REPLAY
             replay_idx = 0
             replay_auto = True
-            replay_speed = 1.0
+            replay_speed = float(preferred_replay_speed)
             replay_last_advance = time.time()
             result_until = 0.0
             popup_until = 0.0
@@ -456,7 +443,7 @@ def run_from_pi(
                 )
             else:
                 _flash(
-                    f"{copy.short} — Space pause · S slow · K save · Enter close",
+                    f"{copy.short} — scrub timeline · speeds 1–4 · Space play · Enter close",
                     4.0,
                 )
             # Keep clean frames for Save (K), then bake plane for replay
@@ -489,46 +476,42 @@ def run_from_pi(
             except Exception as exc:  # noqa: BLE001
                 print(f"  ! Replay plane bake failed: {exc}")
                 setattr(result, "planes_baked", False)
+            # Pre-bake Call frames (plane + ball box per index) for smooth play
+            t_bake = time.time()
+            try:
+                hl0, wl0 = result.frames_l[0].shape[:2]
+                hr0, wr0 = result.frames_r[0].shape[:2]
+                _p1, _p2, cPo1, cPo2, _, _ = build_projs(wl0, hl0, wr0, hr0)
+                replay_sbs_cache = build_replay_sbs_cache(
+                    result,
+                    Po1=cPo1, Po2=cPo2, pos_ol=pos_ol, pos_or=pos_or,
+                    baseline=baseline, extend_up=extend_up,
+                    snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                    align_wh=(align_w, align_h),
+                )
+                print(
+                    f"  · Replay cache ready "
+                    f"({len(replay_sbs_cache)} frames, "
+                    f"{(time.time() - t_bake) * 1000.0:.0f}ms)"
+                )
+            except Exception as exc:  # noqa: BLE001
+                replay_sbs_cache = []
+                print(f"  ! Replay cache bake failed: {exc}")
             # Open Call immediately with frame 0 (don't wait a loop tick)
             try:
-                fl = result.frames_l[0].copy()
-                fr = result.frames_r[0].copy()
-                if not getattr(result, "planes_baked", False):
-                    try:
-                        hl0, wl0 = fl.shape[:2]
-                        hr0, wr0 = fr.shape[:2]
-                        _p1, _p2, bake_Po1, bake_Po2, _, _ = build_projs(
-                            wl0, hl0, wr0, hr0,
-                        )
-                        stamp_replay_planes(
-                            fl, fr,
-                            Po1=bake_Po1, Po2=bake_Po2, pos_ol=pos_ol, pos_or=pos_or,
-                            baseline=baseline, extend_up=extend_up,
-                            snap_l=snap_l, snap_r=snap_r, clicks=clicks,
-                            align_wh=(align_w, align_h),
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        print(f"  ! Replay plane stamp failed: {exc}")
-                ui.paint_triangulation_trail(
-                    fl, getattr(result, "frame_uv_l", None), 0,
-                    crossing_uv=getattr(result, "crossing_uv_l", None),
-                )
-                ui.paint_triangulation_trail(
-                    fr, getattr(result, "frame_uv_r", None), 0,
-                    crossing_uv=getattr(result, "crossing_uv_r", None),
-                )
-                if result.dets:
-                    fd = result.dets[0]
-                    ui.paint_ball_det(fl, fd.det_l)
-                    ui.paint_ball_det(fr, fd.det_r)
-                canvas = plane.side_by_side_full(fl, fr)[0]
+                if replay_sbs_cache:
+                    canvas = replay_sbs_cache[0].copy()
+                else:
+                    fl = result.frames_l[0].copy()
+                    fr = result.frames_r[0].copy()
+                    canvas = plane.side_by_side_full(fl, fr)[0]
                 ui.draw_replay_chrome(
                     canvas,
                     copy.title,
                     copy.meaning,
                     copy.color,
                     frame_i=0,
-                    frame_n=len(result.frames_l),
+                    frame_n=max(len(replay_sbs_cache), len(result.frames_l), 1),
                     playing=True,
                     slow=False,
                     now=time.time(),
@@ -565,10 +548,12 @@ def run_from_pi(
 
     def enter_wait() -> None:
         nonlocal mode, phase, processing, current_pkg, last_poll_t, process_outcome
+        nonlocal replay_sbs_cache
         mode = Mode.PLAY
         phase = FromPiPhase.WAIT
         processing = False
         current_pkg = None
+        replay_sbs_cache = []
         process_outcome = {
             "id": process_id, "result": None, "error": None,
             "done": False, "started": False,
@@ -579,7 +564,7 @@ def run_from_pi(
         print("  -> LIVE watch  (waiting for next Pi clip)")
 
     def skip_checking_shot() -> None:
-        """Dismiss CHECKING SHOT without waiting for YOLO (user Skip / Esc)."""
+        """Dismiss in-flight check without waiting for YOLO (Close / Esc)."""
         nonlocal process_id, process_outcome, queue_waiting
         pkg_skip = current_pkg
         process_id += 1  # ignore in-flight YOLO when it finishes
@@ -588,11 +573,11 @@ def run_from_pi(
                 pkg.mark_done(
                     pkg_skip.path,
                     call="skipped",
-                    message="skipped by user during check",
+                    message="closed by user during check",
                 )
             except OSError as exc:
                 print(f"  ! Could not mark skipped: {exc}")
-            print(f"  · Skipped check  {pkg_skip.event_id}")
+            print(f"  · Closed check  {pkg_skip.event_id}")
         enter_wait()
         try:
             queue_waiting = pkg.count_ready(
@@ -601,9 +586,9 @@ def run_from_pi(
         except OSError:
             queue_waiting = max(0, queue_waiting)
         if queue_waiting > 0:
-            _flash(f"Skipped — opening next ({queue_waiting} waiting)", 2.0)
+            _flash(f"Closed — opening next ({queue_waiting} waiting)", 2.0)
         else:
-            _flash("Skipped — back to live", 1.5)
+            _flash("Closed — back to live", 1.5)
 
     # LIVE = TCP stream from Pi. Last good frames kept if a packet blips.
     preview_cache_l: np.ndarray | None = None
@@ -709,8 +694,8 @@ def run_from_pi(
         f"  Live      TCP {host_note}:{stream_port}  (arm/disarm on same socket)\n"
         f"  Clips     TCP inbox :{clip_port} → {events_dir}\n"
         f"  Detect    OFF until you press D\n"
-        f"  Call      Hawkeye Call window for analyze / replay (Enter closes)\n"
-        f"  Keys      A align  ·  D detect  ·  I replay  ·  Q quit\n"
+        f"  Call      Hawkeye Call window for analyze / replay (Close / Enter)\n"
+        f"  Keys      Start/Demo · Home · A align · D detect · I replay · Q quit\n"
         f"  Pi runs:  bash scripts/pi_session.sh   (or python -m hawkeye.edge)\n"
         f"  Folder    {events_dir}\n"
     )
@@ -726,8 +711,35 @@ def run_from_pi(
         int(settings.window_height),
         title="Hawkeye",
     )
-    shell.build(
-        start_info={
+    demo_ok = demo_clip.demo_available()
+
+    def _start_config_dict() -> dict:
+        raw_rig = (settings.raw or {}).get("rig", {})
+        try:
+            file_base = float(raw_rig.get("baseline_m", baseline))
+        except (TypeError, ValueError):
+            file_base = float(baseline)
+        try:
+            file_behind = float(raw_rig.get("behind_m", behind))
+        except (TypeError, ValueError):
+            file_behind = float(behind)
+        return {
+            "gaa_goal": bool(gaa_mode),
+            "baseline_m": float(baseline),
+            "behind_m": float(behind),
+            "custom_baseline_m": file_base,
+            "custom_behind_m": file_behind,
+            "h_angle_deg": float(h_left),
+            "v_angle_deg": float(v_ang),
+            "ball_diameter_m": float(settings.ball_diameter_m),
+            "live_imgsz": int(settings.live_imgsz),
+            "imgsz": int(yolo_imgsz),
+            "yolo_conf": float(conf),
+            "show_plane": bool(settings.show_plane),
+        }
+
+    def _start_info_dict() -> dict:
+        return {
             "plane_ready": aligned,
             "mode_label": "From Pi",
             "goal_txt": goal_txt,
@@ -737,16 +749,117 @@ def run_from_pi(
             "v_angle_deg": v_ang,
             "model_name": Path(model_path).name,
             "hint": (
-                "Enter / Start = live cameras   |   D = watch for shots   |   Q quit"
+                "Start = live from Pi   ·   Config = edit toml   ·   Q quit"
                 if aligned
-                else "Enter / Start = line up posts on live view   |   D later = detect"
+                else "Start = line up posts   ·   Config = edit toml   ·   Q quit"
             ),
+            "demo_available": demo_ok,
+            "config": _start_config_dict(),
         }
-    )
+
+    shell.build(start_info=_start_info_dict())
     if started:
         shell.show_main()
     else:
         shell.show_start()
+
+    def apply_ui_config(updates: dict) -> None:
+        nonlocal settings, baseline, behind, gaa_mode, goal_txt
+        nonlocal h_left, h_right, v_ang, yolo_imgsz, conf
+        nonlocal pos_l, pos_r, pos_ol, pos_or, P1, P2, Po1, Po2, focal_px, focal_r
+        nonlocal snap_l, snap_r, aligned
+        old_geo = (baseline, behind, h_left, v_ang, gaa_mode)
+        try:
+            settings = save_config_from_ui(updates, path=settings.source_path)
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"  ! Config save failed: {exc}")
+            return
+        baseline, behind, gaa_mode = resolve_goal_rig(settings)
+        settings.baseline_m = baseline
+        settings.behind_m = behind
+        settings.gaa_goal = gaa_mode
+        apply_settings(settings)
+        h_left = float(settings.h_angle_deg)
+        h_right = -abs(h_left)
+        v_ang = float(settings.v_angle_deg)
+        goal_txt = goal_label(gaa_mode, baseline, behind)
+        yolo_imgsz = max(160, int(settings.imgsz))
+        conf = float(settings.yolo_conf)
+        xyz_l2, xyz_r2 = cfg.camera_positions(baseline, behind)
+        pos_l = np.array(xyz_l2)
+        pos_r = np.array(xyz_r2)
+        xyz_ol2, xyz_or2 = cfg.camera_positions(baseline, 0.0)
+        pos_ol = np.array(xyz_ol2)
+        pos_or = np.array(xyz_or2)
+        P1, P2, Po1, Po2, focal_px, focal_r = build_projs(
+            img_w, img_h, img_w, img_h,
+        )
+        new_geo = (baseline, behind, h_left, v_ang, gaa_mode)
+        if new_geo != old_geo and (snap_l is not None or snap_r is not None):
+            snap_l = snap_r = None
+            aligned = False
+            try:
+                plane.save_plane(
+                    baseline, behind, abs(h_left), v_ang, extend_up,
+                    focal_px, img_w, img_h, clicks, event_rotate,
+                    h_left=h_left, h_right=h_right,
+                    v_left=v_ang, v_right=v_ang,
+                    snap_l=None, snap_r=None,
+                )
+            except OSError as exc:
+                print(f"  ! Could not clear plane snaps: {exc}")
+            print("  Config changed geometry — re-Align posts (A) before Start")
+        shell.update_start_info(_start_info_dict())
+        print(
+            f"  Config saved  baseline={baseline:.2f}m  behind={behind:.3f}m  "
+            f"H={h_left:.0f}° V={v_ang:.0f}°  imgsz={yolo_imgsz}  conf={conf:.3f}"
+        )
+
+    def go_start_menu() -> None:
+        """Leave Align / Call / check and return to Start without dangling work."""
+        nonlocal mode, started, phase, processing, detect_armed
+        nonlocal current_pkg, process_id, process_outcome, replay_sbs_cache
+        # Cancel in-flight check the same way Esc does during PROCESS
+        if phase == FromPiPhase.PROCESS and processing and current_pkg is not None:
+            process_id += 1
+            try:
+                pkg.mark_done(
+                    current_pkg.path,
+                    call="skipped",
+                    message="left to Start during check",
+                )
+            except OSError as exc:
+                print(f"  ! Could not mark skipped: {exc}")
+        close_align_caps()
+        close_call_window()
+        shell.set_loading(False)
+        processing = False
+        current_pkg = None
+        replay_sbs_cache = []
+        process_outcome = {
+            "id": process_id, "result": None, "error": None,
+            "done": False, "started": False,
+        }
+        if detect_armed:
+            detect_armed = False
+            _set_detect(False)
+        started = False
+        mode = Mode.START
+        phase = FromPiPhase.WAIT
+        shell.show_start()
+        print("  → START")
+
+    def launch_demo_clip() -> None:
+        """Spawn bundled demo in a new process, then quit this from-pi session."""
+        if not demo_clip.demo_available():
+            print("  ! Demo clip missing under samples/demo_goal/")
+            return
+        try:
+            demo_clip.spawn_demo_process()
+        except FileNotFoundError as exc:
+            print(f"  ! {exc}")
+            return
+        shell.request_quit()
 
     try:
         while shell.running:
@@ -759,8 +872,19 @@ def run_from_pi(
             if mode == Mode.START and not started:
                 shell.render()
                 key = shell.poll_key()
-                if key in (ord("q"), ord("Q"), 27):
+                if key in (ord("q"), ord("Q")):
                     break
+                if key == 27:
+                    # Esc on Start does nothing — Q quits
+                    continue
+                if key == 1003:  # KEY_DEMO
+                    launch_demo_clip()
+                    continue
+                if key == 1005:  # KEY_CONFIG
+                    cfg_updates = shell.poll_config()
+                    if cfg_updates:
+                        apply_ui_config(cfg_updates)
+                    continue
                 if key in (13, ord(" "), ord("p"), ord("P")):
                     started = True
                     mode = Mode.PLAY
@@ -875,12 +999,12 @@ def run_from_pi(
                 }
                 process_t0 = time.time()
                 _flash(
-                    "Checking the shot — Skip / Esc if you don't want to wait",
+                    "Checking the shot — Close / Esc to stay on live",
                     4.0,
                 )
                 print(
-                    f"  Analyzing {pkg_ref.event_id} (YOLO) in Hawkeye Call window\n"
-                    f"     Main window stays on LIVE dual feed  ·  Skip / Esc to dismiss"
+                    f"  Analyzing {pkg_ref.event_id} (YOLO)\n"
+                    f"     Live dual feed stays up  ·  Close / Esc dismisses check"
                 )
 
                 def _worker(
@@ -1288,41 +1412,9 @@ def run_from_pi(
                     ui.draw_toast(disp_l, toast)
                     ui.draw_toast(disp_r, toast)
 
-            # Call popup window: analyze / replay / result (does NOT replace LIVE)
+            # PROCESS: stay on LIVE with a small loading strip (no Call takeover)
             if phase == FromPiPhase.PROCESS and processing and current_pkg is not None:
-                elapsed = time.time() - process_t0
-                # Reuse frozen LIVE pair — don't rebuild HUD/plane for Call spinner
-                if disp_l is not None and disp_r is not None:
-                    call_l, call_r = disp_l, disp_r
-                else:
-                    call_l, call_r = _live_pair()
-                call_combo = plane.side_by_side_full(call_l, call_r)[0]
-                check_lines = [
-                    current_pkg.event_id,
-                    f"Elapsed {elapsed:.0f}s  -  often 20-90s on this laptop",
-                    "Main window keeps the live cameras",
-                ]
-                if queue_waiting > 0:
-                    check_lines.append(
-                        f"{queue_waiting} more clip"
-                        f"{'s' if queue_waiting != 1 else ''} waiting after this"
-                    )
-                else:
-                    check_lines.append(
-                        "This window will show GOAL / WIDE / NO DEPTH / ..."
-                    )
-                ui.draw_decision_popup(
-                    call_combo,
-                    "CHECKING SHOT",
-                    "Looking for the ball in both cameras",
-                    ui.WARN,
-                    now,
-                    lines=check_lines,
-                    queue_waiting=queue_waiting,
-                    footer="Skip / Esc — don't wait  |  live cameras keep running",
-                )
-                call_l = call_combo  # single canvas shown in call window
-                call_r = None
+                call_l = call_r = None
 
             elif (
                 phase == FromPiPhase.REPLAY
@@ -1334,52 +1426,51 @@ def run_from_pi(
                 if n < 1:
                     enter_wait()
                     continue
-                # Play at clip rate; cap catch-up so we don't jump to the end
+                if not replay_sbs_cache:
+                    try:
+                        hl0, wl0 = last_event.frames_l[0].shape[:2]
+                        hr0, wr0 = last_event.frames_r[0].shape[:2]
+                        _p1, _p2, cPo1, cPo2, _, _ = build_projs(wl0, hl0, wr0, hr0)
+                        replay_sbs_cache = build_replay_sbs_cache(
+                            last_event,
+                            Po1=cPo1, Po2=cPo2, pos_ol=pos_ol, pos_or=pos_or,
+                            baseline=baseline, extend_up=extend_up,
+                            snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                            align_wh=(align_w, align_h),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"  ! Replay cache bake failed: {exc}")
+                        replay_sbs_cache = []
+                n_play = min(n, len(replay_sbs_cache) or n)
                 clip_fps = float(getattr(last_event, "clip_fps", 0) or 0) or 15.0
                 clip_fps = float(np.clip(clip_fps, 8.0, 60.0))
-                step_s = (1.0 / clip_fps) / max(0.15, float(replay_speed))
-                if replay_auto:
-                    elapsed = now - replay_last_advance
-                    steps = int(elapsed / step_s) if step_s > 1e-6 else 0
-                    steps = max(0, min(2, steps))  # at most 2 frames per UI tick
-                    if steps > 0:
-                        replay_idx = min(n - 1, replay_idx + steps)
-                        replay_last_advance += steps * step_s
-                        if replay_idx >= n - 1:
-                            replay_auto = False
-                            replay_idx = n - 1
-                replay_idx = int(np.clip(replay_idx, 0, n - 1))
-                call_l = last_event.frames_l[replay_idx].copy()
-                call_r = last_event.frames_r[replay_idx].copy()
-                hl, wl = call_l.shape[:2]
-                hr, wr = call_r.shape[:2]
-                if not getattr(last_event, "planes_baked", False):
-                    _p1, _p2, bake_Po1, bake_Po2, _, _ = build_projs(
-                        wl, hl, wr, hr,
-                    )
-                    stamp_replay_planes(
-                        call_l, call_r,
-                        Po1=bake_Po1, Po2=bake_Po2, pos_ol=pos_ol, pos_or=pos_or,
-                        baseline=baseline, extend_up=extend_up,
-                        snap_l=snap_l, snap_r=snap_r, clicks=clicks,
-                        align_wh=(align_w, align_h),
-                    )
-                ui.paint_triangulation_trail(
-                    call_l, getattr(last_event, "frame_uv_l", None), replay_idx,
-                    crossing_uv=getattr(last_event, "crossing_uv_l", None),
+                replay_idx, replay_auto, replay_last_advance = advance_replay_clock(
+                    replay_idx=replay_idx,
+                    n_frames=n_play,
+                    replay_auto=replay_auto,
+                    replay_speed=replay_speed,
+                    replay_last_advance=replay_last_advance,
+                    clip_fps=clip_fps,
+                    now=now,
                 )
-                ui.paint_triangulation_trail(
-                    call_r, getattr(last_event, "frame_uv_r", None), replay_idx,
-                    crossing_uv=getattr(last_event, "crossing_uv_r", None),
-                )
-                if last_event.dets and replay_idx < len(last_event.dets):
-                    fd = last_event.dets[replay_idx]
-                    ui.paint_ball_det(call_l, fd.det_l)
-                    ui.paint_ball_det(call_r, fd.det_r)
-                if last_event.frame_xyz and replay_idx < len(last_event.frame_xyz):
-                    distance_xyz = last_event.frame_xyz[replay_idx]
-                    if distance_xyz:
-                        distance_side = plane.plane_side_label(distance_xyz[2])
+                replay_idx = int(np.clip(replay_idx, 0, n_play - 1))
+                # Prefer pre-baked SBS (ball box locked to this frame). Keep
+                # call_l/call_r only as a fallback for chrome path below.
+                if replay_sbs_cache:
+                    call_l = replay_sbs_cache[replay_idx]
+                    call_r = None  # single SBS canvas
+                else:
+                    call_l = last_event.frames_l[replay_idx].copy()
+                    call_r = last_event.frames_r[replay_idx].copy()
+                distance_xyz = None
+                distance_side = ""
+                fx = getattr(last_event, "frame_xyz", None) or []
+                if fx and 0 <= replay_idx < len(fx) and fx[replay_idx] is not None:
+                    distance_xyz = fx[replay_idx]
+                    distance_side = plane.plane_side_label(distance_xyz[2])
+                elif last_event.crossing_xyz is not None:
+                    distance_xyz = last_event.crossing_xyz
+                    distance_side = "crossing"
                 ball_call, banner, color = _call_style(last_event)
                 if last_event.banner == "NO 3D":
                     banner = "NO 3D"
@@ -1439,10 +1530,35 @@ def run_from_pi(
             call_canvas = None
             call_title = ""
             call_detail = ""
-            if phase == FromPiPhase.PROCESS and call_l is not None and call_r is None:
-                call_canvas = call_l
-                call_title = "CHECKING SHOT"
-                call_detail = "Looking for the ball in both cameras"
+            if (
+                phase == FromPiPhase.REPLAY
+                and call_l is not None
+                and call_r is None
+                and replay_sbs_cache
+            ):
+                # Pre-baked SBS: blit + light chrome only (ball box already locked)
+                try:
+                    call_canvas = call_l.copy()
+                    copy = _explain(last_event)
+                    call_title = copy.short or banner or "CALL"
+                    call_detail = copy.meaning
+                    plane.draw_flash_border(call_canvas, color, now, False)
+                    ui.draw_replay_chrome(
+                        call_canvas,
+                        copy.title,
+                        copy.meaning,
+                        copy.color,
+                        frame_i=replay_idx,
+                        frame_n=len(replay_sbs_cache),
+                        playing=replay_auto,
+                        slow=replay_speed < 0.75,
+                        now=now,
+                        queue_waiting=queue_waiting,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"  ! Call canvas blit failed: {exc}")
+                    call_canvas = call_l
+                    call_title = banner or "REPLAY"
             elif call_l is not None and call_r is not None and phase in (
                 FromPiPhase.REPLAY, FromPiPhase.RESULT,
             ):
@@ -1492,11 +1608,6 @@ def run_from_pi(
                             lines=ui.call_popup_lines(copy, eta_s=eta),
                             footer=foot,
                             queue_waiting=queue_waiting,
-                        )
-                    if distance_xyz is not None:
-                        ui.draw_distance_chip(
-                            call_canvas, distance_xyz, pos_l, pos_r,
-                            side_label=distance_side,
                         )
                 except Exception as exc:  # noqa: BLE001
                     print(f"  ! Call canvas build failed (showing raw frames): {exc}")
@@ -1577,11 +1688,11 @@ def run_from_pi(
                     keys = ["Click", "Z undo", "C restart", "Enter/Esc leave", "Q quit"]
             elif phase == FromPiPhase.PROCESS:
                 primary = (
-                    f"LIVE — Call is analyzing ({queue_waiting} queued)"
+                    f"Preparing replay…  ({queue_waiting} queued)"
                     if queue_waiting > 0
-                    else "LIVE — Call window is analyzing"
+                    else "Preparing replay…"
                 )
-                keys = ["Skip / Esc", "Q quit"]
+                keys = ["Close / Esc", "Q quit"]
             elif mode == Mode.RESULT:
                 eta = max(0.0, result_until - now) if result_until > now else 0.0
                 copy = _explain(last_event)
@@ -1598,14 +1709,14 @@ def run_from_pi(
                 nrep = max(len(last_event.frames_l) if last_event else 1, 1)
                 copy = _explain(last_event)
                 state = "PLAY" if replay_auto else "PAUSE"
-                spd = "SLOW" if replay_speed < 0.75 else "1x"
+                spd = f"{replay_speed:g}x"
                 if queue_waiting > 0:
                     primary = (
                         f"Replay {state} {spd}  {replay_idx + 1}/{nrep}  -  "
                         f"{copy.short}  ·  {queue_waiting} more waiting"
                     )
                     keys = [
-                        "Space pause", "S slow", "R restart", "K save",
+                        "scrub timeline", "Space play", "1-4 speed",
                         "Enter next", "Q quit",
                     ]
                 else:
@@ -1613,7 +1724,7 @@ def run_from_pi(
                         f"Replay {state} {spd}  {replay_idx + 1}/{nrep}  -  {copy.short}"
                     )
                     keys = [
-                        "Space play/pause", "S slow-mo", "R restart", "K save",
+                        "scrub timeline", "Space play", "1-4 speed",
                         "Enter close", "Q quit",
                     ]
             if phase == FromPiPhase.WAIT and detect_armed and queue_waiting > 0:
@@ -1686,14 +1797,24 @@ def run_from_pi(
                     else (f"preview {preview_hz:.1f}Hz" if preview_ok else "no preview")
                 ),
             )
+            if phase == FromPiPhase.PROCESS and processing:
+                qhint = (
+                    f"{queue_waiting} more waiting · Close / Esc to skip"
+                    if queue_waiting > 0
+                    else "Close / Esc to skip · replay opens when ready"
+                )
+                shell.set_loading(True, "Preparing replay…", hint=qhint)
+                if call_window_open:
+                    close_call_window()
+            else:
+                shell.set_loading(False)
+
             if call_canvas is not None and phase in (
-                FromPiPhase.PROCESS, FromPiPhase.REPLAY, FromPiPhase.RESULT,
+                FromPiPhase.REPLAY, FromPiPhase.RESULT,
             ):
                 shell.set_call_frame(call_canvas)
                 call_col = None
-                if last_event is not None and phase in (
-                    FromPiPhase.REPLAY, FromPiPhase.RESULT,
-                ):
+                if last_event is not None:
                     call_col = _explain(last_event).color
                 shell.show_call(
                     call_title or "CALL",
@@ -1701,10 +1822,36 @@ def run_from_pi(
                     color=call_col,
                     replay=(phase == FromPiPhase.REPLAY),
                     queue_waiting=queue_waiting,
-                    checking=(phase == FromPiPhase.PROCESS),
+                    checking=False,
                 )
+                if phase == FromPiPhase.REPLAY and last_event is not None:
+                    n_rep = (
+                        len(replay_sbs_cache) if replay_sbs_cache
+                        else max(len(last_event.frames_l), 1)
+                    )
+                    n_rep = max(n_rep, 1)
+                    shell.set_call_metrics(
+                        ui.format_frame_metrics(
+                            distance_xyz,
+                            pos_l,
+                            pos_r,
+                            side_label=distance_side,
+                            frame_i=replay_idx,
+                            frame_n=n_rep,
+                        )
+                    )
+                    shell.set_call_transport(
+                        frame_i=replay_idx,
+                        frame_n=n_rep,
+                        playing=replay_auto,
+                        speed=replay_speed,
+                    )
+                else:
+                    shell.set_call_metrics(None)
                 call_window_open = True
-            elif call_window_open:
+            elif call_window_open and phase not in (
+                FromPiPhase.REPLAY, FromPiPhase.RESULT,
+            ):
                 close_call_window()
 
             mouse_events = shell.poll_mouse()
@@ -1779,6 +1926,9 @@ def run_from_pi(
                 key = -1
             if key in (ord("q"), ord("Q")):
                 break
+            if key == 1004:  # KEY_HOME
+                go_start_menu()
+                key = -1
             if key in (1001, ord("[")):
                 o = cycle_and_save("left")
                 _flash(f"Left cam  {o.left.label()}  — saved (Pi LIVE follows ~1s)", 2.5)
@@ -1789,9 +1939,9 @@ def run_from_pi(
                 _flash(f"Right cam  {o.right.label()}  — saved (Pi LIVE follows ~1s)", 2.5)
                 print(f"  Cam orient  {o.label()}")
                 key = -1
-            # Skip CHECKING SHOT (Skip button / Esc / window X) — don't wait for YOLO
+            # Leave CHECKING SHOT (Back / Close / Esc / Enter) — don't get stuck
             if (
-                key in (27, ord("x"), ord("X"))
+                key in (10, 13, 27, ord("x"), ord("X"))
                 and phase == FromPiPhase.PROCESS
                 and processing
             ):
@@ -1810,6 +1960,17 @@ def run_from_pi(
                     )
                 else:
                     _flash("Replay closed — live cameras continue", 1.5)
+                key = -1
+            # Esc on idle live → Start menu (Q still quits)
+            if (
+                key == 27
+                and mode == Mode.PLAY
+                and phase == FromPiPhase.WAIT
+                and not processing
+                and not bool(getattr(shell.state, "loading", False))
+                and not bool(getattr(shell.state, "call_visible", False))
+            ):
+                go_start_menu()
                 key = -1
             if key in (ord("d"), ord("D")) and mode not in (Mode.ALIGN, Mode.REPLAY, Mode.RESULT):
                 detect_armed = not detect_armed
@@ -1905,6 +2066,18 @@ def run_from_pi(
                         enter_wait()
             if mode == Mode.REPLAY and last_event and last_event.frames_l:
                 n_rep = len(last_event.frames_l)
+                seek_i = shell.poll_seek() if shell is not None else None
+                if seek_i is not None:
+                    replay_auto = False
+                    replay_idx = int(np.clip(seek_i, 0, n_rep - 1))
+                    replay_last_advance = now
+                spd_req = shell.poll_speed() if shell is not None else None
+                if spd_req is not None:
+                    replay_speed = float(np.clip(spd_req, 0.05, 2.0))
+                    preferred_replay_speed = replay_speed
+                    replay_last_advance = now
+                    _flash(f"Speed {replay_speed:g}x", 0.9)
+                    print(f"  Replay speed {replay_speed:g}x")
                 if key == ord(" "):
                     replay_auto = not replay_auto
                     replay_last_advance = now
@@ -1924,33 +2097,38 @@ def run_from_pi(
                 elif key in (ord("r"), ord("R")):
                     replay_idx = 0
                     replay_auto = True
-                    replay_speed = 1.0
+                    replay_speed = float(preferred_replay_speed)
                     replay_last_advance = now
-                    _flash("Replay restart", 1.0)
-                    print("  Replay RESTART")
+                    _flash(f"Replay restart ({replay_speed:g}x)", 1.0)
+                    print(f"  Replay RESTART @ {replay_speed:g}x")
                 elif key in (ord("s"), ord("S")):
-                    # Cycle 1x → 0.35x → 0.15x → 1x
-                    if replay_speed >= 0.9:
-                        replay_speed = 0.35
-                    elif replay_speed >= 0.25:
-                        replay_speed = 0.15
+                    # Cycle presets: 1x → ½ → ¼ → ⅛ → 1x
+                    for nxt in (0.5, 0.25, 0.125, 1.0):
+                        if replay_speed > nxt + 0.02:
+                            replay_speed = nxt
+                            break
                     else:
                         replay_speed = 1.0
+                    preferred_replay_speed = replay_speed
                     replay_last_advance = now
-                    label = (
-                        "Slow-mo"
-                        if 0.25 <= replay_speed < 0.9
-                        else ("Ultra slow" if replay_speed < 0.25 else "Normal speed")
-                    )
-                    _flash(label, 1.2)
-                    print(f"  Replay speed {replay_speed:.2f}x ({label})")
+                    _flash(f"Speed {replay_speed:g}x", 1.0)
+                    print(f"  Replay speed {replay_speed:g}x")
                 elif key in (81, 2, ord("a"), ord("A")):  # left / A — step back
                     replay_auto = False
                     replay_idx = max(0, replay_idx - 1)
+                    replay_last_advance = now
                 elif key in (83, 3, ord("d"), ord("D")):  # right / D — step forward
-                    # D is detect outside replay; inside replay it steps
                     replay_auto = False
                     replay_idx = min(n_rep - 1, replay_idx + 1)
+                    replay_last_advance = now
+                elif key == ord(","):
+                    replay_auto = False
+                    replay_idx = max(0, replay_idx - 5)
+                    replay_last_advance = now
+                elif key == ord("."):
+                    replay_auto = False
+                    replay_idx = min(n_rep - 1, replay_idx + 5)
+                    replay_last_advance = now
             elif key in (ord("i"), ord("I")) and mode not in (Mode.ALIGN, Mode.START, Mode.REPLAY):
                 if last_event is not None and can_replay(last_event):
                     mode = Mode.REPLAY
@@ -1958,7 +2136,7 @@ def run_from_pi(
                     popup_until = 0.0
                     replay_idx = 0
                     replay_auto = True
-                    replay_speed = 1.0
+                    replay_speed = float(preferred_replay_speed)
                     replay_last_advance = now
                     if shell is not None:
                         copy = _explain(last_event)
@@ -1969,7 +2147,10 @@ def run_from_pi(
                             replay=True,
                             queue_waiting=queue_waiting,
                         )
-                    _flash("Instant replay — Space pause · S slow · K save · Enter close", 3.0)
+                    _flash(
+                        "Instant replay — scrub timeline · speeds 1–4 · Space play · Enter close",
+                        3.0,
+                    )
                     print("  -> Replay (I)")
                 else:
                     _flash("No clip to replay yet — wait for a motion recording", 2.5)

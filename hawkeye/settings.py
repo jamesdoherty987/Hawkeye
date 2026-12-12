@@ -47,18 +47,19 @@ class AppSettings:
 
     # pipeline
     process_every: int = 1
-    imgsz: int = 800
-    buffer_scale: float = 0.5
+    imgsz: int = 800  # quality retrack / decide (never sacrifice for speed)
+    live_imgsz: int = 512  # live CHECK gate only — GPU-friendly; retrack uses imgsz
+    buffer_scale: float = 1.0  # recording quality — never downscale clips for speed
     pre_roll_s: float = 3.5  # keep enough history so early motion is in the clip
     lost_s: float = 1.5  # hang after last motion before ending REC
     confirm_s: float = 1.4
     yolo_conf: float = 0.08
-    yolo_stride_check: int = 3
-    yolo_stride_rec: int = 4
+    yolo_stride_check: int = 1  # recording path: every frame
+    yolo_stride_rec: int = 1
     min_track_frames: int = 6
     max_buffer_s: float = 12.0
     show_plane: bool = True
-    crop_yolo: bool = False
+    crop_yolo: bool = True
 
     # motion (stricter defaults — ignore tiny camera nudges / IR flicker)
     motion_warmup_frames: int = 12
@@ -153,6 +154,7 @@ def load_settings(path: Path | None = None) -> AppSettings:
     pipe = data.get("pipeline", {})
     s.process_every = max(1, min(4, _g(pipe, "process_every", s.process_every)))
     s.imgsz = _g(pipe, "imgsz", s.imgsz)
+    s.live_imgsz = max(160, int(_g(pipe, "live_imgsz", s.live_imgsz)))
     s.buffer_scale = _g(pipe, "buffer_scale", s.buffer_scale)
     s.pre_roll_s = _g(pipe, "pre_roll_s", s.pre_roll_s)
     s.lost_s = _g(pipe, "lost_s", s.lost_s)
@@ -285,3 +287,196 @@ def get_settings(path: Path | None = None, *, reload: bool = False) -> AppSettin
         _SETTINGS = load_settings(path)
         apply_settings(_SETTINGS)
     return _SETTINGS
+
+
+# Keys the Start Config UI may edit → (section, key)
+CONFIG_UI_KEYS: tuple[tuple[str, str], ...] = (
+    ("rig", "gaa_goal"),
+    ("rig", "baseline_m"),
+    ("rig", "behind_m"),
+    ("rig", "h_angle_deg"),
+    ("rig", "v_angle_deg"),
+    ("rig", "ball_diameter_m"),
+    ("pipeline", "live_imgsz"),
+    ("pipeline", "imgsz"),
+    ("pipeline", "yolo_conf"),
+    ("pipeline", "show_plane"),
+)
+
+
+def validate_config_updates(updates: dict[tuple[str, str], Any]) -> dict[tuple[str, str], Any]:
+    """Clamp / coerce UI edits. Raises ValueError on bad input."""
+    out: dict[tuple[str, str], Any] = {}
+    for (sec, key), raw in updates.items():
+        if (sec, key) not in CONFIG_UI_KEYS:
+            raise ValueError(f"Not editable from UI: [{sec}].{key}")
+        if key == "gaa_goal" or key == "show_plane":
+            out[(sec, key)] = bool(raw)
+            continue
+        try:
+            num = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key}: need a number") from exc
+        if key == "baseline_m":
+            if not (0.2 <= num <= 12.0):
+                raise ValueError("baseline_m: use 0.2 … 12 m")
+            out[(sec, key)] = round(num, 4)
+        elif key == "behind_m":
+            if not (0.0 <= num <= 0.5):
+                raise ValueError("behind_m: use 0 … 0.5 m")
+            out[(sec, key)] = round(num, 4)
+        elif key in ("h_angle_deg", "v_angle_deg"):
+            if not (5.0 <= num <= 175.0):
+                raise ValueError(f"{key}: use 5 … 175°")
+            out[(sec, key)] = round(num, 2)
+        elif key == "ball_diameter_m":
+            if not (0.03 <= num <= 0.5):
+                raise ValueError("ball_diameter_m: use 0.03 … 0.5 m")
+            out[(sec, key)] = round(num, 4)
+        elif key in ("live_imgsz", "imgsz"):
+            iv = int(round(num))
+            if iv < 160 or iv > 1280:
+                raise ValueError(f"{key}: use 160 … 1280")
+            out[(sec, key)] = iv
+        elif key == "yolo_conf":
+            if not (0.01 <= num <= 0.95):
+                raise ValueError("yolo_conf: use 0.01 … 0.95")
+            out[(sec, key)] = round(num, 3)
+        else:
+            out[(sec, key)] = num
+    return out
+
+
+def _format_toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(int(value))
+    if isinstance(value, float):
+        # Keep a stable, readable float (avoid 1.0 → 1)
+        if abs(value - round(value)) < 1e-9:
+            return f"{value:.2f}" if abs(value) < 100 else str(int(round(value)))
+        text = f"{value:.6f}".rstrip("0").rstrip(".")
+        return text if text else "0"
+    if isinstance(value, str):
+        esc = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{esc}"'
+    raise TypeError(f"Unsupported toml value type: {type(value)!r}")
+
+
+def patch_toml_keys(
+    path: Path | None,
+    updates: dict[tuple[str, str], Any],
+) -> Path:
+    """
+    Patch existing keys in hawkeye.toml in place (keeps comments / layout).
+
+    Only replaces `key = …` lines under the named [section]. Missing keys are
+    appended at the end of that section.
+    """
+    p = Path(path) if path else DEFAULT_TOML
+    if not updates:
+        return p
+    if not p.is_file():
+        raise FileNotFoundError(f"Config not found: {p}")
+
+    cleaned = validate_config_updates(updates)
+    text = p.read_text(encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    # Track section spans: name → list of line indices belonging to it
+    section_of: list[str | None] = [None] * len(lines)
+    current: str | None = None
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]") and not stripped.startswith("[["):
+            current = stripped[1:-1].strip()
+            section_of[i] = None  # header itself
+            continue
+        section_of[i] = current
+
+    pending = dict(cleaned)
+    for i, line in enumerate(lines):
+        sec = section_of[i]
+        if sec is None:
+            continue
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        # key = value  [# comment]
+        if "=" not in stripped:
+            continue
+        key_part, _, rest = stripped.partition("=")
+        key = key_part.strip()
+        if (sec, key) not in pending:
+            continue
+        value = pending.pop((sec, key))
+        # Preserve indentation + trailing comment
+        indent = line[: len(line) - len(line.lstrip())]
+        comment = ""
+        # Don't treat # inside strings — our values are simple
+        if "#" in rest:
+            # comment only if # is outside a quoted string (ours aren't quoted floats)
+            hash_i = rest.find("#")
+            comment = rest[hash_i:]
+            # keep leading space before #
+            if not comment.startswith(" ") and hash_i > 0 and rest[hash_i - 1].isspace():
+                comment = " " + comment.lstrip()
+            elif not comment.startswith((" ", "\t")):
+                comment = "  " + comment
+        newline = "\n" if line.endswith("\n") else ""
+        if line.endswith("\r\n"):
+            newline = "\r\n"
+        lines[i] = f"{indent}{key} = {_format_toml_value(value)}{comment}{newline}"
+
+    # Append any keys that were missing from their section
+    if pending:
+        # Find last line index per section
+        last_in_sec: dict[str, int] = {}
+        for i, sec in enumerate(section_of):
+            if sec is not None:
+                last_in_sec[sec] = i
+        # Group remaining by section (stable order from CONFIG_UI_KEYS)
+        for sec, key in CONFIG_UI_KEYS:
+            if (sec, key) not in pending:
+                continue
+            value = pending.pop((sec, key))
+            insert_at = last_in_sec.get(sec)
+            new_line = f"{key} = {_format_toml_value(value)}\n"
+            if insert_at is None:
+                # Section missing entirely — append section + key
+                if lines and not lines[-1].endswith("\n"):
+                    lines[-1] = lines[-1] + "\n"
+                lines.append(f"\n[{sec}]\n")
+                lines.append(new_line)
+                last_in_sec[sec] = len(lines) - 1
+                section_of.extend([None, sec])
+            else:
+                lines.insert(insert_at + 1, new_line)
+                # Fix last_in_sec offsets for this and later sections
+                for s2, idx in list(last_in_sec.items()):
+                    if idx >= insert_at + 1:
+                        last_in_sec[s2] = idx + 1
+                last_in_sec[sec] = insert_at + 1
+
+    p.write_text("".join(lines), encoding="utf-8")
+    return p
+
+
+def save_config_from_ui(
+    updates: dict[str, Any],
+    *,
+    path: Path | None = None,
+) -> AppSettings:
+    """
+    Validate UI field dict, patch hawkeye.toml, reload settings.
+
+    ``updates`` keys are flat names: baseline_m, gaa_goal, live_imgsz, …
+    """
+    keyed: dict[tuple[str, str], Any] = {}
+    for sec, key in CONFIG_UI_KEYS:
+        if key in updates:
+            keyed[(sec, key)] = updates[key]
+    if not keyed:
+        raise ValueError("No config fields to save")
+    p = patch_toml_keys(path, keyed)
+    return get_settings(p, reload=True)

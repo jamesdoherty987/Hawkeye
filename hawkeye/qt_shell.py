@@ -16,6 +16,12 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont, QImage, QKeyEvent, QMouseEvent, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFormLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -23,10 +29,165 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QSizePolicy,
+    QSlider,
+    QSpinBox,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
+
+# Replay speed presets shown in the Call window (label → multiplier)
+REPLAY_SPEEDS: tuple[tuple[str, float], ...] = (
+    ("1x", 1.0),
+    ("½", 0.5),
+    ("¼", 0.25),
+    ("⅛", 0.125),
+)
+
+# Synthetic key: Start → Config dialog finished (app loop applies + saves)
+KEY_CONFIG = 1005
+
+
+class ConfigDialog(QDialog):
+    """Edit hawkeye.toml values from the Start screen (rig + a few pipeline knobs)."""
+
+    def __init__(self, values: dict[str, Any], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Hawkeye — Config")
+        self.setModal(True)
+        self.setMinimumWidth(420)
+        self._values = dict(values)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(12)
+
+        tip = QLabel("Save writes hawkeye.toml and applies immediately on this Start screen.")
+        tip.setObjectName("muted")
+        tip.setWordWrap(True)
+        root.addWidget(tip)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+
+        self.gaa = QCheckBox("GAA posts (6.5 m · behind 5 cm)")
+        self.gaa.setChecked(bool(values.get("gaa_goal", False)))
+        form.addRow("Goal", self.gaa)
+
+        self.baseline = QDoubleSpinBox()
+        self.baseline.setRange(0.2, 12.0)
+        self.baseline.setDecimals(3)
+        self.baseline.setSingleStep(0.05)
+        self.baseline.setSuffix(" m")
+        self.baseline.setValue(float(values.get("baseline_m", 1.0)))
+        form.addRow("Baseline", self.baseline)
+
+        self.behind = QDoubleSpinBox()
+        self.behind.setRange(0.0, 0.5)
+        self.behind.setDecimals(3)
+        self.behind.setSingleStep(0.01)
+        self.behind.setSuffix(" m")
+        self.behind.setValue(float(values.get("behind_m", 0.02)))
+        form.addRow("Behind", self.behind)
+
+        # File custom sizes (preserved when GAA is on — never overwrite on Save)
+        self._custom_baseline = float(values.get("custom_baseline_m", values.get("baseline_m", 1.0)))
+        self._custom_behind = float(values.get("custom_behind_m", values.get("behind_m", 0.02)))
+        if self.gaa.isChecked():
+            self.baseline.setValue(6.5)
+            self.behind.setValue(0.05)
+        self.baseline.setEnabled(not self.gaa.isChecked())
+        self.behind.setEnabled(not self.gaa.isChecked())
+        self.gaa.toggled.connect(self._on_gaa_toggled)
+
+        self.h_angle = QDoubleSpinBox()
+        self.h_angle.setRange(5.0, 175.0)
+        self.h_angle.setDecimals(1)
+        self.h_angle.setSuffix(" °")
+        self.h_angle.setValue(float(values.get("h_angle_deg", 90.0)))
+        form.addRow("H angle", self.h_angle)
+
+        self.v_angle = QDoubleSpinBox()
+        self.v_angle.setRange(5.0, 175.0)
+        self.v_angle.setDecimals(1)
+        self.v_angle.setSuffix(" °")
+        self.v_angle.setValue(float(values.get("v_angle_deg", 60.0)))
+        form.addRow("V angle", self.v_angle)
+
+        self.ball = QDoubleSpinBox()
+        self.ball.setRange(0.03, 0.5)
+        self.ball.setDecimals(3)
+        self.ball.setSingleStep(0.01)
+        self.ball.setSuffix(" m")
+        self.ball.setValue(float(values.get("ball_diameter_m", 0.22)))
+        form.addRow("Ball Ø", self.ball)
+
+        self.live_imgsz = QSpinBox()
+        self.live_imgsz.setRange(160, 1280)
+        self.live_imgsz.setSingleStep(32)
+        self.live_imgsz.setValue(int(values.get("live_imgsz", 512)))
+        form.addRow("Live imgsz", self.live_imgsz)
+
+        self.imgsz = QSpinBox()
+        self.imgsz.setRange(160, 1280)
+        self.imgsz.setSingleStep(32)
+        self.imgsz.setValue(int(values.get("imgsz", 800)))
+        form.addRow("Quality imgsz", self.imgsz)
+
+        self.yolo_conf = QDoubleSpinBox()
+        self.yolo_conf.setRange(0.01, 0.95)
+        self.yolo_conf.setDecimals(3)
+        self.yolo_conf.setSingleStep(0.01)
+        self.yolo_conf.setValue(float(values.get("yolo_conf", 0.08)))
+        form.addRow("YOLO conf", self.yolo_conf)
+
+        self.show_plane = QCheckBox("Show plane overlay")
+        self.show_plane.setChecked(bool(values.get("show_plane", True)))
+        form.addRow("Plane", self.show_plane)
+
+        root.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def _on_gaa_toggled(self, on: bool) -> None:
+        if on:
+            # Stash only while spinboxes still show custom values
+            if self.baseline.isEnabled():
+                self._custom_baseline = float(self.baseline.value())
+                self._custom_behind = float(self.behind.value())
+            self.baseline.setValue(6.5)
+            self.behind.setValue(0.05)
+        else:
+            self.baseline.setValue(float(self._custom_baseline))
+            self.behind.setValue(float(self._custom_behind))
+        self.baseline.setEnabled(not on)
+        self.behind.setEnabled(not on)
+
+    def result_values(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "gaa_goal": bool(self.gaa.isChecked()),
+            "h_angle_deg": float(self.h_angle.value()),
+            "v_angle_deg": float(self.v_angle.value()),
+            "ball_diameter_m": float(self.ball.value()),
+            "live_imgsz": int(self.live_imgsz.value()),
+            "imgsz": int(self.imgsz.value()),
+            "yolo_conf": float(self.yolo_conf.value()),
+            "show_plane": bool(self.show_plane.isChecked()),
+        }
+        if self.gaa.isChecked():
+            # Keep custom baseline_m / behind_m in toml for when GAA is turned off
+            pass
+        else:
+            out["baseline_m"] = float(self.baseline.value())
+            out["behind_m"] = float(self.behind.value())
+        return out
+
 
 
 @dataclass
@@ -55,6 +216,8 @@ class ShellState:
     call_title: str = ""
     call_detail: str = ""
     call_visible: bool = False
+    loading: bool = False
+    loading_msg: str = ""
     detect_on: bool = False
     motion_on: bool = False
     recording: bool = False
@@ -105,6 +268,26 @@ QLabel#camTitleActive {
     font-weight: 700;
 }
 QLabel#status { font-size: 17px; color: #f0f0f4; }
+QFrame#loadingBar {
+    background-color: #1e1a14;
+    border: 1px solid #5a4a28;
+    border-radius: 10px;
+}
+QLabel#loadingText {
+    font-size: 15px;
+    font-weight: 600;
+    color: #f0aa50;
+}
+QLabel#loadingHint {
+    font-size: 12px;
+    color: #9a9ea6;
+}
+QPushButton#loadingCancel {
+    background-color: #2a2a30;
+    border: 1px solid #3a3a44;
+    padding: 8px 14px;
+    font-size: 13px;
+}
 QPushButton {
     background-color: #282830;
     color: #f0f0f4;
@@ -129,6 +312,16 @@ QPushButton#cta {
     padding: 12px 28px;
 }
 QPushButton#cta:hover { background-color: #5bb4d8; }
+QDoubleSpinBox, QSpinBox {
+    background-color: #1c1c22;
+    color: #f0f0f4;
+    border: 1px solid #3a3a44;
+    border-radius: 6px;
+    padding: 6px 8px;
+    min-width: 120px;
+}
+QCheckBox { spacing: 8px; color: #e6e6ea; }
+QDialog { background-color: #141418; }
 QPushButton#ctaDone {
     background-color: #78c88c;
     color: #0c0c0e;
@@ -138,8 +331,60 @@ QPushButton#ctaDone {
 }
 QPushButton#ctaDone:hover { background-color: #8ad69c; }
 QWidget#callWin { background-color: #141418; }
-QLabel#callTitle { font-size: 26px; font-weight: 700; }
-QLabel#callDetail { font-size: 15px; color: #9a9ea6; }
+QLabel#callTitle { font-size: 22px; font-weight: 700; }
+QLabel#callDetail { font-size: 13px; color: #9a9ea6; }
+QLabel#callMetrics {
+    font-size: 13px;
+    font-weight: 600;
+    color: #e8ecf2;
+    background-color: #1c1e26;
+    border: 1px solid #3a3f4a;
+    border-radius: 6px;
+    padding: 6px 10px;
+}
+QLabel#callFrame {
+    font-size: 12px;
+    font-weight: 600;
+    color: #c8ccd4;
+    min-width: 72px;
+}
+QSlider#callTimeline::groove:horizontal {
+    height: 6px;
+    background: #2a2c34;
+    border-radius: 3px;
+}
+QSlider#callTimeline::handle:horizontal {
+    background: #4aa3c8;
+    width: 14px;
+    margin: -5px 0;
+    border-radius: 7px;
+}
+QSlider#callTimeline::sub-page:horizontal {
+    background: #4aa3c8;
+    border-radius: 3px;
+}
+QPushButton#speedBtn {
+    padding: 4px 10px;
+    min-width: 36px;
+    max-height: 30px;
+    font-size: 12px;
+}
+QPushButton#speedBtn:checked {
+    background-color: #4aa3c8;
+    color: #0c0c0e;
+    border: 1px solid #5bb4d8;
+}
+QPushButton#transportBtn {
+    padding: 4px 10px;
+    min-width: 36px;
+    max-height: 30px;
+    font-size: 12px;
+}
+QPushButton#callAction {
+    padding: 4px 12px;
+    max-height: 30px;
+    font-size: 12px;
+}
 """
 
 
@@ -261,129 +506,298 @@ class CamView(QLabel):
         self._last = None
 
 
-class CallWindow(QWidget):
-    """Decision window; keys forward to the main shell so Enter / I still work."""
+class CallPage(QWidget):
+    """In-app Call / replay screen (stacked page — not a separate window)."""
 
     key_pressed = Signal(int)
+    seek_requested = Signal(int)
+    speed_requested = Signal(float)
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
         self.setObjectName("callWin")
-        self.setWindowTitle("Hawkeye Call")
-        self.setWindowFlags(self.windowFlags() | Qt.WindowType.Window)
-        self.resize(1000, 560)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._last_bgr: np.ndarray | None = None
+        self._checking = False
+        self._scrubbing = False
+        self._frame_n = 1
+        self._playing = False
+        self._speed = 1.0
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 18)
-        layout.setSpacing(12)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(8)
 
         self.title = QLabel("CALL")
         self.title.setObjectName("callTitle")
         self.detail = QLabel("")
         self.detail.setObjectName("callDetail")
         self.detail.setWordWrap(True)
+        self.detail.setMaximumHeight(36)
 
         self.image = QLabel()
         self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.image.setMinimumHeight(320)
+        self.image.setMinimumHeight(520)
         self.image.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.image.setStyleSheet(
-            "background-color: #0e0e12; border: 1px solid #2a2c34; border-radius: 10px;"
+            "background-color: #0e0e12; border: 1px solid #2a2c34; border-radius: 8px;"
         )
 
-        row = QHBoxLayout()
-        self.btn_play = QPushButton("Play / Pause  (Space)")
-        self.btn_slow = QPushButton("Slow-mo  (S)")
-        self.btn_restart = QPushButton("Restart  (R)")
-        self.btn_save = QPushButton("Save recording  (K)")
-        self.btn_skip = QPushButton("Skip  (Esc)")
-        self.btn_close = QPushButton("Close  (Enter)")
-        self.btn_replay = QPushButton("Replay  (I)")
-        for b in (
-            self.btn_play, self.btn_slow, self.btn_restart, self.btn_save,
-            self.btn_skip, self.btn_close, self.btn_replay,
+        # Per-frame distance / XYZ — one compact line above controls
+        self.metrics = QLabel("")
+        self.metrics.setObjectName("callMetrics")
+        self.metrics.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.metrics.setWordWrap(True)
+        self.metrics.setMaximumHeight(48)
+        self.metrics.hide()
+
+        self.timeline = QSlider(Qt.Orientation.Horizontal)
+        self.timeline.setObjectName("callTimeline")
+        self.timeline.setMinimum(0)
+        self.timeline.setMaximum(0)
+        self.timeline.setSingleStep(1)
+        self.timeline.setPageStep(5)
+        self.timeline.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.timeline.setFixedHeight(22)
+        self.timeline.sliderPressed.connect(self._on_scrub_press)
+        self.timeline.sliderReleased.connect(self._on_scrub_release)
+        self.timeline.sliderMoved.connect(self._on_scrub_moved)
+        self.timeline.valueChanged.connect(self._on_timeline_value)
+
+        self.frame_label = QLabel("0 / 0")
+        self.frame_label.setObjectName("callFrame")
+        self.frame_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+
+        self.btn_restart = QPushButton("⏮")
+        self.btn_step_back = QPushButton("◀")
+        self.btn_play = QPushButton("▶")
+        self.btn_step_fwd = QPushButton("▸")
+        self.btn_save = QPushButton("Save")
+        for b, tip in (
+            (self.btn_restart, "Restart (R)"),
+            (self.btn_step_back, "Back one frame (←)"),
+            (self.btn_play, "Play / Pause (Space)"),
+            (self.btn_step_fwd, "Forward one frame (→)"),
+            (self.btn_save, "Save recording (K)"),
         ):
-            # Space must not activate focused buttons — it is play/pause
+            b.setObjectName("transportBtn")
+            b.setToolTip(tip)
             b.setAutoDefault(False)
             b.setDefault(False)
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            row.addWidget(b)
-        row.addStretch(1)
-        self.btn_skip.hide()
+
+        self.speed_group = QButtonGroup(self)
+        self.speed_group.setExclusive(True)
+        self._speed_btns: dict[float, QPushButton] = {}
+        speed_btns: list[QPushButton] = []
+        for label, speed in REPLAY_SPEEDS:
+            btn = QPushButton(label)
+            btn.setObjectName("speedBtn")
+            btn.setCheckable(True)
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setToolTip(f"Speed {label}")
+            if abs(speed - 1.0) < 1e-6:
+                btn.setChecked(True)
+            self.speed_group.addButton(btn)
+            self._speed_btns[speed] = btn
+            speed_btns.append(btn)
+            btn.clicked.connect(lambda _=False, s=speed: self._on_speed_clicked(s))
+
+        # One leave CTA — Enter / Esc / Close all return to live
+        self.btn_close = QPushButton("Close")
+        self.btn_replay = QPushButton("Replay")
+        for b in (self.btn_close, self.btn_replay):
+            b.setObjectName("callAction")
+            b.setAutoDefault(False)
+            b.setDefault(False)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_close.setToolTip("Return to live (Enter / Esc)")
+        # Compat aliases (older checking-mode helpers)
+        self.btn_back = self.btn_close
+        self.btn_skip = self.btn_close
+
+        # Two clear rows so timeline + speeds never get crushed
+        self.controls = QWidget()
+        controls_col = QVBoxLayout(self.controls)
+        controls_col.setContentsMargins(0, 2, 0, 0)
+        controls_col.setSpacing(6)
+
+        # Row 1: full-width timeline
+        row_timeline = QHBoxLayout()
+        row_timeline.setSpacing(8)
+        row_timeline.addWidget(self.timeline, 1)
+        row_timeline.addWidget(self.frame_label)
+        controls_col.addLayout(row_timeline)
+
+        # Row 2: transport · speeds · leave actions (always available)
+        row_btns = QHBoxLayout()
+        row_btns.setSpacing(6)
+        for b in (
+            self.btn_restart, self.btn_step_back, self.btn_play, self.btn_step_fwd,
+        ):
+            row_btns.addWidget(b)
+        row_btns.addSpacing(10)
+        speed_lbl = QLabel("Speed")
+        speed_lbl.setObjectName("muted")
+        self._speed_label = speed_lbl
+        row_btns.addWidget(speed_lbl)
+        for b in speed_btns:
+            row_btns.addWidget(b)
+        row_btns.addStretch(1)
+        row_btns.addWidget(self.btn_save)
+        row_btns.addWidget(self.btn_close)
+        row_btns.addWidget(self.btn_replay)
+        controls_col.addLayout(row_btns)
 
         layout.addWidget(self.title)
         layout.addWidget(self.detail)
         layout.addWidget(self.image, 1)
-        layout.addLayout(row)
+        layout.addWidget(self.metrics)
+        layout.addWidget(self.controls)
 
         self.btn_play.clicked.connect(lambda: self.key_pressed.emit(ord(" ")))
-        self.btn_slow.clicked.connect(lambda: self.key_pressed.emit(ord("s")))
         self.btn_restart.clicked.connect(lambda: self.key_pressed.emit(ord("r")))
         self.btn_save.clicked.connect(lambda: self.key_pressed.emit(ord("k")))
-        self.btn_skip.clicked.connect(self._request_skip)
+        self.btn_step_back.clicked.connect(lambda: self.key_pressed.emit(81))
+        self.btn_step_fwd.clicked.connect(lambda: self.key_pressed.emit(83))
         self.btn_close.clicked.connect(self._request_close)
         self.btn_replay.clicked.connect(lambda: self.key_pressed.emit(ord("i")))
-        self._checking = False
+        self.set_replay_transport_visible(False)
 
     def _request_close(self) -> None:
-        """Enter / Close button — always forward to the app loop."""
+        """Leave Call — Enter / Esc / Close all return to live."""
         self.key_pressed.emit(13)
 
-    def _request_skip(self) -> None:
-        """Skip analyzing / dismiss CHECKING SHOT without waiting."""
-        self.key_pressed.emit(27)
+    def _on_speed_clicked(self, speed: float) -> None:
+        self.speed_requested.emit(float(speed))
+
+    def _on_scrub_press(self) -> None:
+        self._scrubbing = True
+
+    def _on_scrub_release(self) -> None:
+        self._scrubbing = False
+        self.seek_requested.emit(int(self.timeline.value()))
+
+    def _on_scrub_moved(self, value: int) -> None:
+        self._update_frame_label(int(value), self._frame_n)
+        if self._scrubbing:
+            self.seek_requested.emit(int(value))
+
+    def _on_timeline_value(self, value: int) -> None:
+        if not self._scrubbing:
+            self._update_frame_label(int(value), self._frame_n)
+
+    def _update_frame_label(self, frame_i: int, frame_n: int) -> None:
+        n = max(1, int(frame_n))
+        i = max(0, min(int(frame_i), n - 1))
+        text = f"{i + 1} / {n}"
+        if self.frame_label.text() != text:
+            self.frame_label.setText(text)
 
     def set_replay_transport_visible(self, visible: bool) -> None:
-        """Show play/slow/restart/save only during instant replay."""
-        for b in (self.btn_play, self.btn_slow, self.btn_restart, self.btn_save):
-            b.setVisible(bool(visible))
-        # Already in replay — Restart rewinds; Replay (I) is for the call card only
+        """Show timeline / transport / speeds only during instant replay."""
+        vis = bool(visible)
+        # Keep Close (+ Replay when not replaying); hide scrub/transport otherwise
+        widgets = [
+            self.btn_restart, self.btn_step_back, self.btn_play, self.btn_step_fwd,
+            self.btn_save, self.timeline, self.frame_label,
+            *self._speed_btns.values(),
+        ]
+        if getattr(self, "_speed_label", None) is not None:
+            widgets.append(self._speed_label)
+        for w in widgets:
+            w.setVisible(vis)
+        self.btn_close.setVisible(True)
         if not self._checking:
-            self.btn_replay.setVisible(not bool(visible))
+            self.btn_replay.setVisible(not vis)
+        if not vis:
+            self.set_replay_metrics(None)
+            self._scrubbing = False
+
+    def set_replay_transport_state(
+        self,
+        *,
+        frame_i: int,
+        frame_n: int,
+        playing: bool,
+        speed: float,
+    ) -> None:
+        """Keep slider / play label / speed chips in sync with the app loop."""
+        # Always force transport on while we have a frame count (replay active)
+        if not self.timeline.isVisible() and not self._checking:
+            self.set_replay_transport_visible(True)
+
+        n = max(1, int(frame_n))
+        i = max(0, min(int(frame_i), n - 1))
+        self._frame_n = n
+        self._playing = bool(playing)
+        self._speed = float(speed)
+
+        play_txt = "⏸" if self._playing else "▶"
+        if self.btn_play.text() != play_txt:
+            self.btn_play.setText(play_txt)
+
+        # Don't fight the user while dragging the timeline
+        if not self._scrubbing:
+            if self.timeline.maximum() != max(0, n - 1):
+                self.timeline.blockSignals(True)
+                self.timeline.setMaximum(max(0, n - 1))
+                self.timeline.blockSignals(False)
+            if self.timeline.value() != i:
+                self.timeline.blockSignals(True)
+                self.timeline.setValue(i)
+                self.timeline.blockSignals(False)
+            self._update_frame_label(i, n)
+
+        # Highlight nearest speed preset
+        best = min(REPLAY_SPEEDS, key=lambda kv: abs(kv[1] - self._speed))[1]
+        for spd, btn in self._speed_btns.items():
+            want = abs(spd - best) < 1e-6
+            if btn.isChecked() != want:
+                btn.blockSignals(True)
+                btn.setChecked(want)
+                btn.blockSignals(False)
+            if not btn.isVisible() and not self._checking:
+                btn.show()
+
+    def set_replay_metrics(self, text: str | None) -> None:
+        """Per-frame distance/coords strip above the buttons (replay only)."""
+        t = (text or "").strip()
+        if t:
+            if self.metrics.text() != t:
+                self.metrics.setText(t)
+            if not self.metrics.isVisible():
+                self.metrics.show()
+        else:
+            if self.metrics.text():
+                self.metrics.clear()
+            if self.metrics.isVisible():
+                self.metrics.hide()
 
     def set_checking_mode(self, checking: bool) -> None:
-        """CHECKING SHOT: Skip only — hide Close/Replay until a call exists."""
+        """Loading / process: hide Replay transport; keep Close reachable."""
         self._checking = bool(checking)
-        self.btn_skip.setVisible(self._checking)
+        self.btn_close.setVisible(True)
         if self._checking:
-            self.btn_close.hide()
             self.btn_replay.hide()
             self.set_replay_transport_visible(False)
-            self.btn_skip.setText("Skip  (Esc)")
+            self.set_replay_metrics(None)
+            self.btn_close.setText("Close")
         else:
-            self.btn_close.show()
-            # Replay shown only when not already in transport (set by show_call)
             self.btn_replay.show()
+            self.btn_close.setText("Close")
 
     def set_queue_next(self, waiting: int) -> None:
         """Close becomes Next when more clips are queued."""
         n = max(0, int(waiting))
-        if self._checking:
-            if n > 0:
-                self.btn_skip.setText(f"Skip  (Esc)  ·  {n} waiting")
-                self.setWindowTitle(f"Hawkeye Call  ·  checking  ·  {n} more waiting")
-            else:
-                self.btn_skip.setText("Skip  (Esc)")
-                self.setWindowTitle("Hawkeye Call  ·  checking")
-            return
         if n > 0:
-            self.btn_close.setText(f"Next  (Enter)  ·  {n} waiting")
-            self.setWindowTitle(f"Hawkeye Call  ·  {n} more waiting")
+            self.btn_close.setText(f"Next  ·  {n} waiting")
         else:
-            self.btn_close.setText("Close  (Enter)")
-            self.setWindowTitle("Hawkeye Call")
-
-    def closeEvent(self, event) -> None:  # noqa: N802
-        # Window X: skip while checking, else close replay/result in-app
-        # (otherwise the next frame's show_call() pops Call open again).
-        if self.isVisible():
-            if self._checking:
-                self._request_skip()
-            else:
-                self.key_pressed.emit(13)
-        event.accept()
+            self.btn_close.setText("Close")
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -403,32 +817,36 @@ class CallWindow(QWidget):
             self.key_pressed.emit(81)  # step back (matches OpenCV left)
         elif key in (Qt.Key.Key_Right, Qt.Key.Key_D):
             self.key_pressed.emit(83)  # step forward
+        elif key == Qt.Key.Key_Home:
+            # Same as main window Home — leave Call and return to Start
+            self.key_pressed.emit(1004)
+        elif text == "1":
+            self.speed_requested.emit(1.0)
+        elif text == "2":
+            self.speed_requested.emit(0.5)
+        elif text == "3":
+            self.speed_requested.emit(0.25)
+        elif text == "4":
+            self.speed_requested.emit(0.125)
         elif text and len(text) == 1 and text.isprintable():
             self.key_pressed.emit(ord(text.lower()))
         else:
             super().keyPressEvent(event)
 
     def show_call(self, title: str, detail: str, color: str | None = None) -> None:
-        # Skip redundant Qt text/style updates during replay (was every frame)
+        # Labels only — MainWindow switches the stacked page.
         if self.title.text() != title:
             self.title.setText(title)
         if self.detail.text() != (detail or ""):
             self.detail.setText(detail or "")
         if color:
-            css = f"color: {color}; font-size: 26px; font-weight: 700;"
+            css = f"color: {color}; font-size: 22px; font-weight: 700;"
             if self.title.styleSheet() != css:
                 self.title.setStyleSheet(css)
-        first_show = not self.isVisible()
-        if first_show:
-            if not color:
-                self.title.setStyleSheet(
-                    "font-size: 26px; font-weight: 700; color: #f0aa50;"
-                )
-            self.show()
-            self.raise_()
-            self.activateWindow()
-            self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
-        # Do not activate/focus every frame — that steals clicks from Close.
+        elif not self.title.styleSheet():
+            self.title.setStyleSheet(
+                "font-size: 22px; font-weight: 700; color: #f0aa50;"
+            )
 
     def set_frame(self, bgr: np.ndarray | None) -> None:
         if bgr is None or bgr.size == 0:
@@ -449,6 +867,11 @@ class CallWindow(QWidget):
 
 
 class MainWindow(QMainWindow):
+    # Stacked pages: 0=start, 1=live, 2=call/replay
+    PAGE_START = 0
+    PAGE_MAIN = 1
+    PAGE_CALL = 2
+
     def __init__(self, start_info: dict[str, Any], width: int, height: int) -> None:
         super().__init__()
         self.setWindowTitle("Hawkeye")
@@ -458,8 +881,18 @@ class MainWindow(QMainWindow):
 
         self._keys: list[int] = []
         self._mouse: list[MouseEvent] = []
+        self._seeks: list[int] = []
+        self._speeds: list[float] = []
         self._quit = False
         self.page = "start"
+        # Synthetic key codes (avoid clashing with Align [ ] H-angle in live)
+        self.KEY_ROT_L = 1001
+        self.KEY_ROT_R = 1002
+        self.KEY_DEMO = 1003
+        self.KEY_HOME = 1004
+        self.KEY_CONFIG = KEY_CONFIG
+        self._config_values: dict[str, Any] = dict(start_info.get("config") or {})
+        self._pending_config: dict[str, Any] | None = None
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -472,11 +905,14 @@ class MainWindow(QMainWindow):
 
         self.page_start = self._build_start(start_info)
         self.page_main = self._build_main()
+        self.call = CallPage(self)
         self.stack.addWidget(self.page_start)
         self.stack.addWidget(self.page_main)
+        self.stack.addWidget(self.call)
 
-        self.call = CallWindow()
         self.call.key_pressed.connect(self._push_key)
+        self.call.seek_requested.connect(self._push_seek)
+        self.call.speed_requested.connect(self._push_speed)
 
     def _build_start(self, info: dict[str, Any]) -> QWidget:
         page = QWidget()
@@ -567,6 +1003,7 @@ class MainWindow(QMainWindow):
         grid = QGridLayout()
         grid.setHorizontalSpacing(20)
         grid.setVerticalSpacing(8)
+        self._rig_value_labels: dict[str, QLabel] = {}
         for i, (lab, val) in enumerate(rows):
             a = QLabel(lab)
             a.setObjectName("muted")
@@ -574,6 +1011,7 @@ class MainWindow(QMainWindow):
             b.setObjectName("body")
             grid.addWidget(a, i, 0)
             grid.addWidget(b, i, 1)
+            self._rig_value_labels[lab] = b
         r_lay.addLayout(grid)
         r_lay.addStretch(1)
         cards.addWidget(rig, 1)
@@ -609,13 +1047,42 @@ class MainWindow(QMainWindow):
         layout.addWidget(calls)
 
         layout.addSpacing(6)
+        start_row = QHBoxLayout()
+        start_row.setSpacing(10)
         self.btn_start = QPushButton("Start")
         self.btn_start.setObjectName("cta")
         self.btn_start.setFixedWidth(170)
+        self.btn_start.setToolTip("Enter live dual-camera view (or play this video pair)")
         self.btn_start.clicked.connect(self._start_clicked)
-        layout.addWidget(self.btn_start, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.btn_config = QPushButton("Config")
+        self.btn_config.setFixedWidth(120)
+        self.btn_config.setToolTip("Edit hawkeye.toml rig / pipeline values")
+        self.btn_config.clicked.connect(self._config_clicked)
+        self.btn_demo = QPushButton("Demo clip")
+        self.btn_demo.setFixedWidth(150)
+        self.btn_demo.setToolTip(
+            "Run the bundled sample stereo shot (samples/demo_goal) — known GOAL"
+        )
+        self.btn_demo.clicked.connect(self._demo_clicked)
+        demo_ok = bool(info.get("demo_available", False))
+        self.btn_demo.setEnabled(demo_ok)
+        self.btn_demo.setVisible(demo_ok)
+        self.btn_quit_start = QPushButton("Quit")
+        self.btn_quit_start.setFixedWidth(110)
+        self.btn_quit_start.clicked.connect(self._quit_clicked)
+        start_row.addWidget(self.btn_start)
+        start_row.addWidget(self.btn_config)
+        start_row.addWidget(self.btn_demo)
+        start_row.addWidget(self.btn_quit_start)
+        start_row.addStretch(1)
+        layout.addLayout(start_row)
 
-        hint = QLabel(str(info.get("hint") or "Enter = start     Q = quit"))
+        hint = QLabel(
+            str(
+                info.get("hint")
+                or "Start = live   ·   Config = edit toml   ·   Q quit"
+            )
+        )
         hint.setObjectName("muted")
         layout.addWidget(hint)
         layout.addStretch(1)
@@ -677,15 +1144,45 @@ class MainWindow(QMainWindow):
         copy_col.addWidget(self.align_title)
         copy_col.addWidget(self.align_detail)
         a.addLayout(copy_col, 1)
+        self.btn_align_back = QPushButton("Cancel")
+        self.btn_align_back.setMinimumHeight(48)
+        self.btn_align_back.setMinimumWidth(100)
+        self.btn_align_back.setToolTip("Leave Align — Start if unlocked, Watch if posts locked (Esc)")
+        self.btn_align_back.clicked.connect(lambda: self._push_key(27))
         self.btn_align_enter = QPushButton("Enter  —  Done")
         self.btn_align_enter.setObjectName("ctaDone")
         self.btn_align_enter.setMinimumHeight(48)
         self.btn_align_enter.setMinimumWidth(168)
         self.btn_align_enter.clicked.connect(lambda: self._push_key(13))
         self.btn_align_enter.hide()
+        a.addWidget(self.btn_align_back, 0, Qt.AlignmentFlag.AlignVCenter)
         a.addWidget(self.btn_align_enter, 0, Qt.AlignmentFlag.AlignVCenter)
         self.align_strip.hide()
         layout.addWidget(self.align_strip)
+
+        # Small loading strip — stay on live cams; no full-screen Call takeover
+        self.loading_bar = QFrame()
+        self.loading_bar.setObjectName("loadingBar")
+        self.loading_bar.setFixedHeight(52)
+        load_row = QHBoxLayout(self.loading_bar)
+        load_row.setContentsMargins(14, 8, 14, 8)
+        load_row.setSpacing(12)
+        self.loading_text = QLabel("Loading…")
+        self.loading_text.setObjectName("loadingText")
+        self.loading_hint = QLabel("Replay opens when ready")
+        self.loading_hint.setObjectName("loadingHint")
+        load_copy = QVBoxLayout()
+        load_copy.setSpacing(0)
+        load_copy.addWidget(self.loading_text)
+        load_copy.addWidget(self.loading_hint)
+        load_row.addLayout(load_copy, 1)
+        self.btn_loading_cancel = QPushButton("Close")
+        self.btn_loading_cancel.setObjectName("loadingCancel")
+        self.btn_loading_cancel.setToolTip("Dismiss loading — stay on live (Esc)")
+        self.btn_loading_cancel.clicked.connect(lambda: self._push_key(27))
+        load_row.addWidget(self.btn_loading_cancel)
+        self.loading_bar.hide()
+        layout.addWidget(self.loading_bar)
 
         cams = QHBoxLayout()
         cams.setSpacing(12)
@@ -733,20 +1230,23 @@ class MainWindow(QMainWindow):
         self.btn_rot_r.setToolTip("Cycle right-camera rotate / flip")
         self.btn_i = QPushButton("I  Replay")
         self.btn_enter = QPushButton("Enter")
+        self.btn_close = QPushButton("Close")
+        self.btn_close.setToolTip("Close overlay / loading (Esc)")
+        self.btn_home = QPushButton("Home")
+        self.btn_home.setToolTip("Back to Start menu")
         self.btn_q = QPushButton("Q  Quit")
-        # Synthetic key codes (avoid clashing with Align [ ] H-angle in live)
-        self.KEY_ROT_L = 1001
-        self.KEY_ROT_R = 1002
         self.btn_d.clicked.connect(lambda: self._push_key(ord("d")))
         self.btn_a.clicked.connect(lambda: self._push_key(ord("a")))
         self.btn_rot_l.clicked.connect(lambda: self._push_key(self.KEY_ROT_L))
         self.btn_rot_r.clicked.connect(lambda: self._push_key(self.KEY_ROT_R))
         self.btn_i.clicked.connect(lambda: self._push_key(ord("i")))
         self.btn_enter.clicked.connect(lambda: self._push_key(13))
+        self.btn_close.clicked.connect(self._close_clicked)
+        self.btn_home.clicked.connect(self._home_clicked)
         self.btn_q.clicked.connect(self._quit_clicked)
         for b in (
             self.btn_d, self.btn_a, self.btn_rot_l, self.btn_rot_r,
-            self.btn_i, self.btn_enter, self.btn_q,
+            self.btn_i, self.btn_enter, self.btn_close, self.btn_home, self.btn_q,
         ):
             btns.addWidget(b)
         btns.addStretch(1)
@@ -758,8 +1258,84 @@ class MainWindow(QMainWindow):
         self._push_key(13)
         self.setFocus(Qt.FocusReason.OtherFocusReason)
 
+    def _demo_clicked(self) -> None:
+        self._push_key(self.KEY_DEMO)
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _home_clicked(self) -> None:
+        self._push_key(self.KEY_HOME)
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _config_clicked(self) -> None:
+        dlg = ConfigDialog(self._config_values, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
+            return
+        self._pending_config = dlg.result_values()
+        self._push_key(self.KEY_CONFIG)
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def update_start_rig(self, info: dict[str, Any]) -> None:
+        """Refresh Start RIG labels + cached config after a successful save."""
+        if info.get("config") is not None:
+            self._config_values = dict(info["config"])
+        labels = getattr(self, "_rig_value_labels", None) or {}
+        mapping = {
+            "Goal": str(info.get("goal_txt") or "—"),
+            "Baseline": (
+                f"{info['baseline_m']:.2f} m"
+                if info.get("baseline_m") is not None
+                else "—"
+            ),
+            "Behind": (
+                f"{info['behind_m'] * 100:.0f} cm"
+                if info.get("behind_m") is not None
+                else "—"
+            ),
+            "H angle": (
+                f"{info['h_angle_deg']:+.0f}°"
+                if info.get("h_angle_deg") is not None
+                else "—"
+            ),
+            "V angle": (
+                f"{info['v_angle_deg']:.0f}° up"
+                if info.get("v_angle_deg") is not None
+                else "—"
+            ),
+        }
+        if "plane_ready" in info:
+            mapping["Plane"] = "Locked" if info.get("plane_ready") else "Not set"
+        if info.get("model_name"):
+            mapping["Model"] = str(info["model_name"])
+        for lab, text in mapping.items():
+            widget = labels.get(lab)
+            if widget is not None:
+                widget.setText(text)
+
+    def take_pending_config(self) -> dict[str, Any] | None:
+        cfg = self._pending_config
+        self._pending_config = None
+        return cfg
+
+    def _close_clicked(self) -> None:
+        """Always-available Close: leave Call/loading/Align, else same as Enter."""
+        if getattr(self, "page", "") == "call":
+            self._push_key(13)
+        elif getattr(self, "loading_bar", None) is not None and self.loading_bar.isVisible():
+            self._push_key(27)
+        elif getattr(self, "align_strip", None) is not None and self.align_strip.isVisible():
+            self._push_key(27)
+        else:
+            self._push_key(13)
+
     def _push_key(self, code: int) -> None:
         self._keys.append(int(code))
+
+    def _push_seek(self, frame_i: int) -> None:
+        self._seeks.append(int(frame_i))
+
+    def _push_speed(self, speed: float) -> None:
+        self._speeds.append(float(speed))
 
     def _quit_clicked(self) -> None:
         self._push_key(ord("q"))
@@ -772,10 +1348,22 @@ class MainWindow(QMainWindow):
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
         text = event.text()
+        if key == Qt.Key.Key_F11:
+            if self.isFullScreen():
+                self.showNormal()
+            else:
+                self.showFullScreen()
+            return
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self._push_key(13)
         elif key == Qt.Key.Key_Escape:
+            # Esc while fullscreen (not on Call) exits fullscreen first
+            if self.isFullScreen() and self.stack.currentIndex() != self.PAGE_CALL:
+                self.showNormal()
+                return
             self._push_key(27)
+        elif key == Qt.Key.Key_Home:
+            self._push_key(self.KEY_HOME)
         elif key == Qt.Key.Key_Backspace:
             self._push_key(8)
         elif key == Qt.Key.Key_Space:
@@ -787,8 +1375,21 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._quit = True
-        self.call.close()
         super().closeEvent(event)
+
+    def show_page(self, name: str) -> None:
+        """Switch stacked screen: start | main | call."""
+        self.page = name
+        idx = {
+            "start": self.PAGE_START,
+            "main": self.PAGE_MAIN,
+            "call": self.PAGE_CALL,
+        }.get(name, self.PAGE_MAIN)
+        self.stack.setCurrentIndex(idx)
+        if name == "call":
+            self.call.setFocus(Qt.FocusReason.OtherFocusReason)
+        else:
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
 
 
 class HawkeyeShell:
@@ -841,7 +1442,7 @@ class HawkeyeShell:
 
         self.win = MainWindow(start_info or {}, self.viewport_w, self.viewport_h)
         self.win.setWindowTitle(self.title)
-        self.win.show()
+        self.win.showFullScreen()
         self.win.raise_()
         self.win.activateWindow()
         self.win.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -850,7 +1451,6 @@ class HawkeyeShell:
 
     def shutdown(self) -> None:
         if self.win is not None:
-            self.win.call.close()
             self.win.close()
             self.win = None
         self._built = False
@@ -874,17 +1474,34 @@ class HawkeyeShell:
 
     def show_start(self) -> None:
         self._page = "start"
+        self.state.call_visible = False
         if self.win is not None:
-            self.win.page = "start"
-            self.win.stack.setCurrentIndex(0)
-            self.win.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.win.show_page("start")
+
+    def poll_config(self) -> dict[str, Any] | None:
+        """Pending Config dialog result (once), or None."""
+        if self.win is None:
+            return None
+        return self.win.take_pending_config()
+
+    def update_start_info(self, info: dict[str, Any]) -> None:
+        """Refresh Start RIG card after config save."""
+        if self.win is not None:
+            self.win.update_start_rig(info)
 
     def show_main(self) -> None:
         self._page = "main"
+        self.state.call_visible = False
         if self.win is not None:
-            self.win.page = "main"
-            self.win.stack.setCurrentIndex(1)
-            self.win.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.win.show_page("main")
+
+    def show_call_page(self) -> None:
+        self._page = "call"
+        self.state.call_visible = True
+        if self.win is not None:
+            if self.win.page != "call":
+                self.win.show_page("call")
+                self.win.setWindowTitle(f"{self.title}  ·  Call")
 
     def set_on_start(self, cb: Callable[[], None]) -> None:
         self._on_start = cb
@@ -927,34 +1544,90 @@ class HawkeyeShell:
             elif any(k in t for k in ("NO DEPTH", "NO CROSS", "SHORT", "POST", "CHECK")):
                 css = "#f0aa50"
         qn = max(0, int(queue_waiting))
-        shown_detail = detail or ""
-        if checking:
-            tip = "Skip if you don't want to wait"
-            if qn > 0:
-                tip = f"{tip}  ·  {qn} more waiting"
-            shown_detail = f"{shown_detail}  ·  {tip}" if shown_detail else tip
-        elif qn > 0:
-            qbit = (
-                f"{qn} more clip{'s' if qn != 1 else ''} waiting — Enter for next"
-            )
+        shown_detail = (detail or "").strip()
+        if qn > 0 and not checking:
+            qbit = f"{qn} more waiting — Enter for next"
             shown_detail = f"{shown_detail}  ·  {qbit}" if shown_detail else qbit
+        # Keep Call header short and readable
+        if len(shown_detail) > 96:
+            shown_detail = shown_detail[:93] + "…"
         self.win.call.show_call(title, shown_detail, css)
+        # Order matters: leave checking first, then show/hide transport for replay
         self.win.call.set_checking_mode(bool(checking))
-        if not checking:
+        if checking:
+            self.win.call.set_replay_transport_visible(False)
+        else:
             self.win.call.set_replay_transport_visible(bool(replay))
         self.win.call.set_queue_next(qn)
+        # Same window — switch stacked screen (no popup)
+        self.show_call_page()
         self._sync()
+
+    def set_call_metrics(self, text: str | None) -> None:
+        """Update per-frame distance/coords above Call transport buttons."""
+        if self.win is not None:
+            self.win.call.set_replay_metrics(text)
+
+    def set_call_transport(
+        self,
+        *,
+        frame_i: int,
+        frame_n: int,
+        playing: bool,
+        speed: float,
+    ) -> None:
+        """Sync Call timeline / play / speed chips with the current replay frame."""
+        if self.win is not None:
+            self.win.call.set_replay_transport_state(
+                frame_i=frame_i,
+                frame_n=frame_n,
+                playing=playing,
+                speed=speed,
+            )
 
     def hide_call(self) -> None:
         self.state.call_visible = False
         if self.win is not None:
             self.win.call.set_checking_mode(False)
             self.win.call.set_replay_transport_visible(False)
-            self.win.call.hide()
-            self.win.raise_()
-            self.win.activateWindow()
-            self.win.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.win.call.set_replay_metrics(None)
+            self.win.setWindowTitle(self.title)
+            # Back to live dual-cam screen in the same window
+            self.show_main()
             self._sync()
+
+    def set_loading(
+        self,
+        active: bool,
+        message: str = "Preparing replay…",
+        *,
+        hint: str = "Replay opens when ready · Close / Esc to stay on live",
+    ) -> None:
+        """
+        Small on-main loading strip. Keeps dual cams visible — no Call takeover.
+        """
+        self.state.loading = bool(active)
+        self.state.loading_msg = (message or "").strip() if active else ""
+        if self.win is None:
+            return
+        bar = getattr(self.win, "loading_bar", None)
+        if bar is None:
+            return
+        if active:
+            msg = self.state.loading_msg or "Preparing replay…"
+            if self.win.loading_text.text() != msg:
+                self.win.loading_text.setText(msg)
+            tip = (hint or "").strip()
+            if tip and self.win.loading_hint.text() != tip:
+                self.win.loading_hint.setText(tip)
+            if not bar.isVisible():
+                bar.show()
+            # Prefer live page while loading
+            if self.win.page == "call" and not self.state.call_visible:
+                self.show_main()
+        else:
+            if bar.isVisible():
+                bar.hide()
 
     def set_state(
         self,
@@ -1059,22 +1732,23 @@ class HawkeyeShell:
         w.hud_goal.setText(s.goal_txt or "")
 
         status = s.toast if s.toast else (s.primary or "Ready")
-        if ready and not s.toast:
-            status = "Plane locked from your posts — press Enter when yellow looks right"
+        if s.loading and not s.toast:
+            status = s.loading_msg or "Preparing replay…"
+        elif ready and not s.toast:
+            status = "Plane locked — Enter when it looks right"
         elif s.recording and not s.toast and not aligning:
-            status = "Recording motion clip…"
+            status = "Recording…"
         elif s.motion_on and not s.toast and not aligning:
-            status = "Motion seen — watching…"
+            status = "Motion — checking for ball…"
         w.hud_primary.setText(status)
-        w.hud_primary.setStyleSheet(
-            "font-size: 17px; color: #78c88c;"
-            if ready and not s.toast
-            else (
-                "font-size: 17px; color: #f0aa50;"
-                if s.toast
-                else "font-size: 17px; color: #f0f0f4;"
-            )
-        )
+        if s.loading and not s.toast:
+            w.hud_primary.setStyleSheet("font-size: 17px; color: #f0aa50; font-weight: 600;")
+        elif ready and not s.toast:
+            w.hud_primary.setStyleSheet("font-size: 17px; color: #78c88c;")
+        elif s.toast:
+            w.hud_primary.setStyleSheet("font-size: 17px; color: #f0aa50;")
+        else:
+            w.hud_primary.setStyleSheet("font-size: 17px; color: #f0f0f4;")
 
         w.btn_d.setText("D  Stop" if s.detect_on and not aligning else "D  Watch")
         w.btn_d.setEnabled(not aligning)
@@ -1153,6 +1827,14 @@ class HawkeyeShell:
                     else ""
                 )
             )
+            if getattr(w, "btn_align_back", None) is not None:
+                w.btn_align_back.show()
+                if ready:
+                    w.btn_align_back.setText("Close")
+                    w.btn_align_back.setToolTip("Back to Watch (Esc)")
+                else:
+                    w.btn_align_back.setText("Cancel")
+                    w.btn_align_back.setToolTip("Cancel Align — back to Start (Esc)")
             if ready:
                 w.align_strip.setObjectName("alignStripReady")
                 w.align_title.setStyleSheet(
@@ -1170,11 +1852,36 @@ class HawkeyeShell:
         else:
             w.align_strip.hide()
             w.btn_align_enter.hide()
+            if getattr(w, "btn_align_back", None) is not None:
+                w.btn_align_back.hide()
+
+        # Footer Close only when it does something useful (loading / Align leave)
+        if getattr(w, "btn_close", None) is not None:
+            show_close = bool(s.loading or aligning)
+            w.btn_close.setVisible(show_close)
+            w.btn_close.setEnabled(show_close)
 
     def poll_key(self) -> int:
         if self.win is not None and self.win._keys:
             return int(self.win._keys.pop(0))
         return 255
+
+    def poll_seek(self) -> int | None:
+        """Latest timeline scrub frame index, if the user dragged the slider."""
+        if self.win is None or not self.win._seeks:
+            return None
+        # Keep only the newest scrub position (drop intermediate drags)
+        idx = int(self.win._seeks[-1])
+        self.win._seeks.clear()
+        return idx
+
+    def poll_speed(self) -> float | None:
+        """Latest speed preset from the Call window, if any."""
+        if self.win is None or not self.win._speeds:
+            return None
+        spd = float(self.win._speeds[-1])
+        self.win._speeds.clear()
+        return spd
 
     def poll_mouse(self) -> list[MouseEvent]:
         if self.win is None:

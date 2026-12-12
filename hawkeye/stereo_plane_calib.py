@@ -2124,8 +2124,22 @@ def load_ball_model(
         pass
     # Warm the chosen device once so first clip isn't a cold CUDA start
     try:
+        import torch
+
         torch_dev = f"cuda:{dev}" if str(dev).isdigit() else dev
         model.to(torch_dev)
+        if torch.cuda.is_available() and str(dev) not in ("cpu", "mps"):
+            # Dual-frame warmup matches live stereo predict shape
+            import numpy as np
+
+            blank = np.zeros((640, 640, 3), dtype=np.uint8)
+            model.predict(
+                [blank, blank],
+                imgsz=max(416, int(IMAGE_SIZE)),
+                device=dev,
+                verbose=False,
+            )
+            torch.cuda.synchronize()
     except Exception:
         pass
     return model, ([SPORTS_BALL_CLASS] if is_coco else None)
@@ -2346,11 +2360,12 @@ def estimate_ball_xyz(
 
 
 def plane_side_label(z: float, eps: float = PLANE_CROSS_M) -> str:
+    """Z > 0 entering (field), Z ≈ 0 on plane, Z < 0 past/through."""
     if z > eps:
-        return "field"
+        return "entering"
     if z < -eps:
-        return "through"
-    return "on-plane"
+        return "past"
+    return "on plane"
 
 
 def _project_post_uv(
@@ -2883,7 +2898,7 @@ def save_plane(
             "aligned_from_clicks": True,
             "note": (
                 "Y > 0 is above the bar; Z > 0 is into the field; cameras at Z = −behind. "
-                "baseline_m / post X come from both-post Align triangulation when locked."
+                "baseline_m is always tape/config; Align only sets overlay snaps."
             ),
         },
         "clicks": clicks.to_dict(),

@@ -30,14 +30,15 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
-# Keep OpenCV / torch from oversubscribing CPU (hurts Pi + laptop FPS)
-cv2.setNumThreads(2)
-try:
-    import torch
+from hawkeye.compute import (
+    configure_runtime,
+    describe_compute,
+    warn_cpu_torch_with_nvidia,
+)
 
-    torch.set_num_threads(2)
-except Exception:  # noqa: BLE001
-    pass
+# Laptop: use CUDA + enough CPU threads for resize/CLAHE. Pi edge sets its own.
+_COMPUTE = configure_runtime(edge=False)
+warn_cpu_torch_with_nvidia()
 
 from hawkeye import event_pipeline as ev
 from hawkeye import stereo_config as cfg
@@ -49,16 +50,26 @@ from hawkeye.ball_kalman import BallKalman
 from hawkeye.ball_physics import BallFlightModel
 from hawkeye.app_common import (
     Mode,
+    advance_replay_clock,
+    build_replay_sbs_cache,
     can_replay,
     lock_align_geometry as _lock_align_geometry,
+
     nudge_click_pts as _nudge_click_pts,
     pin_from_clicks as _pin_from_clicks,
     print_mode_banner,
     should_open_instant_replay,
     stamp_replay_planes,
 )
+from hawkeye import demo_clip
 from hawkeye.qt_shell import HawkeyeShell
-from hawkeye.settings import apply_settings, get_settings, goal_label, resolve_goal_rig
+from hawkeye.settings import (
+    apply_settings,
+    get_settings,
+    goal_label,
+    resolve_goal_rig,
+    save_config_from_ui,
+)
 from hawkeye.sky_motion import SkyMotionDetector, is_significant_motion
 from hawkeye.cam_orient import (
     cycle_and_save,
@@ -70,7 +81,7 @@ from hawkeye.lens_calib import load_lens_calib, undistort_pair
 from hawkeye.stereo_calibrate import make_proj_for_side
 
 KALMAN_SEARCH_RADIUS = 160.0
-KALMAN_MAX_MISSES = 12
+KALMAN_MAX_MISSES = 24  # keep yellow box through brief YOLO/motion gaps
 
 
 @dataclass
@@ -137,15 +148,8 @@ class CamTrackState:
             return self._coast_det()
 
         cx, cy = float(pick.cx), float(pick.cy)
-        # Relaxed gate first — strict arc rejects valid jitter and kills the box.
-        ok, _reason = self.flight.gate_relaxed(time_s, cx, cy, max(fps, 1.0))
-        if not ok:
-            self.misses += 1
-            if self.misses > KALMAN_MAX_MISSES:
-                self.reset()
-                return None
-            return self._coast_det()
-
+        # Keep the yellow box glued to motion/YOLO. Flight gate is advisory only —
+        # rejecting here made the box vanish for most of the flight.
         self.kalman.update(cx, cy)
         self.last_wh = (
             max(4.0, float(pick.x2 - pick.x1)),
@@ -157,10 +161,13 @@ class CamTrackState:
             if abs(time_s - last_t) <= 1e-6:
                 # Same wall-clock tick — nudge so the arc still gets this hit
                 time_s = float(last_t) + 1e-4
-        self.flight.add(time_s, cx, cy)
+        try:
+            self.flight.add(time_s, cx, cy)
+        except Exception:
+            pass
         self.misses = 0
         self.source = pick.source
-        self.track_id = pick.track_id
+        self.track_id = pick.track_id if pick.track_id is not None else (self.track_id or 1)
         return _pick_to_det(pick)
 
 
@@ -196,12 +203,12 @@ def print_startup_guide(
         f"    NO CROSS / NO 3D flash briefly then Watch (Enter skips wait)\n"
         f"{thin}\n"
         f"  CALIBRATE\n"
-        f"    Bright panel = active camera · 4 clicks BOT→TOP on far post\n"
+        f"    Bright panel = active camera · 8 clicks (far then near, L then R)\n"
         f"    Z undo · drag nudge · auto-save · Enter → Watch\n"
         f"{thin}\n"
         f"  KEYS\n"
-        f"    H help  A align  Enter watch/play  Space/I replay\n"
-        f"    E AE    O rotate  Q quit\n"
+        f"    Start / Demo clip · Home back to Start · A align · I replay\n"
+        f"    Esc leaves overlays · Q quit\n"
         f"{bar}\n"
     )
 
@@ -218,6 +225,8 @@ def _fuse_side(
     imgsz: int,
     use_motion: bool,
     enable_crop: bool,
+    *,
+    device: str | None = None,
 ):
     prediction, radius = track.begin_frame(time_s)
     pred_active = track.flight.can_predict() or track.kalman.initialized
@@ -235,6 +244,7 @@ def _fuse_side(
         use_motion,
         enable_crop=enable_crop,
         crop_max=2 if enable_crop else 0,
+        device=device,
     )
     return track.accept(pick, time_s, fps)
 
@@ -317,33 +327,32 @@ def run_yolo_pair(
     now: float,
     fps: float,
     enable_crop: bool,
+    *,
+    run_yolo: bool = True,
+    device: str | None = None,
 ) -> tuple:
-    """YOLO + fusion — only call from CHECK / REC."""
-    dev = plane.resolve_yolo_device()
-    kw: dict = dict(
-        conf=conf, imgsz=int(imgsz), verbose=False, iou=0.5, device=dev,
-    )
-    if classes:
-        kw["classes"] = classes
-    results = model.predict([view_l, view_r], **kw)
-    boxes_l = results[0].boxes
-    boxes_r = results[1].boxes
+    """YOLO + motion fusion — call every CHECK/REC frame (YOLO itself may skip)."""
+    boxes_l = boxes_r = None
+    dev = device if device is not None else plane.resolve_yolo_device()
+    if run_yolo and model is not None:
+        kw: dict = dict(
+            conf=conf, imgsz=int(imgsz), verbose=False, iou=0.5, device=dev,
+        )
+        if classes:
+            kw["classes"] = classes
+        results = model.predict([view_l, view_r], **kw)
+        boxes_l = results[0].boxes
+        boxes_r = results[1].boxes
     crop = bool(enable_crop)
     det_l = _fuse_side(
         view_l, model, boxes_l, mr_l, track_l, now, fps, conf, imgsz, True, crop,
+        device=dev,
     )
     det_r = _fuse_side(
         view_r, model, boxes_r, mr_r, track_r, now, fps, conf, imgsz, True, crop,
+        device=dev,
     )
     return det_l, det_r
-
-
-def _paint_det(img: np.ndarray, det, color=(0, 255, 255)) -> None:
-    if det is None:
-        return
-    x1, y1, x2, y2 = map(int, det[3])
-    cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
-    cv2.circle(img, (int(det[0]), int(det[1])), 5, color, -1)
 
 
 def _start_record_from_hit(
@@ -422,7 +431,14 @@ def main() -> int:
     parser.add_argument("--conf", type=float, default=settings.yolo_conf)
     parser.add_argument(
         "--imgsz", type=int, default=settings.imgsz,
-        help=f"YOLO size (default {settings.imgsz} from hawkeye.toml)",
+        help=f"Quality/decide YOLO size (default {settings.imgsz} from hawkeye.toml)",
+    )
+    parser.add_argument(
+        "--live-imgsz", type=int, default=None,
+        help=(
+            f"Live CHECK YOLO size (default {settings.live_imgsz} from hawkeye.toml); "
+            "quality retrack still uses --imgsz"
+        ),
     )
     parser.add_argument("--buffer-scale", type=float, default=settings.buffer_scale)
     parser.add_argument("--pre-roll", type=float, default=settings.pre_roll_s)
@@ -506,7 +522,12 @@ def main() -> int:
         rotate_deg = 90
     # flip_ud: CLI overrides cfg.FLIP_UD; default None means use cfg value
     flip_ud: bool = bool(cfg.FLIP_UD) if args.flip_ud is None else bool(args.flip_ud)
+    # Quality retrack / decide — keep high; live CHECK can be lighter
     yolo_imgsz = max(160, int(args.imgsz))
+    live_imgsz = max(
+        160,
+        int(args.live_imgsz if args.live_imgsz is not None else settings.live_imgsz),
+    )
     # Laptop --from-pi decide needs a sharper YOLO pass than the Pi live default
     from_pi_conf = float(args.conf)
     if want_from_pi:
@@ -516,7 +537,9 @@ def main() -> int:
             from_pi_conf = 0.08
     enable_crop = bool(args.crop)
     ae_enabled = not bool(args.no_ae)
-    buf_scale = float(np.clip(args.buffer_scale, 0.25, 1.0))
+    # Recording/decide quality: never downscale clip frames for speed
+    buf_scale = 1.0
+    _ = args.buffer_scale  # live WATCH may use other knobs; REC keeps full res
     lost_s = max(0.3, float(args.lost_s))
     confirm_s = max(0.4, float(args.confirm_s))
     model_path = args.model or plane.default_ball_model()
@@ -546,6 +569,7 @@ def main() -> int:
         else:
             print(f"  ✓ Pi stream endpoint {ep['host']}:{ep['port']}")
         print(
+            f"  Compute    {describe_compute(_COMPUTE)}\n"
             f"  From-Pi YOLO  imgsz={yolo_imgsz}  conf={from_pi_conf:.2f}  "
             f"device={plane.resolve_yolo_device()}  "
             f"(laptop GPU decide; Pi only records motion)"
@@ -619,7 +643,9 @@ def main() -> int:
     replay_idx = 0
     replay_auto = False
     replay_speed = 1.0
+    preferred_replay_speed = 1.0  # sticky — restart / new replay keep last choice
     replay_last_advance = 0.0
+    replay_sbs_cache: list[np.ndarray] = []
     result_until = 0.0  # RESULT hold only when used; replay does not auto-close
     motion_cool_until = 0.0  # ignore motion after false CHECK
     yolo_stride_i = 0
@@ -648,8 +674,10 @@ def main() -> int:
     show_plane = bool(settings.show_plane) and not bool(args.fast)
     last_mr_l = last_mr_r = None
     motion_scale = float(np.clip(settings.motion_scale, 0.25, 1.0))
-    yolo_stride_check = int(settings.yolo_stride_check)
-    yolo_stride_rec = int(settings.yolo_stride_rec)
+    # CHECK confirms ball with YOLO; REC buffers only; quality retrack for replay
+    yolo_stride_check = 1
+    track_conf = float(args.conf)
+    enable_crop = True
     motion_cooldown_s = float(settings.motion_cooldown_s)
 
     shell: HawkeyeShell | None = None
@@ -697,14 +725,42 @@ def main() -> int:
             left_index=cam_left, right_index=cam_right,
         )
 
+    def _prep_replay(ev_result: ev.EventResult) -> None:
+        """Pre-bake Call side-by-side frames so replay blit stays realtime."""
+        nonlocal replay_sbs_cache, replay_idx, replay_auto, replay_speed
+        nonlocal replay_last_advance, result_until, mode
+        mode = Mode.REPLAY
+        result_until = 0.0
+        replay_idx = 0
+        replay_auto = True
+        replay_speed = float(preferred_replay_speed)
+        replay_last_advance = time.time()
+        t0 = time.time()
+        try:
+            replay_sbs_cache = build_replay_sbs_cache(
+                ev_result,
+                Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+                baseline=baseline, extend_up=extend_up,
+                snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                align_wh=(img_w, img_h),
+            )
+        except Exception as exc:  # noqa: BLE001
+            replay_sbs_cache = []
+            print(f"  ! Replay cache bake failed: {exc}")
+        ms = (time.time() - t0) * 1000.0
+        n_c = len(replay_sbs_cache)
+        if n_c:
+            print(f"  · Replay cache ready ({n_c} frames, {ms:.0f}ms)")
+
     def enter_watch() -> None:
         nonlocal mode, play_phase, confirm_until, processing_hint, result_until
-        nonlocal last_yolo_dets, yolo_stride_i, motion_hits
+        nonlocal last_yolo_dets, yolo_stride_i, motion_hits, replay_sbs_cache
         mode = Mode.PLAY
         play_phase = ev.PlayPhase.WATCH
         confirm_until = 0.0
         result_until = 0.0
         processing_hint = worker.busy
+        replay_sbs_cache = []
         record.clear()
         track_l.reset()
         track_r.reset()
@@ -837,7 +893,9 @@ def main() -> int:
         cfg_note = settings.source_path.name if settings.source_path else "defaults"
         print(
             f"  Config     {cfg_note}\n"
-            f"  Event defaults: imgsz={yolo_imgsz}  buffer×{buf_scale:.2f}  "
+            f"  Compute    {describe_compute(_COMPUTE)}\n"
+            f"  Event defaults: live_imgsz={live_imgsz}  quality_imgsz={yolo_imgsz}  "
+            f"buffer×{buf_scale:.2f}  "
             f"crop={'on' if enable_crop else 'off'}  "
             f"WATCH every {process_every} frame(s)  plane={'on' if show_plane else 'off'}"
             + ("  [fast]" if args.fast else "")
@@ -875,17 +933,6 @@ def main() -> int:
         plane_overlay_l: np.ndarray | None = None
         plane_overlay_r: np.ndarray | None = None
 
-        def apply_baseline(new_baseline: float) -> None:
-            """Update post spacing + camera poses used by decide and overlay."""
-            nonlocal baseline, pos_l, pos_r, pos_ol, pos_or
-            baseline = float(new_baseline)
-            xyz_l2, xyz_r2 = cfg.camera_positions(baseline, behind)
-            pos_l = np.array(xyz_l2)
-            pos_r = np.array(xyz_r2)
-            xyz_ol2, xyz_or2 = cfg.camera_positions(baseline, 0.0)
-            pos_ol = np.array(xyz_ol2)
-            pos_or = np.array(xyz_or2)
-
         def invalidate_plane_cache() -> None:
             nonlocal plane_cache_key, plane_overlay_l, plane_overlay_r, P1, P2, Po1, Po2, y_vis
             plane_cache_key = None
@@ -898,49 +945,30 @@ def main() -> int:
             )
 
         def try_lock_plane_from_clicks() -> bool:
-            """Both-post Align → measured baseline + overlay snaps."""
-            nonlocal snap_l, snap_r, baseline, just_locked, goal_txt
+            """Both-post Align → overlay snaps (baseline_m stays from config)."""
+            nonlocal snap_l, snap_r, just_locked, goal_txt
             if not clicks.both_posts_ready():
                 return False
             cur_p1, cur_p2 = build_projs()
             cur_po1, cur_po2 = build_overlay_projs()
-            new_b, sl, sr, note = _lock_align_geometry(
+            ok, sl, sr, note = _lock_align_geometry(
                 clicks, cur_p1, cur_p2, cur_po1, cur_po2,
                 baseline, extend_up, snap_l, snap_r,
             )
-            if new_b is None:
+            if not ok:
                 short = note if len(note) <= 90 else note[:87] + "..."
                 _flash(f"Lock failed — {short}", 4.5)
                 print(f"  Plane lock failed — {note}")
                 return False
-            # GAA width is known (6.5 m) — don't replace it with a bad stereo measure
-            if gaa_mode:
-                print(
-                    f"  Align measured ~{float(new_b):.3f}m — "
-                    f"keeping GAA baseline {baseline:.2f}m",
-                )
-            else:
-                apply_baseline(new_b)
             snap_l, snap_r = sl, sr
             goal_txt = goal_label(gaa_mode, baseline, behind)
             invalidate_plane_cache()
             just_locked = True
             persist_plane_if_ready()
-            if gaa_mode:
-                _flash(
-                    f"Plane locked  {baseline:.2f}m GAA — Enter when yellow looks right",
-                    4.0,
-                )
-            elif note.startswith("stacked_view"):
-                _flash(
-                    f"Locked (stacked view) {baseline:.2f}m config — Enter when yellow looks right",
-                    4.0,
-                )
-            else:
-                _flash(
-                    f"Plane locked  {baseline:.2f}m  — Enter when yellow looks right",
-                    3.0,
-                )
+            _flash(
+                f"Plane locked  {baseline:.2f}m — Enter when yellow looks right",
+                3.5,
+            )
             print(f"  {note}")
             return True
 
@@ -1028,19 +1056,15 @@ def main() -> int:
             h_right = float(data.get("h_right_deg", -abs(h_left)))
             v_angle = float(data.get("v_angle_deg", v_angle))
             extend_up = float(data.get("extend_up_m", extend_up))
-            if data.get("baseline_m") is not None and not gaa_mode:
-                # GAA flag wins — don't let an old compact plane.json shrink posts
-                apply_baseline(float(data["baseline_m"]))
-                goal_txt = goal_label(gaa_mode, baseline, behind)
-            elif gaa_mode and data.get("baseline_m") is not None:
-                old_b = float(data["baseline_m"])
-                if abs(old_b - baseline) > 0.05:
+            # baseline_m / behind stay from hawkeye.toml / CLI — never from plane.json
+            if data.get("baseline_m") is not None:
+                stored_b = float(data["baseline_m"])
+                if abs(stored_b - baseline) > 0.05:
                     print(
-                        f"  plane.json baseline {old_b:.3f}m ignored — "
-                        f"keeping GAA {baseline:.2f}m",
+                        f"  plane.json baseline {stored_b:.3f}m ignored — "
+                        f"keeping config {baseline:.2f}m"
                     )
-                goal_txt = goal_label(gaa_mode, baseline, behind)
-            # behind_m stays from hawkeye.toml / --behind — Align never moves it
+            goal_txt = goal_label(gaa_mode, baseline, behind)
             rd = int(data.get("rotate_deg", rotate_deg))
             if rd in (0, 90, 270):
                 rotate_deg = rd
@@ -1068,23 +1092,125 @@ def main() -> int:
             int(settings.window_height),
             title="Hawkeye",
         )
-        shell.build(
-            start_info={
+        on_demo = demo_clip.is_demo_session(args.video_left, args.video_right)
+        # Demo button is for normal live runs — not when already on --video-left/right
+        demo_btn = demo_clip.demo_available() and not want_video
+        if on_demo:
+            mode_label = "Demo clip"
+            start_hint = "Start plays this sample   ·   Home returns here from live   ·   Q quit"
+        elif want_video:
+            mode_label = "Video"
+            start_hint = "Start = play this video pair   ·   Home returns here   ·   Q quit"
+        else:
+            mode_label = "Local live"
+            start_hint = (
+                "Start = live cameras   ·   Demo clip = bundled GOAL sample   ·   Q quit"
+                if demo_btn
+                else "Start = live cameras   ·   Q quit"
+            )
+        def _start_config_dict() -> dict:
+            raw_rig = (settings.raw or {}).get("rig", {}) if settings else {}
+            # File baseline/behind (may differ from runtime when GAA is on)
+            try:
+                file_base = float(raw_rig.get("baseline_m", baseline))
+            except (TypeError, ValueError):
+                file_base = float(baseline)
+            try:
+                file_behind = float(raw_rig.get("behind_m", behind))
+            except (TypeError, ValueError):
+                file_behind = float(behind)
+            return {
+                "gaa_goal": bool(gaa_mode),
+                "baseline_m": float(baseline),
+                "behind_m": float(behind),
+                "custom_baseline_m": file_base,
+                "custom_behind_m": file_behind,
+                "h_angle_deg": float(h_left),
+                "v_angle_deg": float(v_angle),
+                "ball_diameter_m": float(settings.ball_diameter_m),
+                "live_imgsz": int(live_imgsz),
+                "imgsz": int(yolo_imgsz),
+                "yolo_conf": float(track_conf),
+                "show_plane": bool(show_plane),
+            }
+
+        def _start_info_dict() -> dict:
+            return {
                 "plane_ready": snap_l is not None and snap_r is not None,
-                "mode_label": "Local live" if not want_video else "Video",
+                "mode_label": mode_label,
                 "goal_txt": goal_txt,
                 "baseline_m": baseline,
                 "behind_m": behind,
                 "h_angle_deg": h_left,
                 "v_angle_deg": v_angle,
                 "model_name": Path(model_path).name,
-                "hint": "Enter / Start   |   Q quit",
+                "hint": start_hint,
+                "demo_available": demo_btn,
+                "config": _start_config_dict(),
             }
-        )
+
+        shell.build(start_info=_start_info_dict())
         if started:
             shell.show_main()
         else:
             shell.show_start()
+
+        def apply_ui_config(updates: dict) -> None:
+            """Save Config dialog → hawkeye.toml and refresh runtime geometry."""
+            nonlocal settings, baseline, behind, gaa_mode, goal_txt
+            nonlocal h_left, h_right, v_angle, show_plane
+            nonlocal pos_l, pos_r, pos_ol, pos_or
+            nonlocal live_imgsz, yolo_imgsz, track_conf
+            nonlocal snap_l, snap_r
+            old_geo = (baseline, behind, h_left, v_angle, gaa_mode)
+            try:
+                settings = save_config_from_ui(
+                    updates, path=settings.source_path,
+                )
+            except (OSError, ValueError, TypeError) as exc:
+                print(f"  ! Config save failed: {exc}")
+                return
+            baseline, behind, gaa_mode = resolve_goal_rig(settings)
+            settings.baseline_m = baseline
+            settings.behind_m = behind
+            settings.gaa_goal = gaa_mode
+            apply_settings(settings)
+            h_left = float(settings.h_angle_deg)
+            h_right = -abs(h_left)
+            v_angle = float(settings.v_angle_deg)
+            goal_txt = goal_label(gaa_mode, baseline, behind)
+            show_plane = bool(settings.show_plane)
+            live_imgsz = max(160, int(settings.live_imgsz))
+            yolo_imgsz = max(160, int(settings.imgsz))
+            track_conf = float(settings.yolo_conf)
+            xyz_l2, xyz_r2 = cfg.camera_positions(baseline, behind)
+            pos_l = np.array(xyz_l2)
+            pos_r = np.array(xyz_r2)
+            xyz_ol2, xyz_or2 = cfg.camera_positions(baseline, 0.0)
+            pos_ol = np.array(xyz_ol2)
+            pos_or = np.array(xyz_or2)
+            new_geo = (baseline, behind, h_left, v_angle, gaa_mode)
+            if new_geo != old_geo and (snap_l is not None or snap_r is not None):
+                # Old overlay snaps were fit to the previous half-width / angles
+                snap_l = snap_r = None
+                try:
+                    plane.save_plane(
+                        baseline, behind, abs(h_left), v_angle, extend_up,
+                        focal_px, img_w, img_h, clicks, rotate_deg,
+                        h_left=h_left, h_right=h_right,
+                        v_left=v_angle, v_right=v_angle,
+                        snap_l=None, snap_r=None,
+                    )
+                except OSError as exc:
+                    print(f"  ! Could not clear plane snaps: {exc}")
+                print("  Config changed geometry — re-Align posts (A) before Start")
+            invalidate_plane_cache()
+            shell.update_start_info(_start_info_dict())
+            print(
+                f"  Config saved  baseline={baseline:.2f}m  behind={behind:.3f}m  "
+                f"H={h_left:.0f}° V={v_angle:.0f}°  live_imgsz={live_imgsz}  "
+                f"imgsz={yolo_imgsz}  conf={track_conf:.3f}"
+            )
 
         def leave_start() -> None:
             """Enter app from splash — Align if needed, else Play."""
@@ -1103,15 +1229,66 @@ def main() -> int:
                 return_mode = Mode.ALIGN
                 print("  -> ALIGN")
 
+        def go_start_menu() -> None:
+            """Leave live/Align/Call and show the Start screen again."""
+            nonlocal mode, started, show_help, return_mode, play_phase
+            nonlocal processing_hint, result_until, replay_sbs_cache, last_event
+            show_help = False
+            started = False
+            mode = Mode.START
+            return_mode = Mode.START
+            play_phase = ev.PlayPhase.WATCH
+            processing_hint = False
+            result_until = 0.0
+            replay_sbs_cache = []
+            last_event = None
+            record.clear()
+            worker.discard()  # don't open Call for a decide that finishes after Home
+            if shell is not None:
+                shell.set_loading(False)
+                shell.hide_call()
+                shell.show_start()
+            print("  → START")
+
+        def launch_demo_clip() -> None:
+            """Start menu Demo: spawn bundled sample in a new process, then quit."""
+            if want_video:
+                # Already offline video — Start plays this pair; don't nest another run
+                leave_start()
+                return
+            if not demo_clip.demo_available():
+                print("  ! Demo clip missing under samples/demo_goal/")
+                return
+            try:
+                demo_clip.spawn_demo_process()
+            except FileNotFoundError as exc:
+                print(f"  ! {exc}")
+                return
+            if shell is not None:
+                shell.request_quit()
+
         while shell.running:
             worker.pump()
 
             # ── Start screen: no video advance / no processing ──────────────
             if mode == Mode.START and not started:
+                # Never surface a decide result while parked on Start
+                _ = worker.pop_result()
                 shell.render()
                 key = shell.poll_key()
-                if key in (ord("q"), ord("Q"), 27):
+                if key in (ord("q"), ord("Q")):
                     break
+                if key == 27:
+                    # Esc on Start does nothing — Q quits
+                    continue
+                if key == 1003:  # KEY_DEMO
+                    launch_demo_clip()
+                    continue
+                if key == 1005:  # KEY_CONFIG
+                    cfg_updates = shell.poll_config()
+                    if cfg_updates:
+                        apply_ui_config(cfg_updates)
+                    continue
                 if key in (10, 13, ord(" "), ord("p"), ord("P"), ord("s"), ord("S")):
                     leave_start()
                 continue
@@ -1131,57 +1308,48 @@ def main() -> int:
                 )
                 # Instant replay when motion clip has any ball evidence
                 if should_open_instant_replay(done):
-                    mode = Mode.REPLAY
-                    result_until = 0.0
-                    replay_idx = 0
-                    replay_auto = True
-                    replay_speed = 1.0
-                    replay_last_advance = time.time()
+                    _prep_replay(done)
                     _flash(
-                        f"{copy.short} — Space pause · S slow · K save · R restart · Enter close",
+                        f"{copy.short} — scrub timeline · speeds 1–4 · Space play · Enter close",
                         4.0,
                     )
-                    # Open Call immediately with frame 0 (don't wait a loop tick)
                     try:
-                        fl = done.frames_l[0].copy()
-                        fr = done.frames_r[0].copy()
-                        stamp_replay_planes(
-                            fl, fr,
-                            Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
-                            baseline=baseline, extend_up=extend_up,
-                            snap_l=snap_l, snap_r=snap_r, clicks=clicks,
-                            align_wh=(img_w, img_h),
-                        )
-                        ui.paint_triangulation_trail(
-                            fl, getattr(done, "frame_uv_l", None), 0,
-                            crossing_uv=getattr(done, "crossing_uv_l", None),
-                        )
-                        ui.paint_triangulation_trail(
-                            fr, getattr(done, "frame_uv_r", None), 0,
-                            crossing_uv=getattr(done, "crossing_uv_r", None),
-                        )
-                        if done.dets:
-                            fd0 = done.dets[0]
-                            ui.paint_ball_det(fl, fd0.det_l)
-                            ui.paint_ball_det(fr, fd0.det_r)
-                        canvas0 = plane.side_by_side_full(fl, fr)[0]
-                        ui.draw_replay_chrome(
-                            canvas0,
-                            copy.title,
-                            copy.meaning,
-                            copy.color,
-                            frame_i=0,
-                            frame_n=len(done.frames_l),
-                            playing=True,
-                            slow=False,
-                            now=time.time(),
-                        )
-                        if shell is not None:
-                            shell.set_call_frame(canvas0)
-                            shell.show_call(
-                                copy.short, copy.meaning,
-                                color=copy.color, replay=True,
+                        if replay_sbs_cache:
+                            canvas0 = replay_sbs_cache[0].copy()
+                            ui.draw_replay_chrome(
+                                canvas0,
+                                copy.title,
+                                copy.meaning,
+                                copy.color,
+                                frame_i=0,
+                                frame_n=len(replay_sbs_cache),
+                                playing=True,
+                                slow=False,
+                                now=time.time(),
                             )
+                            if shell is not None:
+                                shell.set_call_frame(canvas0)
+                                shell.show_call(
+                                    copy.short, copy.meaning,
+                                    color=copy.color, replay=True,
+                                )
+                                xyz0 = None
+                                side0 = ""
+                                fx0 = getattr(done, "frame_xyz", None) or []
+                                if fx0 and fx0[0] is not None:
+                                    xyz0 = fx0[0]
+                                    side0 = plane.plane_side_label(xyz0[2])
+                                elif done.crossing_xyz is not None:
+                                    xyz0 = done.crossing_xyz
+                                    side0 = "crossing"
+                                shell.set_call_metrics(
+                                    ui.format_frame_metrics(
+                                        xyz0, pos_l, pos_r,
+                                        side_label=side0,
+                                        frame_i=0,
+                                        frame_n=len(replay_sbs_cache),
+                                    )
+                                )
                     except Exception as exc:  # noqa: BLE001
                         print(f"  ! Could not open Call window for replay: {exc}")
                 else:
@@ -1207,16 +1375,39 @@ def main() -> int:
                     enter_watch()
                     print("  Replay empty → WATCH")
                     continue
-                replay_idx = int(np.clip(replay_idx, 0, n_rep - 1))
+                if not replay_sbs_cache:
+                    try:
+                        replay_sbs_cache = build_replay_sbs_cache(
+                            last_event,
+                            Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
+                            baseline=baseline, extend_up=extend_up,
+                            snap_l=snap_l, snap_r=snap_r, clicks=clicks,
+                            align_wh=(img_w, img_h),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"  ! Replay cache bake failed: {exc}")
+                        replay_sbs_cache = []
+                n_rep = min(n_rep, len(replay_sbs_cache) or n_rep)
                 clip_fps = float(getattr(last_event, "clip_fps", 0) or 0) or max(fps_ema, 12.0)
+                if want_video and cap_l is not None:
+                    try:
+                        vf = float(plane.video_fps(cap_l) or 0.0)
+                        if vf >= 8.0:
+                            clip_fps = vf
+                    except Exception:
+                        pass
                 clip_fps = float(np.clip(clip_fps, 8.0, 60.0))
-                step_s = (1.0 / clip_fps) / max(0.15, float(replay_speed))
-                if replay_auto and (time.time() - replay_last_advance) >= step_s:
-                    replay_last_advance = time.time()
-                    if replay_idx < n_rep - 1:
-                        replay_idx += 1
-                    else:
-                        replay_auto = False  # end → pause; user closes when ready
+                now_rep = time.time()
+                replay_idx, replay_auto, replay_last_advance = advance_replay_clock(
+                    replay_idx=replay_idx,
+                    n_frames=n_rep,
+                    replay_auto=replay_auto,
+                    replay_speed=replay_speed,
+                    replay_last_advance=replay_last_advance,
+                    clip_fps=clip_fps,
+                    now=now_rep,
+                )
+                replay_idx = int(np.clip(replay_idx, 0, n_rep - 1))
                 frame_l = last_event.frames_l[replay_idx]
                 frame_r = last_event.frames_r[replay_idx]
                 ring_call = last_event.call.value
@@ -1386,20 +1577,27 @@ def main() -> int:
                 has_motion = motion_hits >= hit_need
 
                 def _maybe_yolo(force: bool = False):
-                    """Run YOLO on a stride so CHECK/REC don't lock FPS at ~10."""
+                    """
+                    CHECK-only confirm: YOLO (+ motion fuse) to arm REC.
+                    Live never draws boxes — quality retrack paints replay.
+                    """
                     nonlocal yolo_stride_i, last_yolo_dets
                     yolo_stride_i += 1
-                    stride = (
-                        yolo_stride_check
-                        if play_phase == ev.PlayPhase.CONFIRM
-                        else yolo_stride_rec
+                    stride = yolo_stride_check
+                    do_yolo = bool(
+                        force
+                        or yolo_stride_i == 1
+                        or (yolo_stride_i % max(1, stride)) == 0
                     )
-                    if force or yolo_stride_i == 1 or (yolo_stride_i % stride) == 0:
-                        if ensure_model() and model is not None:
-                            last_yolo_dets = run_yolo_pair(
-                                model, view_l, view_r, mr_l, mr_r, track_l, track_r,
-                                args.conf, ball_classes, yolo_imgsz, now, fps_ema, enable_crop,
-                            )
+                    if not (ensure_model() and model is not None):
+                        return last_yolo_dets
+                    last_yolo_dets = run_yolo_pair(
+                        model, view_l, view_r, mr_l, mr_r, track_l, track_r,
+                        track_conf, ball_classes, live_imgsz, now, fps_ema,
+                        bool(enable_crop and do_yolo),
+                        run_yolo=do_yolo,
+                        device=plane.resolve_yolo_device(),
+                    )
                     return last_yolo_dets
 
                 if play_phase == ev.PlayPhase.WATCH:
@@ -1443,35 +1641,27 @@ def main() -> int:
                         print("  CHECK timeout → WATCH")
 
                 elif play_phase == ev.PlayPhase.RECORD:
+                    # Live stays light: buffer frames + motion keep-alive only.
+                    # No YOLO / no yellow box here — quality retrack fills replay.
                     phase_name = "REC"
                     max_frames = max(
                         ev.MIN_TRACK_FRAMES + 1,
                         int(ev.MAX_BUFFER_S * max(fps_ema, 12.0)),
                     )
-                    det_l, det_r = _maybe_yolo()
+                    moving = (
+                        is_significant_motion(mr_l) or is_significant_motion(mr_r)
+                    )
                     small_l = ev.shrink(view_l, buf_scale)
                     small_r = ev.shrink(view_r, buf_scale)
-                    det_l_b = ev.scale_det_to_buffer(
-                        det_l,
-                        (view_l.shape[1], view_l.shape[0]),
-                        (small_l.shape[1], small_l.shape[0]),
-                    )
-                    det_r_b = ev.scale_det_to_buffer(
-                        det_r,
-                        (view_r.shape[1], view_r.shape[0]),
-                        (small_r.shape[1], small_r.shape[0]),
-                    )
                     if len(record.frames_l) < max_frames:
                         record.frames_l.append(small_l)
                         record.frames_r.append(small_r)
-                        record.dets.append(ev.FrameDet(det_l=det_l_b, det_r=det_r_b))
-                        if det_l is not None:
+                        # Placeholder dets — quality retrack replaces before decide
+                        record.dets.append(ev.FrameDet(det_l=None, det_r=None))
+                        if moving:
                             record.last_det_l = now
-                        if det_r is not None:
                             record.last_det_r = now
                     rec_frames_ui = len(record.frames_l)
-                    _paint_det(disp_l, det_l)
-                    _paint_det(disp_r, det_r)
 
                     if record.both_lost(now, lost_s) or len(record.frames_l) >= max_frames:
                         n = len(record.frames_l)
@@ -1488,9 +1678,46 @@ def main() -> int:
                             Pb2 = make_proj_for_side(
                                 "right", pos_r, h_right, v_angle, fx_r, br, bhr,
                             )
+                            # Offline video: use file FPS so replay matches source timing
+                            decide_fps = float(fps_ema)
+                            if want_video and cap_l is not None:
+                                try:
+                                    vf = float(plane.video_fps(cap_l) or 0.0)
+                                    if vf >= 8.0:
+                                        decide_fps = vf
+                                except Exception:
+                                    pass
+                            # Quality retrack: YOLO+motion every recorded frame
+                            # (live REC may have been coarse; decide/replay must not be)
+                            decide_dets = list(record.dets)
+                            if ensure_model() and model is not None:
+                                _flash("Quality retrack — every frame…", 2.0)
+                                print(
+                                    f"  · Quality retrack on {n} frames "
+                                    f"(YOLO every frame, conf≤{track_conf:.2f})…"
+                                )
+                                try:
+                                    decide_dets, st = ev.track_clip_quality(
+                                        record.frames_l, record.frames_r,
+                                        model=model,
+                                        ball_classes=ball_classes,
+                                        imgsz=yolo_imgsz,
+                                        conf=track_conf,
+                                        device=plane.resolve_yolo_device(),
+                                        P1=Pb1, P2=Pb2,
+                                        pos_l=pos_l, pos_r=pos_r,
+                                    )
+                                    print(
+                                        f"  · Retrack done  hits "
+                                        f"L={st.get('hits_l')} R={st.get('hits_r')} "
+                                        f"both={st.get('hits_both')} / {st.get('n')}"
+                                    )
+                                except Exception as exc:  # noqa: BLE001
+                                    print(f"  ! Quality retrack failed, using live dets: {exc}")
+                                    decide_dets = list(record.dets)
                             ok = worker.submit(
-                                record.dets, record.frames_l, record.frames_r,
-                                Pb1, Pb2, pos_l, pos_r, baseline, fps_ema,
+                                decide_dets, record.frames_l, record.frames_r,
+                                Pb1, Pb2, pos_l, pos_r, baseline, decide_fps,
                             )
                             processing_hint = True
                             if ok:
@@ -1546,10 +1773,8 @@ def main() -> int:
                     ev.EventCall.POST: "post",
                 }.get(last_event.call, ring_call or "none")
                 banner, color = copy.short, copy.color
-                if last_event.dets and replay_idx < len(last_event.dets):
-                    fd = last_event.dets[replay_idx]
-                    _paint_det(disp_l, fd.det_l)
-                    _paint_det(disp_r, fd.det_r)
+                # Ball box lives only in Call replay (pre-baked in replay_sbs_cache).
+                # Main dual stays clean so live never carries yellow boxes.
 
             # Replay distance: lookup only (triangulated during decide worker)
             distance_xyz: tuple[float, float, float] | None = None
@@ -1571,16 +1796,8 @@ def main() -> int:
                 plane.draw_camera_hud(disp_l, "L", rotate_deg, show_north=False)
                 plane.draw_camera_hud(disp_r, "R", rotate_deg, show_north=False)
 
-            if mode == Mode.PLAY and aligned:
-                pulse = 0.55 + 0.45 * abs((now * 2.0) % 2.0 - 1.0)
-                if play_phase == ev.PlayPhase.RECORD:
-                    ui.draw_live_badge(disp_l, "REC", ui.WIDE, pulse=pulse)
-                    ui.draw_live_badge(disp_r, "REC", ui.WIDE, pulse=pulse)
-                elif has_motion and play_phase in (
-                    ev.PlayPhase.WATCH, ev.PlayPhase.CONFIRM,
-                ):
-                    ui.draw_live_badge(disp_l, "MOTION", ui.WARN, pulse=pulse)
-                    ui.draw_live_badge(disp_r, "MOTION", ui.WARN, pulse=pulse)
+            # Live dual stays clean (no MOTION/REC badges / no ball box).
+            # Status goes to the Call loading popup + HUD chips instead.
 
             if banner and mode in (Mode.RESULT, Mode.REPLAY):
                 ui.draw_call_banner(disp_l, ball_call, banner, color)
@@ -1657,54 +1874,42 @@ def main() -> int:
                 goal_txt=goal_txt,
                 extra=frame_note or str(src_label_l),
             )
+            # Loading popup only while decide/retrack runs (replay about to open)
+            # Loading as soon as a shot looks likely (CHECK/REC), not only after decide
+            early_shot = bool(
+                mode == Mode.PLAY
+                and aligned
+                and play_phase in (ev.PlayPhase.CONFIRM, ev.PlayPhase.RECORD)
+            )
+            live_ball_busy = bool(
+                early_shot or (mode == Mode.PLAY and aligned and worker.busy)
+            )
             if mode in (Mode.RESULT, Mode.REPLAY) and last_event is not None:
+                shell.set_loading(False)
                 # Call must open even if plane stamp / chrome painting glitches
                 try:
-                    if mode == Mode.REPLAY:
-                        stamp_replay_planes(
-                            disp_l, disp_r,
-                            Po1=Po1, Po2=Po2, pos_ol=pos_ol, pos_or=pos_or,
-                            baseline=baseline, extend_up=extend_up,
-                            snap_l=snap_l, snap_r=snap_r, clicks=clicks,
-                            align_wh=(img_w, img_h),
-                        )
-                        ui.paint_triangulation_trail(
-                            disp_l, getattr(last_event, "frame_uv_l", None), replay_idx,
-                            crossing_uv=getattr(last_event, "crossing_uv_l", None),
-                        )
-                        ui.paint_triangulation_trail(
-                            disp_r, getattr(last_event, "frame_uv_r", None), replay_idx,
-                            crossing_uv=getattr(last_event, "crossing_uv_r", None),
-                        )
-                        if last_event.dets and replay_idx < len(last_event.dets):
-                            fd = last_event.dets[replay_idx]
-                            ui.paint_ball_det(disp_l, fd.det_l)
-                            ui.paint_ball_det(disp_r, fd.det_r)
-                    call_pair = plane.side_by_side_full(disp_l, disp_r)[0]
                     copy = ui.explain_call(
                         last_event.banner,
                         call_value=last_event.call.value,
                         tech_note=last_event.message or "",
                     )
-                    if mode == Mode.REPLAY:
+                    if mode == Mode.REPLAY and replay_sbs_cache:
+                        # Blit pre-baked frame (plane+box already locked to this index)
+                        ri = int(np.clip(replay_idx, 0, len(replay_sbs_cache) - 1))
+                        call_pair = replay_sbs_cache[ri].copy()
                         ui.draw_replay_chrome(
                             call_pair,
                             copy.title,
                             copy.meaning,
                             copy.color,
-                            frame_i=replay_idx,
-                            frame_n=max(
-                                min(
-                                    len(last_event.frames_l),
-                                    len(last_event.frames_r),
-                                ),
-                                1,
-                            ),
+                            frame_i=ri,
+                            frame_n=len(replay_sbs_cache),
                             playing=replay_auto,
                             slow=replay_speed < 0.75,
                             now=now,
                         )
                     else:
+                        call_pair = plane.side_by_side_full(disp_l, disp_r)[0]
                         eta = (
                             max(0.0, result_until - now)
                             if result_until > now
@@ -1726,20 +1931,64 @@ def main() -> int:
                         color=copy.color,
                         replay=(mode == Mode.REPLAY),
                     )
+                    # Distance/coords + timeline above Call buttons — not on cameras
+                    if mode == Mode.REPLAY:
+                        n_rep = len(replay_sbs_cache) if replay_sbs_cache else (
+                            len(last_event.frames_l) if last_event else 0
+                        )
+                        n_rep = max(n_rep, 1)
+                        shell.set_call_metrics(
+                            ui.format_frame_metrics(
+                                distance_xyz,
+                                pos_l,
+                                pos_r,
+                                side_label=distance_side,
+                                frame_i=replay_idx,
+                                frame_n=n_rep,
+                            )
+                        )
+                        shell.set_call_transport(
+                            frame_i=replay_idx,
+                            frame_n=n_rep,
+                            playing=replay_auto,
+                            speed=replay_speed,
+                        )
+                    else:
+                        shell.set_call_metrics(None)
                 except Exception as exc:  # noqa: BLE001
                     print(f"  ! Call window update failed: {exc}")
                     try:
-                        shell.set_call_frame(
-                            plane.side_by_side_full(disp_l, disp_r)[0]
-                        )
+                        if replay_sbs_cache and mode == Mode.REPLAY:
+                            ri = int(np.clip(replay_idx, 0, len(replay_sbs_cache) - 1))
+                            shell.set_call_frame(replay_sbs_cache[ri])
+                        else:
+                            shell.set_call_frame(
+                                plane.side_by_side_full(disp_l, disp_r)[0]
+                            )
                         shell.show_call(
                             banner or "REPLAY",
                             event_label or "",
                         )
                     except Exception:
                         pass
-            elif mode not in (Mode.RESULT, Mode.REPLAY):
-                shell.hide_call()
+            elif live_ball_busy:
+                # Stay on live cams — small loading strip as early as CHECK/REC
+                if worker.busy or processing_hint:
+                    load_msg = "Preparing replay…"
+                    load_hint = "Working out the call · Close / Esc to stay on live"
+                elif play_phase == ev.PlayPhase.RECORD:
+                    load_msg = "Recording — replay coming…"
+                    load_hint = "Clip buffering · Close / Esc dismisses this notice"
+                else:
+                    load_msg = "Possible ball — checking…"
+                    load_hint = "Confirming shot · Close / Esc dismisses this notice"
+                shell.set_loading(True, load_msg, hint=load_hint)
+                if mode not in (Mode.RESULT, Mode.REPLAY):
+                    shell.hide_call()
+            else:
+                shell.set_loading(False)
+                if mode not in (Mode.RESULT, Mode.REPLAY):
+                    shell.hide_call()
 
             mouse_events = shell.poll_mouse()
             if mode == Mode.ALIGN and not show_help and view_l is not None:
@@ -1822,10 +2071,41 @@ def main() -> int:
                 _flash("Replay closed — watching", 1.2)
                 print("  → WATCH (closed replay)")
                 key = -1
+            # Loading strip or Call while still in PLAY — leave without quitting
+            elif (
+                key in (10, 13, 27)
+                and shell is not None
+                and mode == Mode.PLAY
+                and (
+                    bool(getattr(shell.state, "loading", False))
+                    or bool(getattr(shell.state, "call_visible", False))
+                )
+            ):
+                shell.set_loading(False)
+                shell.hide_call()
+                _flash("Back to live", 0.8)
+                key = -1
             if key in (ord("q"), ord("Q")):
                 break
+            # Home button / keyboard Home → Start menu
+            if key == 1004:  # KEY_HOME
+                go_start_menu()
+                key = -1
             if key == 27:
-                break
+                # Esc on Align → Watch (if locked) or Start
+                if mode == Mode.ALIGN and aligned:
+                    enter_watch()
+                    _flash("Align closed — watching", 1.0)
+                    key = -1
+                elif mode == Mode.ALIGN:
+                    go_start_menu()
+                    key = -1
+                elif mode in (Mode.PLAY, Mode.HELP):
+                    # Esc on live → Start (Q still quits)
+                    go_start_menu()
+                    key = -1
+                else:
+                    break
 
             if key in (ord("h"), ord("H")):
                 if mode == Mode.HELP or show_help:
@@ -1848,6 +2128,18 @@ def main() -> int:
 
             if mode == Mode.REPLAY and last_event and last_event.frames_l:
                 n_rep = len(last_event.frames_l)
+                # Timeline scrub + speed chips from Call window
+                seek_i = shell.poll_seek() if shell is not None else None
+                if seek_i is not None:
+                    replay_auto = False
+                    replay_idx = int(np.clip(seek_i, 0, n_rep - 1))
+                    replay_last_advance = time.time()
+                spd_req = shell.poll_speed() if shell is not None else None
+                if spd_req is not None:
+                    replay_speed = float(np.clip(spd_req, 0.05, 2.0))
+                    preferred_replay_speed = replay_speed
+                    replay_last_advance = time.time()
+                    _flash(f"Speed {replay_speed:g}x", 0.9)
                 if key == ord(" "):
                     replay_auto = not replay_auto
                     replay_last_advance = time.time()
@@ -1866,31 +2158,36 @@ def main() -> int:
                 elif key in (ord("r"), ord("R")):
                     replay_idx = 0
                     replay_auto = True
-                    replay_speed = 1.0
+                    replay_speed = float(preferred_replay_speed)
                     replay_last_advance = time.time()
-                    _flash("Replay restart", 1.0)
+                    _flash(f"Replay restart ({replay_speed:g}x)", 1.0)
                 elif key in (ord("s"), ord("S")):
-                    # Match from-pi: 1x → 0.35x → 0.15x → 1x
-                    if replay_speed >= 0.9:
-                        replay_speed = 0.35
-                    elif replay_speed >= 0.25:
-                        replay_speed = 0.15
+                    # Cycle presets: 1x → ½ → ¼ → ⅛ → 1x
+                    for nxt in (0.5, 0.25, 0.125, 1.0):
+                        if replay_speed > nxt + 0.02:
+                            replay_speed = nxt
+                            break
                     else:
                         replay_speed = 1.0
-                    label = (
-                        "Slow-mo"
-                        if 0.25 <= replay_speed < 0.9
-                        else ("Ultra slow" if replay_speed < 0.25 else "Normal speed")
-                    )
-                    _flash(label, 1.2)
+                    preferred_replay_speed = replay_speed
+                    replay_last_advance = time.time()
+                    _flash(f"Speed {replay_speed:g}x", 1.0)
                 elif key in (ord("a"), ord("A"), 81, 2):
                     replay_auto = False
-                    step = max(1, int(round(max(fps_ema, 12.0) * 0.2)))
-                    replay_idx = max(0, replay_idx - step)
+                    replay_idx = max(0, replay_idx - 1)
+                    replay_last_advance = time.time()
                 elif key in (ord("d"), ord("D"), 83, 3):
                     replay_auto = False
-                    step = max(1, int(round(max(fps_ema, 12.0) * 0.2)))
-                    replay_idx = min(n_rep - 1, replay_idx + step)
+                    replay_idx = min(n_rep - 1, replay_idx + 1)
+                    replay_last_advance = time.time()
+                elif key == ord(","):
+                    replay_auto = False
+                    replay_idx = max(0, replay_idx - 5)
+                    replay_last_advance = time.time()
+                elif key == ord("."):
+                    replay_auto = False
+                    replay_idx = min(n_rep - 1, replay_idx + 5)
+                    replay_last_advance = time.time()
             elif key in (ord("a"), ord("A")) and mode not in (Mode.HELP, Mode.REPLAY, Mode.START):
                 show_help = False
                 result_until = 0.0
@@ -1924,12 +2221,7 @@ def main() -> int:
                 and can_replay(last_event)
             ):
                 # Manual I: any clip with frames (auto-open still needs ball evidence)
-                mode = Mode.REPLAY
-                result_until = 0.0
-                replay_idx = 0
-                replay_auto = True
-                replay_speed = 1.0
-                replay_last_advance = time.time()
+                _prep_replay(last_event)
                 print(f"  → EVENT REPLAY  ({len(last_event.frames_l)} frames)")
             elif key in (ord("f"), ord("F")):
                 flip_ud = not flip_ud
@@ -2051,18 +2343,14 @@ def main() -> int:
                     h_right = float(data.get("h_right_deg", -abs(h_left)))
                     v_angle = float(data.get("v_angle_deg", v_angle))
                     extend_up = float(data.get("extend_up_m", extend_up))
-                    if data.get("baseline_m") is not None and not gaa_mode:
-                        apply_baseline(float(data["baseline_m"]))
-                        goal_txt = goal_label(gaa_mode, baseline, behind)
-                    elif gaa_mode and data.get("baseline_m") is not None:
-                        old_b = float(data["baseline_m"])
-                        if abs(old_b - baseline) > 0.05:
+                    if data.get("baseline_m") is not None:
+                        stored_b = float(data["baseline_m"])
+                        if abs(stored_b - baseline) > 0.05:
                             print(
-                                f"  plane.json baseline {old_b:.3f}m ignored — "
-                                f"keeping GAA {baseline:.2f}m",
+                                f"  plane.json baseline {stored_b:.3f}m ignored — "
+                                f"keeping config {baseline:.2f}m"
                             )
-                        goal_txt = goal_label(gaa_mode, baseline, behind)
-                    # Keep toml/--behind — Align loads snaps; GAA keeps 6.5 m
+                    goal_txt = goal_label(gaa_mode, baseline, behind)
                     rd = int(data.get("rotate_deg", rotate_deg))
                     if rd in (0, 90, 270):
                         rotate_deg = rd

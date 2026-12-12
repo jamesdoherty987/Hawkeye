@@ -51,13 +51,24 @@ MIN_STEREO_FOR_CALL = 2
 # Cap YOLO passes on long Pi clips (laptop decide — OK to be slow / thorough)
 MAX_YOLO_PASSES = 240
 # Keep the yellow box on brief YOLO / motion misses (offline Call path)
-OFFLINE_HOLD_MISSES = 8
-OFFLINE_SEARCH_BASE = 180.0
-# Moving + ball-like (static still blocked). Slightly soft so dual-cam locks more.
-OFFLINE_MOTION_OVERLAP = 0.08
-OFFLINE_MOTION_OVERLAP_TRACK = 0.04
-OFFLINE_MIN_SPEED_PX = 1.5
-OFFLINE_SOFT_CONF = 0.06
+OFFLINE_HOLD_MISSES = 16
+OFFLINE_SEARCH_BASE = 220.0
+# Moving + ball-like (static still blocked). Soft so dual-cam locks more.
+OFFLINE_MOTION_OVERLAP = 0.06
+OFFLINE_MOTION_OVERLAP_TRACK = 0.03
+OFFLINE_MIN_SPEED_PX = 1.2
+OFFLINE_SOFT_CONF = 0.04
+# Ignore tiny flicker blobs when deciding "real motion" vs wall noise
+OFFLINE_MOTION_MIN_AREA = 45.0
+# Firm yellow box after a short consistent trajectory (then backfill early frames)
+TRAJ_NEED_FRAMES = 2
+TRAJ_MIN_DISP_PX = 10.0
+TRAJ_MIN_PATH_PX = 16.0
+# Walk motion blobs backward from lock to cover ball entry before YOLO
+MOTION_BACKFILL_MAX = 18
+MOTION_BACKFILL_GATE_PX = 95.0
+# How many top dets per side to try for stereo pairing
+STEREO_CAND_TOP = 4
 # Pair L@t with R@t±k when same-frame stereo misses (low clip FPS)
 STEREO_CROSS_FRAMES = 3
 # If last stereo hits approach Z=0 but never sample through, extrapolate Call
@@ -272,6 +283,125 @@ def _lerp_xyz(
     )
 
 
+def _flip_z(
+    frame_xyz: list[tuple[float, float, float] | None],
+) -> list[tuple[float, float, float] | None]:
+    return [
+        None if p is None else (float(p[0]), float(p[1]), -float(p[2]))
+        for p in frame_xyz
+    ]
+
+
+def _ensure_field_positive_z(
+    frame_xyz: list[tuple[float, float, float] | None],
+) -> tuple[list[tuple[float, float, float] | None], bool]:
+    """
+    +Z = field (entering), 0 = plane, −Z = past/through.
+
+    Orient from the first clear crossing: real shot is +→−.
+    If the first crossing is −→+ (inverted stereo / wall-first), flip Z.
+    Else keep if any +Z sample exists; otherwise flip.
+    """
+    pts = [p for p in frame_xyz if p is not None]
+    if not pts:
+        return frame_xyz, False
+    for a, b in zip(pts, pts[1:]):
+        za, zb = float(a[2]), float(b[2])
+        if za > 0.0 and zb <= 0.0:
+            return frame_xyz, False
+        if za < 0.0 and zb >= 0.0:
+            return _flip_z(frame_xyz), True
+    if max(float(p[2]) for p in pts) >= 0.0:
+        return frame_xyz, False
+    return _flip_z(frame_xyz), True
+
+
+def _trim_before_rebound(
+    samples: list[tuple[int, tuple[float, float, float]]],
+    z_plane: float = 0.0,
+) -> list[tuple[int, tuple[float, float, float]]]:
+    """Keep path until the first through→field bounce; drop the rebound."""
+    if not samples:
+        return []
+    out = [samples[0]]
+    for (_ia, a), (ib, b) in zip(samples, samples[1:]):
+        if float(a[2]) < z_plane and float(b[2]) >= z_plane:
+            break
+        out.append((ib, b))
+    return out
+
+
+def _find_one_way_crossing(
+    samples: list[tuple[int, tuple[float, float, float]]],
+    frame_xyz: list[tuple[float, float, float] | None],
+    z_plane: float = 0.0,
+) -> tuple[tuple[float, float, float] | None, str, int | None]:
+    """
+    First field→through crossing only (+Z → −Z).
+
+    Returns (crossing_xyz, tag, frame_index). Rebound never counts.
+    """
+    usable = _trim_before_rebound(samples, z_plane)
+    if len(usable) < MIN_STEREO_FOR_CALL:
+        return None, "", None
+
+    # 1) Adjacent stereo samples
+    for (_ia, a), (ib, b) in zip(usable, usable[1:]):
+        if float(a[2]) > z_plane and float(b[2]) <= z_plane:
+            cross = _interpolate_crossing(a, b, z_plane)
+            if cross is not None:
+                return cross, f"cross Z {a[2]:+.2f}→{b[2]:+.2f}", int(ib)
+
+    # 2) Sparse hits: gap-fill only inside the pre-rebound span
+    i0, i1 = usable[0][0], usable[-1][0]
+    window = list(frame_xyz)
+    for i in range(len(window)):
+        if i < i0 or i > i1:
+            window[i] = None
+    filled = _fill_frame_xyz_gaps(window, crossing=None, z_plane=z_plane)
+    for i in range(i0, i1):
+        a, b = filled[i], filled[i + 1]
+        if a is None or b is None:
+            continue
+        if float(a[2]) > z_plane and float(b[2]) <= z_plane:
+            cross = _interpolate_crossing(a, b, z_plane)
+            if cross is not None:
+                return (
+                    cross,
+                    f"filled-cross Z {a[2]:+.2f}→{b[2]:+.2f}",
+                    i + 1,
+                )
+
+    # 3) Saw field then through, but missed the exact edge frames
+    through = [(i, p) for i, p in usable if p[2] <= z_plane]
+    fieldish = [p for _i, p in usable if p[2] > z_plane]
+    if through and fieldish:
+        i, t0 = through[0]
+        return (
+            (float(t0[0]), float(t0[1]), float(z_plane)),
+            "through Z=0",
+            int(i),
+        )
+
+    # 4) Approaching plane but clip ended before −Z (low fps)
+    for j in range(len(usable) - 1, 0, -1):
+        _ia, a = usable[j - 1]
+        ib, b = usable[j]
+        if not (a[2] > b[2] > z_plane):
+            continue
+        if b[2] > APPROACH_Z_MAX_M:
+            continue
+        cross = _interpolate_crossing(a, b, z_plane, allow_extrap=True)
+        if cross is not None:
+            return (
+                cross,
+                f"approach Z {a[2]:+.2f}→{b[2]:+.2f} extrap",
+                int(ib),
+            )
+
+    return None, "", None
+
+
 def _fill_frame_xyz_gaps(
     frame_xyz: list[tuple[float, float, float] | None],
     *,
@@ -318,6 +448,71 @@ def _project_xyz_uv(
         return None
 
 
+def _det_conf(det) -> float:
+    if det is None:
+        return 0.0
+    try:
+        return float(det[2])
+    except (TypeError, ValueError, IndexError):
+        return 0.0
+
+
+def _uv_from_det(det) -> tuple[float, float] | None:
+    """Image-plane centre of a yellow-box det — trail should follow this."""
+    if det is None:
+        return None
+    try:
+        return float(det[0]), float(det[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _fill_uv_gaps(
+    uvs: list[tuple[float, float] | None],
+) -> list[tuple[float, float] | None]:
+    """Linear fill between known image UVs so the trail stays continuous."""
+    out = list(uvs)
+    known = [i for i, p in enumerate(out) if p is not None]
+    for a, b in zip(known, known[1:]):
+        if b <= a + 1:
+            continue
+        # Don't bridge huge gaps (wrong association looks like a reverse jump)
+        if b - a > 8:
+            continue
+        ua, ub = out[a], out[b]
+        if ua is None or ub is None:
+            continue
+        span = float(b - a)
+        for k in range(1, b - a):
+            t = k / span
+            out[a + k] = (
+                ua[0] + (ub[0] - ua[0]) * t,
+                ua[1] + (ub[1] - ua[1]) * t,
+            )
+    return out
+
+
+def _build_trail_uvs(
+    dets: list[FrameDet],
+    *,
+    side: str,
+    frame_xyz: list[tuple[float, float, float] | None],
+    P: np.ndarray,
+) -> list[tuple[float, float] | None]:
+    """
+    Replay trail UVs: prefer the painted ball centre so the line tracks the box.
+    Fall back to reprojected 3D only where that side has no det.
+    """
+    uvs: list[tuple[float, float] | None] = []
+    for i, fd in enumerate(dets):
+        det = fd.det_l if side == "l" else fd.det_r
+        uv = _uv_from_det(det)
+        if uv is None and i < len(frame_xyz):
+            uv = _project_xyz_uv(frame_xyz[i], P)
+        uvs.append(uv)
+    return _fill_uv_gaps(uvs)
+
+
 def _stereo_xyz_for_frame(
     i: int,
     dets: list[FrameDet],
@@ -329,24 +524,42 @@ def _stereo_xyz_for_frame(
     """
     Same-frame stereo first; if only one eye hit this frame, try the other
     eye within ±STEREO_CROSS_FRAMES (helps ~15–20 fps clips).
+
+    Skip pairing with motion-only backfill dets (very low conf) — those made
+    the 3D trail jump / look reversed relative to the yellow box.
     """
     fd = dets[i]
-    xyz = plane.estimate_ball_xyz(fd.det_l, fd.det_r, P1, P2, pos_l, pos_r)
-    if xyz is not None:
-        return xyz, "same"
+    # Motion-backfill conf is ~0.05; weak+weak pairs made the path look reversed
+    solid = 0.07
+    weak_l = _det_conf(fd.det_l) < solid
+    weak_r = _det_conf(fd.det_r) < solid
+    if not (weak_l and weak_r):
+        xyz = plane.estimate_ball_xyz(fd.det_l, fd.det_r, P1, P2, pos_l, pos_r)
+        if xyz is not None:
+            return xyz, "same"
     n = len(dets)
     for dt in range(1, int(STEREO_CROSS_FRAMES) + 1):
         for j in (i - dt, i + dt):
             if j < 0 or j >= n:
                 continue
             od = dets[j]
-            if fd.det_l is not None and od.det_r is not None:
+            if (
+                fd.det_l is not None
+                and od.det_r is not None
+                and _det_conf(fd.det_l) >= solid
+                and _det_conf(od.det_r) >= solid
+            ):
                 xyz = plane.estimate_ball_xyz(
                     fd.det_l, od.det_r, P1, P2, pos_l, pos_r,
                 )
                 if xyz is not None:
                     return xyz, f"L0/R{j - i:+d}"
-            if fd.det_r is not None and od.det_l is not None:
+            if (
+                fd.det_r is not None
+                and od.det_l is not None
+                and _det_conf(fd.det_r) >= solid
+                and _det_conf(od.det_l) >= solid
+            ):
                 xyz = plane.estimate_ball_xyz(
                     od.det_l, fd.det_r, P1, P2, pos_l, pos_r,
                 )
@@ -364,16 +577,14 @@ def decide_from_dets(
     baseline: float,
 ) -> EventResult:
     """
-    Rebuild stereo path and Call from triangulated centre vs posts.
+    Stereo path + Call from ball centres vs posts.
 
-    Call = first field→through crossing at exact Z=0 (X vs posts → GOAL/POST/WIDE).
-    Replay trail fills stereo gaps and marks that Z=0 point.
+    Call = first field→through only (+Z → −Z). Rebound is ignored.
     """
     frame_xyz: list[tuple[float, float, float] | None] = []
-    # (frame_index, xyz)
     samples: list[tuple[int, tuple[float, float, float]]] = []
     cross_frame_hits = 0
-    z_plane = 0.0  # goal face — Call + marker at true plane
+    z_plane = 0.0
 
     for i, _fd in enumerate(dets):
         xyz, how = _stereo_xyz_for_frame(i, dets, P1, P2, pos_l, pos_r)
@@ -386,92 +597,39 @@ def decide_from_dets(
         frame_xyz.append(pt)
         samples.append((i, pt))
 
+    frame_xyz, z_flipped = _ensure_field_positive_z(frame_xyz)
+    if z_flipped:
+        samples = [(i, p) for i, p in enumerate(frame_xyz) if p is not None]
+
     n_stereo = len(samples)
-    final = EventCall.NO_CROSS
-    crossing: tuple[float, float, float] | None = None
     note = f"stereo pts={n_stereo}/{len(dets)}"
     if cross_frame_hits:
         note += f" (cross-frame {cross_frame_hits})"
+    if z_flipped:
+        note += "; Z flipped so + is field / entering"
 
-    half = float(baseline) * 0.5
-
-    def _apply_crossing(
-        cross: tuple[float, float, float], tag: str,
-    ) -> None:
-        nonlocal crossing, final, note
-        raw = plane.live_ball_call(cross[0], z_plane, baseline, 0.0)
-        ev = _call_to_event(raw)
-        if ev is None:
-            return
-        crossing = cross
-        final = ev
-        note += (
-            f"; {tag} X={cross[0]:+.3f} (posts ±{half:.3f}m) {raw}"
-        )
-
-    # 1) Adjacent stereo samples: field → through
+    crossing: tuple[float, float, float] | None = None
+    final = EventCall.NO_CROSS
     if n_stereo >= MIN_STEREO_FOR_CALL:
-        for (_ia, a), (_ib, b) in zip(samples, samples[1:]):
-            if a[2] > z_plane and b[2] <= z_plane:
-                cross = _interpolate_crossing(a, b, z_plane)
-                if cross is not None:
-                    _apply_crossing(
-                        cross, f"cross Z {a[2]:+.2f}→{b[2]:+.2f}",
-                    )
-                break
+        crossing, tag, _fi = _find_one_way_crossing(samples, frame_xyz, z_plane)
+        if crossing is not None:
+            raw = plane.live_ball_call(crossing[0], z_plane, baseline, 0.0)
+            ev = _call_to_event(raw)
+            if ev is not None:
+                final = ev
+                half = float(baseline) * 0.5
+                note += (
+                    f"; {tag} X={crossing[0]:+.3f} "
+                    f"(posts ±{half:.3f}m) {raw} (one-way)"
+                )
+            else:
+                crossing = None
+    elif n_stereo == 0:
+        note += "; ball not locked in both cameras (no stereo 3D)"
+    else:
+        note += "; need ≥2 stereo pts for a plane crossing"
 
-    # 2) Gap-filled trail may connect Z+ to Z− when stereo hits were sparse
-    if crossing is None and n_stereo >= MIN_STEREO_FOR_CALL:
-        filled = _fill_frame_xyz_gaps(frame_xyz, crossing=None, z_plane=z_plane)
-        for i in range(len(filled) - 1):
-            a, b = filled[i], filled[i + 1]
-            if a is None or b is None:
-                continue
-            if a[2] > z_plane and b[2] <= z_plane:
-                cross = _interpolate_crossing(a, b, z_plane)
-                if cross is not None:
-                    _apply_crossing(
-                        cross, f"filled-cross Z {a[2]:+.2f}→{b[2]:+.2f}",
-                    )
-                break
-
-    # 3) Already through plane
-    if crossing is None and n_stereo >= MIN_STEREO_FOR_CALL:
-        through = [p for _i, p in samples if p[2] <= z_plane]
-        if through:
-            t0 = through[0]
-            _apply_crossing(
-                (float(t0[0]), float(t0[1]), z_plane),
-                "through Z=0",
-            )
-
-    # 4) Approaching Z=0 but last stereo never sampled through (common at ~17fps)
-    if crossing is None and n_stereo >= MIN_STEREO_FOR_CALL:
-        for j in range(len(samples) - 1, 0, -1):
-            _ia, a = samples[j - 1]
-            _ib, b = samples[j]
-            if not (a[2] > b[2] > z_plane):
-                continue
-            if b[2] > APPROACH_Z_MAX_M:
-                continue
-            cross = _interpolate_crossing(
-                a, b, z_plane, allow_extrap=True,
-            )
-            if cross is None:
-                continue
-            _apply_crossing(
-                cross,
-                f"approach Z {a[2]:+.2f}→{b[2]:+.2f} extrap",
-            )
-            break
-
-    if n_stereo < MIN_STEREO_FOR_CALL and final == EventCall.NO_CROSS:
-        if n_stereo == 0:
-            note += "; ball not locked in both cameras (no stereo 3D)"
-        else:
-            note += "; need ≥2 stereo pts for a plane crossing"
-
-    # Continuous replay trail (fill gaps; snap Z=0 onto the trail)
+    # Full path for replay display; Call marker stays on the one-way hit
     frame_xyz = _fill_frame_xyz_gaps(
         frame_xyz, crossing=crossing, z_plane=z_plane,
     )
@@ -481,10 +639,8 @@ def decide_from_dets(
     ):
         path.append(crossing)
 
-    frame_uv_l = [_project_xyz_uv(pt, P1) for pt in frame_xyz]
-    frame_uv_r = [_project_xyz_uv(pt, P2) for pt in frame_xyz]
-    crossing_uv_l = _project_xyz_uv(crossing, P1)
-    crossing_uv_r = _project_xyz_uv(crossing, P2)
+    frame_uv_l = _build_trail_uvs(dets, side="l", frame_xyz=frame_xyz, P=P1)
+    frame_uv_r = _build_trail_uvs(dets, side="r", frame_xyz=frame_xyz, P=P2)
 
     return EventResult(
         call=final,
@@ -494,8 +650,8 @@ def decide_from_dets(
         frame_uv_l=frame_uv_l,
         frame_uv_r=frame_uv_r,
         crossing_xyz=crossing,
-        crossing_uv_l=crossing_uv_l,
-        crossing_uv_r=crossing_uv_r,
+        crossing_uv_l=_project_xyz_uv(crossing, P1),
+        crossing_uv_r=_project_xyz_uv(crossing, P2),
         n_frames=len(dets),
         n_stereo=n_stereo,
         message=note,
@@ -684,6 +840,7 @@ class DecideWorker:
         self._busy = False
         self._pending: _Job | None = None
         self._latest: EventResult | None = None
+        self._epoch = 0  # bumped by discard() so in-flight results are ignored
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="hawkeye-decide", daemon=True)
         self._thread.start()
@@ -747,6 +904,25 @@ class DecideWorker:
             self._latest = None
             return out
 
+    def discard(self) -> None:
+        """Drop queued/ready work; ignore any in-flight decide when it finishes."""
+        with self._lock:
+            self._epoch += 1
+            self._pending = None
+            self._latest = None
+        while True:
+            try:
+                job = self._q.get_nowait()
+            except Empty:
+                break
+            if job is None:
+                # shutdown sentinel — put it back
+                try:
+                    self._q.put_nowait(None)  # type: ignore[arg-type]
+                except Full:
+                    pass
+                break
+
     def shutdown(self) -> None:
         self._stop.set()
         try:
@@ -764,6 +940,7 @@ class DecideWorker:
                 break
             with self._lock:
                 self._busy = True
+                job_epoch = self._epoch
             try:
                 result = decide_from_dets(
                     job.dets, job.P1, job.P2, job.pos_l, job.pos_r, job.baseline,
@@ -783,7 +960,8 @@ class DecideWorker:
                     except Exception as exc:  # noqa: BLE001
                         result.message = f"{result.message}; save failed: {exc}"
                 with self._lock:
-                    self._latest = result
+                    if job_epoch == self._epoch:
+                        self._latest = result
             finally:
                 with self._lock:
                     self._busy = False
@@ -820,6 +998,28 @@ def _yolo_light_frame(frame: np.ndarray) -> np.ndarray:
         return frame
 
 
+def _dominant_motion_blob(motion):
+    """Best ball-like mover — prefer this over wall flicker / tiny noise."""
+    if motion is None or not motion.ready or not motion.blobs:
+        return None
+    ranked = [
+        b for b in motion.blobs
+        if float(b.area) >= OFFLINE_MOTION_MIN_AREA and float(b.compactness) >= 0.20
+    ]
+    if not ranked:
+        ranked = list(motion.blobs)
+    return max(
+        ranked,
+        key=lambda b: math.sqrt(max(float(b.area), 1.0)) * float(b.compactness),
+    )
+
+
+def _real_scene_motion(motion) -> bool:
+    return bool(
+        is_significant_motion(motion, min_area=OFFLINE_MOTION_MIN_AREA)
+    )
+
+
 def _gate_det_by_motion(
     det,
     motion,
@@ -829,39 +1029,46 @@ def _gate_det_by_motion(
     prediction: tuple[float, float] | None = None,
     search_radius: float = OFFLINE_SEARCH_BASE,
 ):
-    """
-    Accept only if the box overlaps a moving blob.
-
-    High YOLO conf alone is never enough — kills static posts/markings in replay.
-    """
-    if det is None:
-        return None
-    if motion is None or not motion.ready:
+    """Accept only dets that sit on motion (YOLO alone is never enough)."""
+    if det is None or motion is None or not motion.ready:
         return None
     if motion.shake or not motion.blobs:
         return None
-    # Cold-start needs real scene motion, not a lone noisy blob
-    if not track_active and not is_significant_motion(motion):
+    if not track_active and not _real_scene_motion(motion):
         return None
 
-    _cx, _cy, _conf, xyxy = det
+    cx, cy, _conf, xyxy = det
     x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
     need = float(
         min_overlap
         if min_overlap is not None
-        else (
-            OFFLINE_MOTION_OVERLAP_TRACK
-            if track_active
-            else OFFLINE_MOTION_OVERLAP
-        )
+        else (OFFLINE_MOTION_OVERLAP_TRACK if track_active else OFFLINE_MOTION_OVERLAP)
     )
-    if box_overlaps_motion(x1, y1, x2, y2, motion.blobs) < need:
-        return None
-    if prediction is not None and track_active:
-        dist = math.hypot(float(_cx) - prediction[0], float(_cy) - prediction[1])
-        if dist > search_radius * 1.6:
-            return None
-    return det
+    ov = box_overlaps_motion(x1, y1, x2, y2, motion.blobs)
+    if ov >= need:
+        # Already locked: reject jumps far from prediction unless on dominant mover
+        if track_active and prediction is not None:
+            dist = math.hypot(float(cx) - prediction[0], float(cy) - prediction[1])
+            dom = _dominant_motion_blob(motion)
+            on_dom = (
+                dom is not None
+                and math.hypot(float(cx) - float(dom.cx), float(cy) - float(dom.cy))
+                <= max(search_radius * 2.2, 280.0)
+            )
+            if dist > search_radius * 1.6 and not on_dom:
+                return None
+        return det
+
+    # Motion blink: keep near prediction only when nothing clear is moving
+    if (
+        track_active
+        and prediction is not None
+        and not _real_scene_motion(motion)
+        and math.hypot(float(cx) - prediction[0], float(cy) - prediction[1])
+        <= search_radius * 1.35
+    ):
+        return det
+    return None
 
 
 def _motion_soft_dets(
@@ -871,36 +1078,34 @@ def _motion_soft_dets(
     prediction: tuple[float, float] | None,
     search_radius: float,
     soft_conf: float,
+    track_active: bool = False,
 ) -> list:
     """
-    Moving blobs that look ball-sized become soft candidates.
+    Motion-only proposals for KEEP-ALIVE when a YOLO track already exists.
 
-    Conf stays below typical YOLO hits so a real detection wins the score.
-    Static scene → empty list.
+    Never used to cold-start a "ball" from random movement.
     """
-    if motion is None or not motion.ready or motion.shake or not motion.blobs:
+    if not track_active or prediction is None:
         return []
-    if not is_significant_motion(motion) and prediction is None:
+    if motion is None or not motion.ready or motion.shake or not motion.blobs:
         return []
     out: list = []
     for blob in motion.blobs[:5]:
-        if float(blob.compactness) < 0.18:
+        if float(blob.compactness) < 0.28:
             continue
         w = float(blob.x2 - blob.x1)
         h = float(blob.y2 - blob.y1)
-        if w < 5.0 or h < 5.0 or max(w / max(h, 1.0), h / max(w, 1.0)) > 3.5:
+        if w < 6.0 or h < 6.0 or max(w / max(h, 1.0), h / max(w, 1.0)) > 2.2:
             continue
-        if prediction is not None:
-            dist = math.hypot(blob.cx - prediction[0], blob.cy - prediction[1])
-            if dist > search_radius * 2.0:
-                continue
+        dist = math.hypot(blob.cx - prediction[0], blob.cy - prediction[1])
+        if dist > search_radius * 1.35:
+            continue
         xyxy = np.array(
             [blob.x1, blob.y1, blob.x2, blob.y2], dtype=np.float64,
         )
         if not plane._plausible_ball_xyxy(xyxy, shape_hw):
             continue
-        # Keep soft conf clearly under YOLO so appearance still wins ties
-        c = min(0.045, float(soft_conf) * (0.35 + 0.65 * float(blob.compactness)))
+        c = min(0.04, float(soft_conf) * 0.35)
         out.append((float(blob.cx), float(blob.cy), c, xyxy))
     return out
 
@@ -951,6 +1156,9 @@ def _detect_in_motion_rois(
     found: list = []
     dev = plane.resolve_yolo_device(device)
     crop_conf = max(0.06, float(conf) * 0.65)
+    crop_imgsz = min(max(int(imgsz), 320), max(640, int(imgsz)))
+    crops: list = []
+    origins: list[tuple[int, int]] = []
     for blob in ranked[:max_rois]:
         if prediction is not None:
             if math.hypot(blob.cx - prediction[0], blob.cy - prediction[1]) > (
@@ -964,21 +1172,25 @@ def _detect_in_motion_rois(
         y2 = min(h, blob.y2 + pad)
         if x2 - x1 < 16 or y2 - y1 < 16:
             continue
-        crop = frame[y1:y2, x1:x2]
-        try:
-            kw: dict = dict(
-                conf=crop_conf,
-                imgsz=min(max(int(imgsz), 320), max(640, int(imgsz))),
-                verbose=False,
-                max_det=3,
-                device=dev,
-            )
-            if ball_classes:
-                kw["classes"] = ball_classes
-            res = model.predict(crop, **kw)[0]
-        except Exception:  # noqa: BLE001
-            continue
-        if res.boxes is None or len(res.boxes) == 0:
+        crops.append(frame[y1:y2, x1:x2])
+        origins.append((x1, y1))
+    if not crops:
+        return found
+    try:
+        kw: dict = dict(
+            conf=crop_conf,
+            imgsz=crop_imgsz,
+            verbose=False,
+            max_det=3,
+            device=dev,
+        )
+        if ball_classes:
+            kw["classes"] = ball_classes
+        results = model.predict(crops, **kw)
+    except Exception:  # noqa: BLE001
+        return found
+    for res, (ox, oy) in zip(results, origins):
+        if res is None or res.boxes is None or len(res.boxes) == 0:
             continue
         order = res.boxes.conf.argsort(descending=True)
         for idx in order[:3]:
@@ -987,10 +1199,10 @@ def _detect_in_motion_rois(
             if c < crop_conf:
                 continue
             xyxy = res.boxes.xyxy[i].cpu().numpy().astype(np.float64)
-            xyxy[0] += x1
-            xyxy[2] += x1
-            xyxy[1] += y1
-            xyxy[3] += y1
+            xyxy[0] += ox
+            xyxy[2] += ox
+            xyxy[1] += oy
+            xyxy[3] += oy
             if not plane._plausible_ball_xyxy(xyxy, frame.shape[:2]):
                 continue
             cx = 0.5 * (xyxy[0] + xyxy[2])
@@ -1010,6 +1222,11 @@ class _BallSideTrack:
     ema_h: float = 0.0
     _pred: tuple[float, float] | None = None
     _static_hits: int = 0
+    _history: list = field(default_factory=list)  # (cx, cy) recent path
+    _box_hist: list = field(default_factory=list)  # provisional boxes for backfill
+    confirmed: bool = False
+    just_confirmed: bool = False
+    _stereo_hits: int = 0
 
     def reset(self) -> None:
         self.kalman.reset()
@@ -1019,12 +1236,18 @@ class _BallSideTrack:
         self.ema_h = 0.0
         self._pred = None
         self._static_hits = 0
+        self._history = []
+        self._box_hist = []
+        self.confirmed = False
+        self.just_confirmed = False
+        self._stereo_hits = 0
 
     @property
     def active(self) -> bool:
         return self.kalman.initialized and self.last is not None
 
     def begin_frame(self) -> tuple[tuple[float, float] | None, float]:
+        self.just_confirmed = False
         if not self.kalman.initialized:
             self._pred = None
             return None, OFFLINE_SEARCH_BASE
@@ -1047,45 +1270,147 @@ class _BallSideTrack:
         )
         return float(cx), float(cy), float(conf), smooth
 
-    def commit(self, det) -> tuple | None:
+    def _trajectory_ok(self) -> bool:
+        """True when recent centres move as a path, not jitter on one spot."""
+        pts = self._history[-TRAJ_NEED_FRAMES:]
+        if len(pts) < TRAJ_NEED_FRAMES:
+            return False
+        path = sum(
+            math.hypot(x1 - x0, y1 - y0)
+            for (x0, y0), (x1, y1) in zip(pts, pts[1:])
+        )
+        disp = math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
+        return disp >= TRAJ_MIN_DISP_PX or path >= TRAJ_MIN_PATH_PX
+
+    def commit(
+        self,
+        det,
+        motion=None,
+        *,
+        stereo_ok: bool = False,
+        require_stereo: bool = False,
+        frame_i: int = -1,
+    ) -> tuple | None:
+        """
+        Update track. Emit a yellow box only after confirmation
+        (trajectory + stereo when required). Provisional boxes are kept so
+        early ball frames can be backfilled the moment we lock.
+        """
         cx, cy, conf, xyxy = det
-        had_track = self.kalman.initialized
+        if motion is not None and _real_scene_motion(motion):
+            x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
+            if box_overlaps_motion(x1, y1, x2, y2, motion.blobs) < OFFLINE_MOTION_OVERLAP_TRACK:
+                return None
+
         self.kalman.update(float(cx), float(cy))
         out = self._smooth_box(float(cx), float(cy), xyxy, float(conf))
         self.last = out
         self.misses = 0
-        # After lock is established, reject a near-zero-speed "ball" (post/glare)
-        if had_track and self.kalman.speed_px < OFFLINE_MIN_SPEED_PX:
+        self._history.append((float(cx), float(cy)))
+        self._box_hist.append((int(frame_i), out))
+        keep = max(24, TRAJ_NEED_FRAMES * 8)
+        if len(self._history) > keep:
+            self._history = self._history[-keep:]
+            self._box_hist = self._box_hist[-keep:]
+        if stereo_ok:
+            self._stereo_hits += 1
+
+        # Still lock (posts / wall) after firm confirm — drop quickly
+        if self.confirmed and self.kalman.speed_px < OFFLINE_MIN_SPEED_PX:
             self._static_hits += 1
-            if self._static_hits >= 3:
+            if self._static_hits >= 5:
                 self.reset()
                 return None
         else:
             self._static_hits = 0
+
+        if not self.confirmed:
+            stereo_ready = (not require_stereo) or self._stereo_hits >= 1
+            if self._trajectory_ok() and stereo_ready:
+                self.confirmed = True
+                self.just_confirmed = True
+            else:
+                return None  # provisional — no box yet (backfilled on confirm)
         return out
 
-    def coast(self, motion=None) -> tuple | None:
+    def take_backfill_boxes(self) -> list[tuple[int, object]]:
+        """Provisional (frame_i, box) before the confirm frame."""
+        if len(self._box_hist) < 2:
+            return []
+        return list(self._box_hist[:-1])
+
+    def seed_xy_wh(self) -> tuple[float, float, float, float] | None:
+        """Centre + size for motion-path backfill after lock."""
         if self.last is None:
             return None
-        # Never keep a yellow box on a still scene
-        if motion is not None and motion.ready:
-            if motion.shake or not motion.blobs:
-                self.reset()
-                return None
-            _cx, _cy, _c, xyxy = self.last
-            x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
-            if box_overlaps_motion(
-                x1, y1, x2, y2, motion.blobs,
-            ) < OFFLINE_MOTION_OVERLAP_TRACK:
-                self.reset()
-                return None
+        cx, cy, _c, xy = self.last
+        w = max(8.0, float(xy[2] - xy[0]))
+        h = max(8.0, float(xy[3] - xy[1]))
+        if self.ema_w > 1.0:
+            w, h = float(self.ema_w), float(self.ema_h)
+        return float(cx), float(cy), w, h
+
+    def _snap_to_motion(self, cx: float, cy: float, motion) -> tuple[float, float] | None:
+        """Nearest ball-like mover, preferring the dominant blob."""
+        if motion is None or not motion.ready or not motion.blobs:
+            return None
+        dom = _dominant_motion_blob(motion)
+        chosen = None
+        best_s = -1.0
+        for blob in motion.blobs:
+            if float(blob.area) < OFFLINE_MOTION_MIN_AREA * 0.5:
+                continue
+            dist = math.hypot(float(blob.cx) - cx, float(blob.cy) - cy)
+            max_d = 320.0 if (dom is not None and blob is dom) else 180.0
+            if dist > max_d:
+                continue
+            s = (
+                float(blob.compactness) * 100.0
+                + min(math.sqrt(max(float(blob.area), 1.0)), 60.0)
+                - dist * 0.35
+            )
+            if dom is not None and blob is dom:
+                s += 80.0
+            if s > best_s:
+                best_s = s
+                chosen = blob
+        if chosen is None or best_s <= 0.0:
+            return None
+        side = max(8.0, math.sqrt(max(float(chosen.area), 1.0)))
+        self.ema_w = 0.6 * max(self.ema_w, side) + 0.4 * side
+        self.ema_h = self.ema_w
+        return float(chosen.cx), float(chosen.cy)
+
+    def coast(self, motion=None) -> tuple | None:
+        """Keep box only after firm confirm; snap to nearby motion when possible."""
+        if self.last is None or not self.confirmed:
+            return None
+        if motion is not None and motion.ready and motion.shake:
+            self.reset()
+            return None
         if self._pred is None:
             return self.last
-        cx, cy = self._pred
-        _lcx, _lcy, conf, _xy = self.last
+
+        cx, cy = float(self._pred[0]), float(self._pred[1])
+        _, _, conf, lxy = self.last
+
+        if motion is not None and _real_scene_motion(motion):
+            lov = box_overlaps_motion(
+                float(lxy[0]), float(lxy[1]), float(lxy[2]), float(lxy[3]),
+                motion.blobs,
+            )
+            snapped = self._snap_to_motion(cx, cy, motion)
+            if snapped is not None:
+                cx, cy = snapped
+            elif lov < OFFLINE_MOTION_OVERLAP_TRACK:
+                # Clear mover elsewhere, lock not on it — drop
+                self.reset()
+                return None
+
         if self.ema_w <= 1.0:
-            return self.last
-        hw, hh = 0.5 * self.ema_w, 0.5 * self.ema_h
+            hw = hh = 12.0
+        else:
+            hw, hh = 0.5 * self.ema_w, 0.5 * self.ema_h
         xyxy = np.array([cx - hw, cy - hh, cx + hw, cy + hh], dtype=np.float64)
         out = (float(cx), float(cy), float(conf), xyxy)
         self.last = out
@@ -1093,10 +1418,99 @@ class _BallSideTrack:
 
     def miss(self, motion=None) -> tuple | None:
         self.misses += 1
-        if self.misses > OFFLINE_HOLD_MISSES:
+        # Provisional tracks die fast; firm tracks get a longer hold
+        hold = TRAJ_NEED_FRAMES + 2 if not self.confirmed else OFFLINE_HOLD_MISSES
+        if self.misses > hold:
             self.reset()
             return None
         return self.coast(motion)
+
+
+def _motion_blob_candidates(motion, top_k: int = 4) -> list:
+    """Ball-like movers this frame (for backward path association)."""
+    if motion is None or not motion.ready or not motion.blobs:
+        return []
+    ranked = [
+        b for b in motion.blobs
+        if float(b.area) >= OFFLINE_MOTION_MIN_AREA * 0.45
+        and float(b.compactness) >= 0.18
+    ]
+    if not ranked:
+        ranked = list(motion.blobs)
+    ranked.sort(
+        key=lambda b: math.sqrt(max(float(b.area), 1.0)) * float(b.compactness),
+        reverse=True,
+    )
+    return ranked[: max(1, int(top_k))]
+
+
+def _det_from_motion_blob(blob, w: float, h: float, conf: float = 0.05) -> tuple:
+    cx, cy = float(blob.cx), float(blob.cy)
+    side = max(8.0, math.sqrt(max(float(blob.area), 1.0)))
+    bw = float(w) if w > 1.0 else side
+    bh = float(h) if h > 1.0 else side
+    hw, hh = 0.5 * bw, 0.5 * bh
+    xyxy = np.array([cx - hw, cy - hh, cx + hw, cy + hh], dtype=np.float64)
+    return cx, cy, float(conf), xyxy
+
+
+def _backfill_motion_path(
+    dets: list[FrameDet],
+    trail: list,
+    *,
+    side: str,
+    seed_cx: float,
+    seed_cy: float,
+    box_w: float,
+    box_h: float,
+    confirm_i: int,
+    max_back: int = MOTION_BACKFILL_MAX,
+) -> int:
+    """
+    Once a ball is locked, walk motion blobs backward and paint boxes on
+    earlier frames that were movers but not yet labelled as ball.
+    """
+    cx, cy = float(seed_cx), float(seed_cy)
+    filled = 0
+    gate = float(MOTION_BACKFILL_GATE_PX)
+    misses = 0
+    for fi in range(int(confirm_i) - 1, max(-1, int(confirm_i) - max_back - 1), -1):
+        if fi < 0 or fi >= len(dets) or fi >= len(trail):
+            break
+        blobs = trail[fi] or []
+        if not blobs:
+            misses += 1
+            if misses >= 2:
+                break
+            gate *= 1.2
+            continue
+        best = None
+        best_d = 1e9
+        for b in blobs:
+            d = math.hypot(float(b.cx) - cx, float(b.cy) - cy)
+            if d < best_d:
+                best_d = d
+                best = b
+        if best is None or best_d > gate:
+            break
+        misses = 0
+        gate = float(MOTION_BACKFILL_GATE_PX)
+        box = _det_from_motion_blob(best, box_w, box_h)
+        old = dets[fi]
+        if side == "l":
+            if old.det_l is None:
+                dets[fi] = FrameDet(det_l=box, det_r=old.det_r)
+                filled += 1
+            else:
+                box = old.det_l
+        else:
+            if old.det_r is None:
+                dets[fi] = FrameDet(det_l=old.det_l, det_r=box)
+                filled += 1
+            else:
+                box = old.det_r
+        cx, cy = float(box[0]), float(box[1])
+    return filled
 
 
 def _score_det(
@@ -1105,43 +1519,49 @@ def _score_det(
     search_radius: float,
     motion,
 ) -> float | None:
-    """
-    Must overlap motion. Prefer higher YOLO conf when overlap is similar so a
-    real detection beats a pure motion-blob proposal.
-    """
+    """Score gated dets: motion overlap + YOLO conf + pull to dominant mover."""
     cx, cy, conf, xyxy = det
     if motion is None or not motion.ready or not motion.blobs:
         return None
     x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
     ov = box_overlaps_motion(x1, y1, x2, y2, motion.blobs)
-    if ov < 0.02:
+    if ov < OFFLINE_MOTION_OVERLAP_TRACK:
         return None
-    score = 550.0 * ov + float(conf) * 1000.0
+    score = 800.0 * ov + float(conf) * 700.0
+    dom = _dominant_motion_blob(motion)
+    if dom is not None:
+        d_dom = math.hypot(float(cx) - float(dom.cx), float(cy) - float(dom.cy))
+        if d_dom > 260.0 and _real_scene_motion(motion):
+            return None
+        score += max(0.0, 450.0 - d_dom * 2.5)
     if prediction is not None:
         dist = math.hypot(float(cx) - prediction[0], float(cy) - prediction[1])
-        if dist > search_radius * 1.6:
+        near_dom = (
+            dom is not None
+            and math.hypot(float(cx) - float(dom.cx), float(cy) - float(dom.cy)) <= 120.0
+        )
+        if dist > search_radius * 1.6 and not near_dom:
             return None
-        score -= dist * 4.0
+        score -= dist * 2.5
     return score
 
 
-def _pick_tracked_det(
+def _rank_tracked_dets(
     candidates: list,
     motion,
     *,
     prediction: tuple[float, float] | None,
     search_radius: float,
     track_active: bool,
-):
-    # Never cold-start without a real mover (still posts / glare / markings)
-    if not track_active and not is_significant_motion(motion):
-        return None
-    best = None
-    best_score = -1e18
+    top_k: int = STEREO_CAND_TOP,
+) -> list:
+    """Best-first gated candidates for one side."""
+    if not track_active and not _real_scene_motion(motion):
+        return []
+    ranked: list[tuple[float, object]] = []
     for det in candidates:
         gated = _gate_det_by_motion(
-            det,
-            motion,
+            det, motion,
             track_active=track_active,
             prediction=prediction,
             search_radius=search_radius,
@@ -1151,10 +1571,316 @@ def _pick_tracked_det(
         score = _score_det(gated, prediction, search_radius, motion)
         if score is None:
             continue
-        if score > best_score:
-            best_score = score
-            best = gated
-    return best
+        ranked.append((float(score), gated))
+    ranked.sort(key=lambda t: t[0], reverse=True)
+    return [d for _s, d in ranked[: max(1, int(top_k))]]
+
+
+def _stereo_dets_agree(
+    det_l,
+    det_r,
+    P1: np.ndarray,
+    P2: np.ndarray,
+    pos_l: np.ndarray,
+    pos_r: np.ndarray,
+) -> bool:
+    """True when L/R boxes triangulate as the same 3D point."""
+    if det_l is None or det_r is None:
+        return False
+    try:
+        return plane.estimate_ball_xyz(det_l, det_r, P1, P2, pos_l, pos_r) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _pick_stereo_pair(
+    cands_l: list,
+    cands_r: list,
+    motion_l,
+    motion_r,
+    *,
+    pred_l,
+    pred_r,
+    rad_l: float,
+    rad_r: float,
+    track_l_active: bool,
+    track_r_active: bool,
+    confirmed_l: bool,
+    confirmed_r: bool,
+    P1: np.ndarray | None,
+    P2: np.ndarray | None,
+    pos_l: np.ndarray | None,
+    pos_r: np.ndarray | None,
+) -> tuple[object | None, object | None, bool]:
+    """
+    Choose L/R dets. Prefer a stereo-agreeing pair when geometry is available.
+    Before firm lock, mono-only picks are not returned (avoids wall false locks).
+    """
+    ranked_l = _rank_tracked_dets(
+        cands_l, motion_l, prediction=pred_l, search_radius=rad_l,
+        track_active=track_l_active,
+    )
+    ranked_r = _rank_tracked_dets(
+        cands_r, motion_r, prediction=pred_r, search_radius=rad_r,
+        track_active=track_r_active,
+    )
+    have_stereo = (
+        P1 is not None and P2 is not None
+        and pos_l is not None and pos_r is not None
+    )
+    if have_stereo:
+        if ranked_l and ranked_r:
+            for dl in ranked_l:
+                for dr in ranked_r:
+                    if _stereo_dets_agree(dl, dr, P1, P2, pos_l, pos_r):
+                        return dl, dr, True
+        # Incomplete or disagreeing: mono keep-alive only after firm lock
+        return (
+            ranked_l[0] if (confirmed_l and ranked_l) else None,
+            ranked_r[0] if (confirmed_r and ranked_r) else None,
+            False,
+        )
+    return (
+        ranked_l[0] if ranked_l else None,
+        ranked_r[0] if ranked_r else None,
+        False,
+    )
+
+
+def track_clip_quality(
+    frames_l: list[np.ndarray],
+    frames_r: list[np.ndarray],
+    *,
+    model,
+    ball_classes: list[int] | None = None,
+    imgsz: int = DEFAULT_IMGSZ,
+    conf: float = 0.08,
+    device: str | None = None,
+    P1: np.ndarray | None = None,
+    P2: np.ndarray | None = None,
+    pos_l: np.ndarray | None = None,
+    pos_r: np.ndarray | None = None,
+) -> tuple[list[FrameDet], dict]:
+    """
+    Full-quality ball track over a finished clip (recording / replay / decide).
+
+    Never skips frames for speed: YOLO + motion every frame, low conf.
+    Firm yellow boxes need a short consistent trajectory; when P1/P2 are
+    provided, a stereo-agreeing L/R pair is required before the first lock.
+    """
+    n = min(len(frames_l), len(frames_r))
+    if n < 1:
+        return [], {"n": 0, "hits_l": 0, "hits_r": 0, "hits_both": 0}
+
+    imgsz = max(640, int(imgsz))
+    soft_conf = max(OFFLINE_SOFT_CONF, min(float(conf), 0.12))
+    yolo_device = plane.resolve_yolo_device(device)
+    require_stereo = (
+        P1 is not None and P2 is not None
+        and pos_l is not None and pos_r is not None
+    )
+    motion_l = SkyMotionDetector(
+        warmup_frames=5,
+        min_blob_area=28.0,
+        max_blob_area=28000.0,
+        diff_threshold=18,
+        max_mask_frac=0.14,
+        min_compactness=0.18,
+    )
+    motion_r = SkyMotionDetector(
+        warmup_frames=5,
+        min_blob_area=28.0,
+        max_blob_area=28000.0,
+        diff_threshold=18,
+        max_mask_frac=0.14,
+        min_compactness=0.18,
+    )
+    track_l = _BallSideTrack()
+    track_r = _BallSideTrack()
+    dets: list[FrameDet] = []
+    trail_l: list = []
+    trail_r: list = []
+    hits_l = hits_r = hits_both = 0
+
+    def _side_candidates(
+        frame, motion, prediction, search_r, *, track_active: bool, confirmed: bool,
+    ):
+        cands: list = []
+        if motion is None or not motion.ready:
+            return cands
+        # Crop YOLO around movers (needs model confirmation — not motion alone)
+        if motion.blobs or is_significant_motion(motion) or track_active:
+            cands.extend(
+                _detect_in_motion_rois(
+                    model, frame, motion, soft_conf, ball_classes, imgsz,
+                    yolo_device, prediction=prediction, search_radius=search_r,
+                )
+            )
+        # Motion-soft only after firm lock (keep-alive), never cold-start
+        if confirmed:
+            cands.extend(
+                _motion_soft_dets(
+                    motion, shape_hw=frame.shape[:2], prediction=prediction,
+                    search_radius=search_r, soft_conf=soft_conf,
+                    track_active=True,
+                )
+            )
+        return cands
+
+    for view_l, view_r in zip(frames_l[:n], frames_r[:n]):
+        res_l = motion_l.process(view_l)
+        res_r = motion_r.process(view_r)
+        trail_l.append(_motion_blob_candidates(res_l))
+        trail_r.append(_motion_blob_candidates(res_r))
+
+        # Drop a stuck lock before predicting if motion clearly moved elsewhere
+        for tr, res in ((track_l, res_l), (track_r, res_r)):
+            if not tr.active or tr.last is None or not _real_scene_motion(res):
+                continue
+            _cx, _cy, _c, xy = tr.last
+            ov = box_overlaps_motion(
+                float(xy[0]), float(xy[1]), float(xy[2]), float(xy[3]), res.blobs,
+            )
+            if ov < OFFLINE_MOTION_OVERLAP_TRACK:
+                tr.reset()
+
+        pred_l, rad_l = track_l.begin_frame()
+        pred_r, rad_r = track_r.begin_frame()
+        yolo_l = _yolo_light_frame(view_l)
+        yolo_r = _yolo_light_frame(view_r)
+        cands_l = _side_candidates(
+            yolo_l, res_l, pred_l, rad_l,
+            track_active=track_l.active, confirmed=track_l.confirmed,
+        )
+        cands_r = _side_candidates(
+            yolo_r, res_r, pred_r, rad_r,
+            track_active=track_r.active, confirmed=track_r.confirmed,
+        )
+
+        # Full-frame YOLO every frame — new locks must come from YOLO
+        try:
+            kw: dict = dict(
+                conf=soft_conf, imgsz=int(imgsz), verbose=False,
+                device=yolo_device, max_det=8, iou=0.5,
+            )
+            if ball_classes:
+                kw["classes"] = ball_classes
+            full = model.predict([yolo_l, yolo_r], **kw)
+            cands_l.extend(
+                _dets_from_boxes(full[0].boxes, yolo_l.shape[:2], soft_conf)
+            )
+            cands_r.extend(
+                _dets_from_boxes(full[1].boxes, yolo_r.shape[:2], soft_conf)
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+        pick_l, pick_r, stereo_ok = _pick_stereo_pair(
+            cands_l, cands_r, res_l, res_r,
+            pred_l=pred_l, pred_r=pred_r,
+            rad_l=rad_l, rad_r=rad_r,
+            track_l_active=track_l.active,
+            track_r_active=track_r.active,
+            confirmed_l=track_l.confirmed,
+            confirmed_r=track_r.confirmed,
+            P1=P1, P2=P2, pos_l=pos_l, pos_r=pos_r,
+        )
+
+        frame_i = len(dets)
+        last_det_l = (
+            track_l.commit(
+                pick_l, res_l,
+                stereo_ok=bool(stereo_ok and require_stereo),
+                require_stereo=require_stereo and not track_l.confirmed,
+                frame_i=frame_i,
+            )
+            if pick_l is not None
+            else track_l.miss(res_l)
+        )
+        last_det_r = (
+            track_r.commit(
+                pick_r, res_r,
+                stereo_ok=bool(stereo_ok and require_stereo),
+                require_stereo=require_stereo and not track_r.confirmed,
+                frame_i=frame_i,
+            )
+            if pick_r is not None
+            else track_r.miss(res_r)
+        )
+        # Coast only after a firm (trajectory + stereo) lock
+        if last_det_l is None and track_l.confirmed:
+            last_det_l = track_l.coast(res_l)
+        if last_det_r is None and track_r.confirmed:
+            last_det_r = track_r.coast(res_r)
+
+        def _apply_confirm_backfill(track: _BallSideTrack, side: str, trail: list) -> None:
+            # 1) YOLO provisional boxes from the lock build-up
+            for fi, box in track.take_backfill_boxes():
+                if not (0 <= fi < len(dets)):
+                    continue
+                old = dets[fi]
+                if side == "l":
+                    if old.det_l is None and box is not None:
+                        dets[fi] = FrameDet(det_l=box, det_r=old.det_r)
+                        nonlocal_hits[0] += 1
+                        if old.det_r is not None:
+                            nonlocal_hits[2] += 1
+                else:
+                    if old.det_r is None and box is not None:
+                        dets[fi] = FrameDet(det_l=old.det_l, det_r=box)
+                        nonlocal_hits[1] += 1
+                        if old.det_l is not None:
+                            nonlocal_hits[2] += 1
+            # 2) Motion path before first YOLO — entry frames of the same mover
+            seed = track.seed_xy_wh()
+            if seed is None:
+                return
+            sx, sy, bw, bh = seed
+            filled = _backfill_motion_path(
+                dets, trail,
+                side=side,
+                seed_cx=sx, seed_cy=sy,
+                box_w=bw, box_h=bh,
+                confirm_i=frame_i,
+            )
+            if side == "l":
+                nonlocal_hits[0] += filled
+            else:
+                nonlocal_hits[1] += filled
+
+        # mutable counters so nested helper can update hits
+        nonlocal_hits = [0, 0, 0]
+        if track_l.just_confirmed:
+            _apply_confirm_backfill(track_l, "l", trail_l)
+            hits_l += nonlocal_hits[0]
+            hits_both += nonlocal_hits[2]
+        if track_r.just_confirmed:
+            nonlocal_hits = [0, 0, 0]
+            _apply_confirm_backfill(track_r, "r", trail_r)
+            hits_r += nonlocal_hits[1]
+            hits_both += nonlocal_hits[2]
+
+        if last_det_l is not None:
+            hits_l += 1
+        if last_det_r is not None:
+            hits_r += 1
+        if last_det_l is not None and last_det_r is not None:
+            hits_both += 1
+        dets.append(FrameDet(det_l=last_det_l, det_r=last_det_r))
+
+    stats = {
+        "n": n,
+        "hits_l": hits_l,
+        "hits_r": hits_r,
+        "hits_both": hits_both,
+        "imgsz": imgsz,
+        "conf": soft_conf,
+        "device": yolo_device,
+        "yolo_every_frame": True,
+        "traj_frames": TRAJ_NEED_FRAMES,
+        "stereo_gate": bool(require_stereo),
+    }
+    return dets, stats
 
 
 def decide_from_video_files(
@@ -1169,19 +1895,20 @@ def decide_from_video_files(
     pos_r: np.ndarray,
     baseline: float,
     imgsz: int = DEFAULT_IMGSZ,
-    conf: float = 0.18,
+    conf: float = 0.08,
     yolo_stride: int = 1,
-    max_frames: int = 2000,
+    max_frames: int = 4000,
     rotate_deg: int = 0,
     device: str | None = None,
     auto_save: bool = True,
 ) -> EventResult:
     """
-    Offline / from-Pi path: YOLO on the laptop GPU across the *whole* clip.
+    Offline / from-Pi path: full-quality track on the laptop across the whole clip.
 
-    Long/dup-bloated clips are evenly subsampled so replay isn't stuck on the
-    first second. Dark frames get mild CLAHE for YOLO only.
+    Quality first — no frame dropping for speed, YOLO every frame.
+    `yolo_stride` is ignored (kept for API compat); recording never skips.
     """
+    _ = yolo_stride  # recording/decide path never skips YOLO for speed
     path_l = Path(path_l)
     path_r = Path(path_r)
     cap_l = cv2.VideoCapture(str(path_l))
@@ -1197,8 +1924,6 @@ def decide_from_video_files(
 
     frames_l: list[np.ndarray] = []
     frames_r: list[np.ndarray] = []
-    dets: list[FrameDet] = []
-    last_det_l = last_det_r = None
     fps = float(cap_l.get(cv2.CAP_PROP_FPS) or 0.0) or 25.0
     fps = float(np.clip(fps, 8.0, 60.0))
     _ = rotate_deg  # legacy; per-cam orient comes from cam_orient.json
@@ -1224,13 +1949,8 @@ def decide_from_video_files(
         frames_r = [lens.undistort(f, "right") for f in frames_r]
 
     n_raw = len(frames_l)
-    # Evenly keep the full timeline (old Pi clips had 2000+ duplicate frames)
-    max_keep = 480
-    if n_raw > max_keep:
-        pick = np.linspace(0, n_raw - 1, max_keep, dtype=np.int32)
-        frames_l = [frames_l[int(i)] for i in pick]
-        frames_r = [frames_r[int(i)] for i in pick]
-    n = len(frames_l)
+    n = n_raw
+    # Do NOT downsample the clip for speed — recording quality comes first.
     if n < MIN_TRACK_FRAMES:
         return EventResult(
             call=EventCall.SHORT,
@@ -1242,141 +1962,15 @@ def decide_from_video_files(
             message=f"clip too short ({n} frames)",
         )
 
-    # YOLO on evenly spaced frames spanning the whole clip (not just the head)
-    n_yolo = min(n, MAX_YOLO_PASSES)
-    yolo_idxs = set(int(i) for i in np.linspace(0, n - 1, n_yolo, dtype=np.int32))
-    imgsz = max(640, int(imgsz))
-    conf = float(conf)
-    soft_conf = max(OFFLINE_SOFT_CONF, min(float(conf), 0.15) * 0.7)
-    yolo_device = plane.resolve_yolo_device(device)
-
-    motion_l = SkyMotionDetector(
-        warmup_frames=5,
-        min_blob_area=28.0,
-        max_blob_area=28000.0,
-        diff_threshold=18,
-        max_mask_frac=0.14,
-        min_compactness=0.22,
+    dets, stats = track_clip_quality(
+        frames_l, frames_r,
+        model=model,
+        ball_classes=ball_classes,
+        imgsz=imgsz,
+        conf=conf,
+        device=device,
+        P1=P1, P2=P2, pos_l=pos_l, pos_r=pos_r,
     )
-    motion_r = SkyMotionDetector(
-        warmup_frames=5,
-        min_blob_area=28.0,
-        max_blob_area=28000.0,
-        diff_threshold=18,
-        max_mask_frac=0.14,
-        min_compactness=0.22,
-    )
-
-    track_l = _BallSideTrack()
-    track_r = _BallSideTrack()
-    hits_l = hits_r = hits_both = 0
-
-    def _side_candidates(frame, motion, prediction, search_r):
-        cands: list = []
-        moving = is_significant_motion(motion) or (
-            prediction is not None and motion is not None and motion.blobs
-        )
-        if moving:
-            cands.extend(
-                _detect_in_motion_rois(
-                    model,
-                    frame,
-                    motion,
-                    soft_conf,
-                    ball_classes,
-                    imgsz,
-                    yolo_device,
-                    prediction=prediction,
-                    search_radius=search_r,
-                )
-            )
-            cands.extend(
-                _motion_soft_dets(
-                    motion,
-                    shape_hw=frame.shape[:2],
-                    prediction=prediction,
-                    search_radius=search_r,
-                    soft_conf=soft_conf,
-                )
-            )
-        return cands
-
-    for i, (view_l, view_r) in enumerate(zip(frames_l, frames_r)):
-        res_l = motion_l.process(view_l)
-        res_r = motion_r.process(view_r)
-        pred_l, rad_l = track_l.begin_frame()
-        pred_r, rad_r = track_r.begin_frame()
-
-        if i in yolo_idxs:
-            yolo_l = _yolo_light_frame(view_l)
-            yolo_r = _yolo_light_frame(view_r)
-            cands_l = _side_candidates(yolo_l, res_l, pred_l, rad_l)
-            cands_r = _side_candidates(yolo_r, res_r, pred_r, rad_r)
-
-            # Full-frame YOLO only while something is actually moving
-            run_full_l = is_significant_motion(res_l)
-            run_full_r = is_significant_motion(res_r)
-            if run_full_l or run_full_r:
-                try:
-                    kw: dict = dict(
-                        conf=soft_conf,
-                        imgsz=int(imgsz),
-                        verbose=False,
-                        device=yolo_device,
-                        max_det=6,
-                        iou=0.5,
-                    )
-                    if ball_classes:
-                        kw["classes"] = ball_classes
-                    full = model.predict([yolo_l, yolo_r], **kw)
-                    if run_full_l:
-                        cands_l.extend(
-                            _dets_from_boxes(
-                                full[0].boxes, yolo_l.shape[:2], soft_conf,
-                            )
-                        )
-                    if run_full_r:
-                        cands_r.extend(
-                            _dets_from_boxes(
-                                full[1].boxes, yolo_r.shape[:2], soft_conf,
-                            )
-                        )
-                except Exception:  # noqa: BLE001
-                    pass
-
-            pick_l = _pick_tracked_det(
-                cands_l,
-                res_l,
-                prediction=pred_l,
-                search_radius=rad_l,
-                track_active=track_l.active,
-            )
-            pick_r = _pick_tracked_det(
-                cands_r,
-                res_r,
-                prediction=pred_r,
-                search_radius=rad_r,
-                track_active=track_r.active,
-            )
-            last_det_l = (
-                track_l.commit(pick_l) if pick_l is not None else track_l.miss(res_l)
-            )
-            last_det_r = (
-                track_r.commit(pick_r) if pick_r is not None else track_r.miss(res_r)
-            )
-            time.sleep(0)
-            if last_det_l is not None:
-                hits_l += 1
-            if last_det_r is not None:
-                hits_r += 1
-            if last_det_l is not None and last_det_r is not None:
-                hits_both += 1
-        else:
-            # Coast only while motion still overlaps the box
-            last_det_l = track_l.coast(res_l) if track_l.active else None
-            last_det_r = track_r.coast(res_r) if track_r.active else None
-        dets.append(FrameDet(det_l=last_det_l, det_r=last_det_r))
-
     result = decide_from_dets(dets, P1, P2, pos_l, pos_r, baseline)
     result.frames_l = frames_l
     result.frames_r = frames_r
@@ -1388,11 +1982,12 @@ def decide_from_video_files(
         if fd.det_l is not None or fd.det_r is not None
     )
     result.message = (
-        f"{result.message}; offline fps≈{fps:.1f} keep={n}/{n_raw} "
-        f"yolo_passes={len(yolo_idxs)} imgsz={imgsz} "
-        f"conf={conf:.2f}/soft={soft_conf:.2f} "
-        f"device={yolo_device} "
-        f"yolo_hits={n_hits}/{n} (L={hits_l} R={hits_r} both={hits_both})"
+        f"{result.message}; quality-track fps≈{fps:.1f} frames={n}/{n_raw} "
+        f"yolo=every imgsz={stats.get('imgsz')} "
+        f"conf={stats.get('conf'):.2f} device={stats.get('device')} "
+        f"hits={n_hits}/{n} "
+        f"(L={stats.get('hits_l')} R={stats.get('hits_r')} "
+        f"both={stats.get('hits_both')})"
     )
 
     if auto_save:

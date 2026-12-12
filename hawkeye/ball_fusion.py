@@ -20,17 +20,25 @@ from hawkeye.sky_motion import (
     MotionBlob,
     MotionResult,
     box_overlaps_motion,
+    is_significant_motion,
     nearest_motion_blob,
 )
 
 
-MOTION_CROP_CONF = 0.18
+MOTION_CROP_CONF = 0.10
 MOTION_CROP_PAD_FRAC = 0.65
 MOTION_CROP_MAX = 4
 MOTION_GATE_OVERLAP = 0.05
-MOTION_MATCH_OVERLAP = 0.10
-KALMAN_DIST_PENALTY = 3.5
-MOTION_OVERLAP_WEIGHT = 700.0
+MOTION_MATCH_OVERLAP = 0.08
+KALMAN_DIST_PENALTY = 2.5
+MOTION_OVERLAP_WEIGHT = 900.0
+MOTION_DOMINANT_WEIGHT = 400.0
+MOTION_MIN_AREA = 45.0
+# Motion-only is KEEP-ALIVE after a YOLO lock — never a cold-start as "ball"
+MOTION_ONLY_MIN_AREA = 60.0
+MOTION_ONLY_MAX_AREA = 16000.0
+MOTION_ONLY_MIN_COMPACT = 0.28
+MOTION_ONLY_MAX_ASPECT = 2.2
 
 
 @dataclass(frozen=True)
@@ -136,8 +144,10 @@ def predict_on_motion_crops(
     blobs: list[MotionBlob],
     image_size: int,
     max_crops: int = MOTION_CROP_MAX,
+    *,
+    device: str | None = None,
 ) -> list[YoloDet]:
-    """Run YOLO on expanded crops around motion blobs (lower conf)."""
+    """Run YOLO on expanded crops around motion blobs (batched — one GPU launch)."""
     if not blobs:
         return []
 
@@ -147,8 +157,8 @@ def predict_on_motion_crops(
         key=lambda b: b.compactness * math.sqrt(b.area),
         reverse=True,
     )
-    found: list[YoloDet] = []
-
+    crops: list = []
+    origins: list[tuple[int, int]] = []
     for blob in ranked[:max_crops]:
         bw = blob.x2 - blob.x1
         bh = blob.y2 - blob.y1
@@ -160,18 +170,28 @@ def predict_on_motion_crops(
         y2 = min(h, blob.y2 + pad_y)
         if x2 - x1 < 8 or y2 - y1 < 8:
             continue
+        crops.append(frame[y1:y2, x1:x2])
+        origins.append((x1, y1))
+    if not crops:
+        return []
 
-        crop = frame[y1:y2, x1:x2]
-        results = model.predict(
-            crop,
-            conf=MOTION_CROP_CONF,
-            imgsz=image_size,
-            verbose=False,
-        )
-        if not results or results[0].boxes is None:
+    kw: dict = dict(
+        conf=MOTION_CROP_CONF,
+        imgsz=image_size,
+        verbose=False,
+    )
+    if device is not None:
+        kw["device"] = device
+    try:
+        results = model.predict(crops, **kw)
+    except Exception:  # noqa: BLE001
+        return []
+
+    found: list[YoloDet] = []
+    for res, (ox, oy) in zip(results, origins):
+        if res is None or res.boxes is None:
             continue
-
-        for box in results[0].boxes:
+        for box in res.boxes:
             conf = float(box.conf[0])
             if conf < MOTION_CROP_CONF:
                 continue
@@ -180,10 +200,10 @@ def predict_on_motion_crops(
                 YoloDet(
                     track_id=None,
                     conf=conf,
-                    x1=bx1 + x1,
-                    y1=by1 + y1,
-                    x2=bx2 + x1,
-                    y2=by2 + y1,
+                    x1=bx1 + ox,
+                    y1=by1 + oy,
+                    x2=bx2 + ox,
+                    y2=by2 + oy,
                 )
             )
     return found
@@ -203,6 +223,7 @@ def fuse_ball_detection(
     use_motion: bool,
     enable_crop: bool = True,
     crop_max: int = MOTION_CROP_MAX,
+    device: str | None = None,
 ) -> FusionPick | None:
     """
     Return a single fused football pick, or None.
@@ -225,6 +246,20 @@ def fuse_ball_detection(
             return None
         return dist * KALMAN_DIST_PENALTY
 
+    real_motion = bool(
+        use_motion and is_significant_motion(motion, min_area=MOTION_MIN_AREA)
+    )
+    dominant = None
+    if motion_blobs:
+        ranked = [
+            b for b in motion_blobs
+            if float(b.area) >= MOTION_MIN_AREA and float(b.compactness) >= 0.20
+        ] or list(motion_blobs)
+        dominant = max(
+            ranked,
+            key=lambda b: math.sqrt(max(float(b.area), 1.0)) * float(b.compactness),
+        )
+
     # --- Stage 1: YOLO boxes that overlap motion (primary path) ---
     for det in yolo_dets:
         overlap = box_overlaps_motion(det.x1, det.y1, det.x2, det.y2, motion_blobs)
@@ -235,9 +270,8 @@ def fuse_ball_detection(
                 <= search_radius * 1.25
             )
         if motion_blobs and overlap < MOTION_GATE_OVERLAP:
-            # Locked track only: keep YOLO near the prediction if motion blinks.
-            # Never cold-start on a still high-conf box.
-            if not (kalman_initialized and near_pred):
+            # Blink-keep only when nothing clear is moving (not while ball flies)
+            if not (kalman_initialized and near_pred and not real_motion):
                 continue
         elif not motion_blobs and use_motion:
             if not (kalman_initialized and near_pred):
@@ -245,7 +279,16 @@ def fuse_ball_detection(
 
         penalty = kalman_penalty(det.cx, det.cy, kalman_initialized)
         if penalty is None:
-            continue
+            # Re-acquire: allow jump onto the dominant mover
+            near_dom = (
+                dominant is not None
+                and real_motion
+                and overlap >= MOTION_GATE_OVERLAP
+                and math.hypot(det.cx - dominant.cx, det.cy - dominant.cy) < 280.0
+            )
+            if not (kalman_initialized and near_dom):
+                continue
+            penalty = 0.0
 
         blob = best_blob_for_point(motion_blobs, det.cx, det.cy)
         if blob is not None and overlap >= MOTION_MATCH_OVERLAP:
@@ -259,10 +302,16 @@ def fuse_ball_detection(
 
         tid = det.track_id if det.track_id is not None else (active_track_id or 0)
         score = (
-            det.conf * 1000.0
+            det.conf * 700.0
             + overlap_boost * MOTION_OVERLAP_WEIGHT
             - penalty
         )
+        if dominant is not None:
+            score += max(
+                0.0,
+                MOTION_DOMINANT_WEIGHT
+                - math.hypot(det.cx - dominant.cx, det.cy - dominant.cy) * 2.0,
+            )
         add_candidate(
             score,
             FusionPick(tid, det.cx, det.cy, x1, y1, x2, y2, det.conf, source),
@@ -279,7 +328,7 @@ def fuse_ball_detection(
             near = nearest_motion_blob(motion_blobs, prediction, search_radius * 1.5)
             crop_blobs = [near] if near is not None else motion_blobs[:crop_max]
         crop_dets = predict_on_motion_crops(
-            model, frame, crop_blobs, image_size, max_crops=crop_max
+            model, frame, crop_blobs, image_size, max_crops=crop_max, device=device,
         )
         for det in crop_dets:
             overlap = box_overlaps_motion(det.x1, det.y1, det.x2, det.y2, motion_blobs)
@@ -310,21 +359,39 @@ def fuse_ball_detection(
                 ),
             )
 
-    # --- Stage 3: brief motion + kalman coast (no YOLO this frame) ---
+    # --- Stage 3: motion KEEP only (requires an existing YOLO lock) ---
+    # Do NOT cold-start on arbitrary movers — leaves, hands, glare ≠ ball.
     if (
         use_motion
         and motion.ready
+        and motion_blobs
         and kalman_initialized
         and prediction is not None
         and active_track_id is not None
         and not any(p.source.startswith("yolo") for _, p in candidates)
     ):
-        blob = nearest_motion_blob(motion_blobs, prediction, search_radius)
-        if blob is not None and motion_blob_score(blob, prediction, search_radius) > 0:
+        ranked: list[tuple[float, MotionBlob]] = []
+        for blob in motion_blobs:
+            if blob.area < MOTION_ONLY_MIN_AREA or blob.area > MOTION_ONLY_MAX_AREA:
+                continue
+            if blob.compactness < MOTION_ONLY_MIN_COMPACT:
+                continue
+            bw = max(1.0, float(blob.x2 - blob.x1))
+            bh = max(1.0, float(blob.y2 - blob.y1))
+            if max(bw / bh, bh / bw) > MOTION_ONLY_MAX_ASPECT:
+                continue
+            dist = math.hypot(blob.cx - prediction[0], blob.cy - prediction[1])
+            if dist > search_radius * 1.35:
+                continue
+            size = math.sqrt(max(blob.area, 1.0))
+            score = blob.compactness * 120.0 + min(size, 80.0) - dist * 2.0
+            ranked.append((score, blob))
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        if ranked and ranked[0][0] > 40.0:
+            blob = ranked[0][1]
             x1, y1, x2, y2 = blob_padded_box(blob)
-            score = 200.0 + blob.compactness * 100.0
             add_candidate(
-                score,
+                150.0 + ranked[0][0],
                 FusionPick(
                     active_track_id,
                     blob.cx,
@@ -333,7 +400,7 @@ def fuse_ball_detection(
                     y1,
                     x2,
                     y2,
-                    MOTION_CROP_CONF * 0.9,
+                    MOTION_CROP_CONF * 0.85,
                     "motion+kalman",
                 ),
             )

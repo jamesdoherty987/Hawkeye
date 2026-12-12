@@ -1,6 +1,6 @@
 # Hawkeye — master tweak file
-# Edit numbers here, then restart:  python hawkeye.py
-# CLI flags still override these when passed explicitly.
+# Edit here, or use Start → Config in the app (saves + applies without a full rewrite).
+# CLI flags still override these when passed explicitly at process start.
 #
 # Alignment clicks / overlay snaps live in:
 #   exports/stereo/plane.json
@@ -27,7 +27,7 @@ clip_port = 8767
 # gaa_goal = false → use baseline_m below, behind 2 cm (small / test goals)
 # CLI: python hawkeye.py --gaa-goal
 gaa_goal = false
-baseline_m = 1.00              # lens-to-lens along the crossbar (ignored width when gaa_goal)
+baseline_m = 1.00              # lens-to-lens (always used for scale; Align never overwrites)
 behind_m = 0.02                # lens behind post face (stereo 3D only; Align does not move Z=0)
 h_angle_deg = 90.0             # aim across goal toward far post
 # V=55° + vertical FOV 70° → rays from ~20° to ~90° up:
@@ -54,21 +54,24 @@ capture_height = 800
 # Optional: once-per-rig checkerboard file (python -m hawkeye.lens_calib)
 # calib_path = "exports/stereo/lens_calib.json"
 
-# ── Live pipeline (Pi / laptop efficiency) ───────────────────────────────────
+# ── Live pipeline ────────────────────────────────────────────────────────────
+# LIVE WATCH may stay light. Recording / decide / replay are quality-first:
+# full-res frames, YOLO every frame on the laptop, no speed shortcuts.
 [pipeline]
-process_every = 1              # motion every frame while detecting (2 can miss fast balls)
-imgsz = 800                    # laptop decide only (LIVE/edge do not run YOLO)
-buffer_scale = 0.5             # downscale recorded event frames
+process_every = 1              # WATCH motion every frame (2 can miss fast balls)
+imgsz = 800                    # laptop decide / quality retrack (quality first)
+live_imgsz = 512               # live CHECK only — faster on Quadro; retrack still 800
+buffer_scale = 1.0             # never downscale recorded frames for speed
 pre_roll_s = 3.5               # seconds kept before REC arm (catches early ball motion)
 lost_s = 1.5                   # hang after last motion before ending REC (bridges brief gaps)
 confirm_s = 1.4                # motion without ball → back to WATCH
-yolo_conf = 0.08               # soft — fast/dark NOIR ball; analyze may take longer
-yolo_stride_check = 3          # CHECK: YOLO every N frames
-yolo_stride_rec = 4            # REC: YOLO every N frames (3–4 for Pi)
+yolo_conf = 0.08               # soft — fast/dark NOIR ball
+yolo_stride_check = 1          # CHECK: YOLO every frame (recording path)
+yolo_stride_rec = 1            # REC: YOLO every frame; clip also quality-retracked
 min_track_frames = 6           # discard shorter clips
 max_buffer_s = 12.0            # hard cap on REC length
 show_plane = true              # G toggles live; set false to start plane-off
-crop_yolo = false              # motion-crop YOLO (heavier; leave off on Pi)
+crop_yolo = true               # motion-crop YOLO on recording path
 
 # ── Motion gate (stricter = fewer false clips from camera nudges) ────────────
 [motion]
