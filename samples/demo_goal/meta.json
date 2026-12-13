@@ -18,5 +18,10 @@
   "n_synced_pairs": 34,
   "n_skew_dropped": 0,
   "received_via": "HKCL",
-  "from": "192.168.137.147:34714"
+  "from": "192.168.137.147:34714",
+  "placement": "behind_goal_required",
+  "placement_note": "Cams must sit behind the posts facing the field. Field-side mounts break Call Z.",
+  "expected_call": "GOAL",
+  "geometry_trusted": false,
+  "geometry_note": "Original capture may be field-side — replace before trusting Z / Call demos."
 }

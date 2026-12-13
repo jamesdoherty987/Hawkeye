@@ -112,13 +112,15 @@ def paint_ball_det(
     det,
     color: tuple[int, int, int] = (0, 255, 255),
 ) -> None:
-    """Draw YOLO ball box + centre from (cx, cy, conf, xyxy)."""
+    """Draw YOLO ball box + centre (xyxy midpoint — same as trail)."""
     if det is None or img is None:
         return
     try:
         x1, y1, x2, y2 = map(int, det[3])
+        cx = int(round(0.5 * (float(det[3][0]) + float(det[3][2]))))
+        cy = int(round(0.5 * (float(det[3][1]) + float(det[3][3]))))
         cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
-        cv2.circle(img, (int(det[0]), int(det[1])), 5, color, -1)
+        cv2.circle(img, (cx, cy), 5, color, -1)
         conf = float(det[2])
         _text(img, f"ball {conf:.2f}", (x1, max(18, y1 - 6)), 0.45, color, 1)
     except (TypeError, ValueError, IndexError):
@@ -130,35 +132,50 @@ def _catmull_rom_polyline(
     *,
     samples_per_seg: int = 6,
 ) -> list[tuple[int, int]]:
-    """Smooth a polyline through the samples (image-space Catmull-Rom)."""
+    """
+    Smooth polyline through the samples (centripetal Catmull-Rom).
+
+    Passes through every control point (ball centres). Centripetal
+    parametrization reduces overshoot vs uniform Catmull-Rom.
+    """
     if len(pts) < 3:
         return pts
     pts_f = [(float(x), float(y)) for x, y in pts]
     n = len(pts_f)
+
+    def _tj(ti: float, a: tuple[float, float], b: tuple[float, float]) -> float:
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        return ti + (dx * dx + dy * dy) ** 0.25  # alpha = 0.5
+
+    def _lerp(pa, pb, ta, tb, tt):
+        if abs(tb - ta) < 1e-9:
+            return pa
+        u = (tt - ta) / (tb - ta)
+        return (pa[0] + (pb[0] - pa[0]) * u, pa[1] + (pb[1] - pa[1]) * u)
+
     out: list[tuple[int, int]] = []
     for i in range(n - 1):
         p0 = pts_f[i - 1] if i > 0 else pts_f[i]
         p1 = pts_f[i]
         p2 = pts_f[i + 1]
         p3 = pts_f[i + 2] if i + 2 < n else pts_f[i + 1]
+        t0 = 0.0
+        t1 = _tj(t0, p0, p1)
+        t2 = _tj(t1, p1, p2)
+        t3 = _tj(t2, p2, p3)
+        if abs(t2 - t1) < 1e-6:
+            out.append((int(round(p1[0])), int(round(p1[1]))))
+            continue
         steps = samples_per_seg if i < n - 2 else samples_per_seg + 1
         for s in range(steps):
-            t = s / float(samples_per_seg)
-            t2 = t * t
-            t3 = t2 * t
-            x = 0.5 * (
-                (2.0 * p1[0])
-                + (-p0[0] + p2[0]) * t
-                + (2.0 * p0[0] - 5.0 * p1[0] + 4.0 * p2[0] - p3[0]) * t2
-                + (-p0[0] + 3.0 * p1[0] - 3.0 * p2[0] + p3[0]) * t3
-            )
-            y = 0.5 * (
-                (2.0 * p1[1])
-                + (-p0[1] + p2[1]) * t
-                + (2.0 * p0[1] - 5.0 * p1[1] + 4.0 * p2[1] - p3[1]) * t2
-                + (-p0[1] + 3.0 * p1[1] - 3.0 * p2[1] + p3[1]) * t3
-            )
-            out.append((int(round(x)), int(round(y))))
+            t = t1 + (t2 - t1) * (s / float(samples_per_seg))
+            a1 = _lerp(p0, p1, t0, t1, t)
+            a2 = _lerp(p1, p2, t1, t2, t)
+            a3 = _lerp(p2, p3, t2, t3, t)
+            b1 = _lerp(a1, a2, t0, t2, t)
+            b2 = _lerp(a2, a3, t1, t3, t)
+            c = _lerp(b1, b2, t1, t2, t)
+            out.append((int(round(c[0])), int(round(c[1]))))
     return out if out else pts
 
 
@@ -174,9 +191,8 @@ def paint_triangulation_trail(
     """
     Draw the ball path up to this replay frame.
 
-    UVs are decide-time centres (prefer yellow-box, else reprojected 3D).
-    Only draws history through `frame_i` so timing matches the ball.
-    Segments are Catmull-Rom smoothed so the path is not a rigid polyline.
+    UVs are decide-time yellow-box centres. Smooth curve still passes through
+    each centre; current-frame dot stays on the exact ball centre.
     """
     if img is None:
         return
@@ -208,6 +224,9 @@ def paint_triangulation_trail(
             cv2.polylines(img, [arr], False, color, 2, cv2.LINE_AA)
     for p in pts[-8:]:
         cv2.circle(img, p, 3, color, -1, cv2.LINE_AA)
+    # Current frame centre — exact ball centre (trail endpoint)
+    if pts:
+        cv2.circle(img, pts[-1], 5, color, -1, cv2.LINE_AA)
     if crossing_uv is not None:
         try:
             cx, cy = int(round(crossing_uv[0])), int(round(crossing_uv[1]))
@@ -367,7 +386,7 @@ def get_calib_step(
         return CalibStep(
             0, "L", "BOTTOM",
             "LEFT · 1/4 — FAR post BOTTOM",
-            "Across the mouth — lower on the screen",
+            "Checklist: FAR post → NEAR post → Enter when yellow matches wood",
             False, "far",
         )
     if far_l < 2:
@@ -425,7 +444,7 @@ def get_calib_step(
         return CalibStep(
             8, "", "",
             "Looks good? Press Enter to finish",
-            "Plane locked from your posts · drag to nudge · Enter continues",
+            "FAR → NEAR done · yellow should match wood · Enter → Watch (cams behind goal)",
             True, "",
         )
     return CalibStep(
@@ -791,6 +810,29 @@ def draw_replay_chrome(
         cv2.rectangle(img, (8, 8), (w - 8, 8 + top_h), border, 2, cv2.LINE_AA)
 
 
+def format_crossing_summary(
+    crossing_xyz: tuple[float, float, float] | None,
+    baseline_m: float,
+    *,
+    call_banner: str = "",
+) -> str:
+    """Short plain-language crossing line for Call metrics."""
+    half = float(baseline_m) * 0.5
+    if crossing_xyz is None:
+        return "No plane crossing"
+    x = float(crossing_xyz[0])
+    if abs(x) < 0.02:
+        lat = "Centre of mouth"
+    elif abs(x) <= half:
+        side = "left" if x < 0 else "right"
+        lat = f"{(half - abs(x)) * 100:.0f} cm inside {side} post"
+    else:
+        side = "left" if x < 0 else "right"
+        lat = f"{(abs(x) - half) * 100:.0f} cm outside {side} post"
+    _ = call_banner  # kept for callers / logging
+    return f"{lat}   ·   posts ±{half:.2f}m"
+
+
 def format_frame_metrics(
     xyz: tuple[float, float, float] | None,
     pos_l: np.ndarray | None,
@@ -799,32 +841,33 @@ def format_frame_metrics(
     side_label: str = "",
     frame_i: int | None = None,
     frame_n: int | None = None,
+    crossing_xyz: tuple[float, float, float] | None = None,
+    baseline_m: float | None = None,
+    call_banner: str = "",
 ) -> str:
     """
-    Per-frame distance + world coords for the Call popup (above transport buttons).
-    Not drawn on the camera image — Qt label only.
+    Compact Call metrics (Qt label under the video).
+
+    Frame count lives on the timeline — keep this to short readable lines.
     """
-    frame_bit = ""
-    if frame_i is not None and frame_n is not None and int(frame_n) > 0:
-        frame_bit = f"Frame {int(frame_i) + 1}/{int(frame_n)}  ·  "
+    _ = (side_label, frame_i, frame_n)  # timeline already shows frame
+    lines: list[str] = []
+    if baseline_m is not None:
+        lines.append(
+            format_crossing_summary(
+                crossing_xyz, float(baseline_m), call_banner=call_banner,
+            )
+        )
     if xyz is None or pos_l is None or pos_r is None:
-        return f"{frame_bit}No 3D this frame"
+        lines.append("No 3D this frame")
+        return "\n".join(lines)
     x, y, z = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
     p = np.asarray(xyz, dtype=np.float64)
     d_l = float(np.linalg.norm(p - np.asarray(pos_l, dtype=np.float64)))
     d_r = float(np.linalg.norm(p - np.asarray(pos_r, dtype=np.float64)))
-    # Convention: +Z entering (field side), 0 on plane, −Z past/through
-    if z > 0.02:
-        z_txt = f"Z {z:+.2f}m entering"
-    elif z < -0.02:
-        z_txt = f"Z {z:+.2f}m past"
-    else:
-        z_txt = f"Z {z:+.2f}m on plane"
-    side = f"  ·  {side_label}" if side_label else ""
-    return (
-        f"{frame_bit}X {x:+.2f}m   Y {y:+.2f}m   {z_txt}{side}\n"
-        f"Range  L {d_l:.2f}m   R {d_r:.2f}m"
-    )
+    lines.append(f"X {x:+.2f}m     Y {y:+.2f}m     Z {z:+.2f}m")
+    lines.append(f"Range     L {d_l:.2f}m     R {d_r:.2f}m")
+    return "\n".join(lines)
 
 
 def dock_for_mode(

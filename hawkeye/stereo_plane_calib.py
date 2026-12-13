@@ -1183,6 +1183,30 @@ def video_fps(cap: cv2.VideoCapture) -> float:
     return fps if fps > 1.0 else 30.0
 
 
+def resolve_video_play_fps(
+    cap: cv2.VideoCapture,
+    path: Path | None = None,
+) -> float:
+    """
+    Wall-clock playback rate for --video-left/right.
+
+    Prefer sidecar meta.json (fps / clip_fps) when present — MP4 headers are
+    sometimes wrong after remux. Clamp to a sane capture range.
+    """
+    if path is not None:
+        meta = Path(path).expanduser().resolve().parent / "meta.json"
+        if meta.is_file():
+            try:
+                data = json.loads(meta.read_text(encoding="utf-8"))
+                for key in ("fps", "clip_fps"):
+                    v = float(data.get(key) or 0.0)
+                    if v >= 5.0:
+                        return float(np.clip(v, 5.0, 60.0))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                pass
+    return float(np.clip(video_fps(cap), 5.0, 60.0))
+
+
 def seek_videos(
     cap_l: cv2.VideoCapture,
     cap_r: cv2.VideoCapture,
@@ -2345,10 +2369,20 @@ def estimate_ball_xyz(
     P2: np.ndarray,
     pos_l: np.ndarray,
     pos_r: np.ndarray,
+    *,
+    face_correct: bool = True,
 ) -> np.ndarray | None:
     if det_l is None or det_r is None:
         return None
-    pt_l, pt_r, _c, _r = calib_centres_from_dets(det_l, det_r, pos_l, pos_r, P1, P2)
+    if face_correct:
+        pt_l, pt_r, _c, _r = calib_centres_from_dets(
+            det_l, det_r, pos_l, pos_r, P1, P2,
+        )
+    else:
+        # Live / decide: YOLO box centre is the ball centre — SW/SE face
+        # nudge is for bar-looking-up calib and systematically biases Z.
+        pt_l = (float(det_l[0]), float(det_l[1]))
+        pt_r = (float(det_r[0]), float(det_r[1]))
     xyz = triangulate_3d(P1, P2, pt_l, pt_r)
     if xyz is None:
         return None
