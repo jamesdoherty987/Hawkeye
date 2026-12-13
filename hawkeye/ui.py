@@ -292,16 +292,16 @@ def explain_call(
             color=WARN,
             short="NO DEPTH",
         )
-    if raw in ("NO CROSS", "NO_CROSS", "NONE"):
+    if raw in ("NO GOAL", "NO_GOAL", "NO CROSS", "NO_CROSS", "NONE"):
         return CallCopy(
-            title="NO CROSS",
+            title="NO GOAL",
             meaning=(
                 "Ball was tracked in 3D but never crossed the goal plane "
                 "(stayed short or stayed field-side)."
             ),
             next_step="Not a goal/wide. Enter closes Call, I replays the clip.",
             color=WARN,
-            short="NO CROSS",
+            short="NO GOAL",
         )
 
     # Unknown / custom banner — still explain something useful

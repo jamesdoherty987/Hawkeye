@@ -83,7 +83,7 @@ def _call_style(result: ev.EventResult | None) -> tuple[str, str, tuple[int, int
         return "post", "ON POST", plane.COL_CALL_BLUE
     if result.call == ev.EventCall.SHORT:
         return "none", result.banner or "TOO SHORT", ui.WARN
-    banner = result.banner or "NO CROSS"
+    banner = result.banner or "NO GOAL"
     return "none", banner, ui.WARN
 
 
@@ -852,10 +852,11 @@ def run_from_pi(
     def launch_demo_clip() -> None:
         """Spawn bundled demo in a new process, then quit this from-pi session."""
         if not demo_clip.demo_available():
-            print("  ! Demo clip missing under samples/demo_goal/")
+            print("  ! Demo clip missing under samples/demo_*/")
             return
+        name = shell.poll_demo()
         try:
-            demo_clip.spawn_demo_process()
+            demo_clip.spawn_demo_process(name)
         except FileNotFoundError as exc:
             print(f"  ! {exc}")
             return

@@ -34,12 +34,15 @@ Motion → YOLO → decide all happen on this PC.
 ### 2) Offline video pair (no cameras)
 
 ```bash
-python tools/run_demo_goal.py   # bundled samples/demo_goal (known GOAL)
+python tools/run_demo.py --list     # demo_goal, demo_goal_2, demo_no_cross
+python tools/run_demo.py            # first sample (GOAL)
+python tools/run_demo.py goal_2     # second GOAL
+python tools/run_demo.py no_goal    # NO GOAL (alias: no_cross)
 # or any pair:
 python hawkeye.py --video-left exports/stereo/pairs/pair_…_left.mp4 --video-right exports/stereo/pairs/pair_…_right.mp4
 ```
 
-From the Start screen: **Demo clip**. **Home** / Esc returns to Start (Q still quits).
+From the Start screen: **Demo clip** (picker). **Home** / Esc returns to Start (Q still quits). See `samples/README.md`.
 
 ### 3) Pi → laptop (Ethernet) — **usual day-to-day run**
 
@@ -111,7 +114,7 @@ Laptop dials the Pi LIVE port and listens for clip uploads on `:8767` into `pi_e
 1. **Start** → live dual preview from the Pi  
 2. **Align** once if needed (saves `exports/stereo/plane.json`)  
 3. Press **D** on the laptop to arm detect on the Pi (sticky over TCP; re-synced if LIVE reconnects)  
-4. Motion → clip → GOAL / WIDE / NO CROSS → replay  
+4. Motion → clip → GOAL / WIDE / NO GOAL → replay  
 5. During replay: **K** / **Save recording** keeps a copy under `exports/stereo/saved/`  
 
 Stop Pi with **Ctrl+C**.
@@ -129,7 +132,7 @@ Camera pick order (local live): CLI → last saved pair → first two devices th
    - **WATCH** — motion only + pre-roll buffer (no YOLO)
    - **CHECK** — YOLO only after motion
    - **REC** — record clip until ball leaves both cams
-   - **Decide** — background thread → **GOAL / WIDE / NO CROSS** (plane crossing)
+   - **Decide** — background thread → **GOAL / WIDE / NO GOAL** (plane crossing)
    - **RESULT / REPLAY** — GOAL/WIDE auto-replays; **Space** / Close ends replay
 
 ### Local-live Pi-friendly flags (optional)
@@ -166,7 +169,7 @@ python tools/record_video.py
 python tools/review_video.py dataset/football/videos/football_000003.mp4
 python tools/extract_frames.py
 python tools/test_detect.py
-python tools/run_demo_goal.py   # stereo GOAL demo (also Start → Demo clip)
+python tools/run_demo.py        # bundled demos (also Start → Demo clip)
 python tools/track_video.py dataset/football/videos/football_000003.mp4
 python tools/stereo_record.py --left 0 --right 1
 python tools/plane_overlay.py --left 0 --right 1

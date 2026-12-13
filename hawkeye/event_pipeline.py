@@ -7,7 +7,7 @@ Live phases (main thread):
   RECORD  → buffer clip until ball lost on both cams
 
 Decide runs in a background worker on the finished clip (dets collected
-live — no full YOLO re-pass by default) and returns GOAL / WIDE / POST / NO_CROSS.
+live — no full YOLO re-pass by default) and returns GOAL / WIDE / POST / no_cross (NO GOAL).
 """
 
 from __future__ import annotations
@@ -239,7 +239,7 @@ def _banner_for(call: EventCall, n_stereo: int) -> str:
     if n_stereo == 0:
         # Not a stereo bug by itself — ball never locked in BOTH cams for 3D
         return "NO 3D"
-    return "NO CROSS"
+    return "NO GOAL"
 
 
 def _interpolate_crossing(

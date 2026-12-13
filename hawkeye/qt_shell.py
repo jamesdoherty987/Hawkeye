@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QPushButton,
@@ -893,6 +894,7 @@ class MainWindow(QMainWindow):
         self.KEY_CONFIG = KEY_CONFIG
         self._config_values: dict[str, Any] = dict(start_info.get("config") or {})
         self._pending_config: dict[str, Any] | None = None
+        self._pending_demo: str | None = None
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -1036,7 +1038,7 @@ class MainWindow(QMainWindow):
         right = QVBoxLayout()
         for text in (
             "NO DEPTH — not locked in both cams",
-            "NO CROSS — tracked, never reached plane",
+            "NO GOAL — tracked, never reached plane",
         ):
             lab = QLabel(text)
             lab.setStyleSheet("color: #f0aa50; font-size: 14px;")
@@ -1061,7 +1063,7 @@ class MainWindow(QMainWindow):
         self.btn_demo = QPushButton("Demo clip")
         self.btn_demo.setFixedWidth(150)
         self.btn_demo.setToolTip(
-            "Run the bundled sample stereo shot (samples/demo_goal) — known GOAL"
+            "Pick a bundled sample under samples/demo_* (GOAL / NO GOAL / …)"
         )
         self.btn_demo.clicked.connect(self._demo_clicked)
         demo_ok = bool(info.get("demo_available", False))
@@ -1259,6 +1261,32 @@ class MainWindow(QMainWindow):
         self.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _demo_clicked(self) -> None:
+        # Optional picker when several samples/demo_* folders exist
+        try:
+            from hawkeye.demo_clip import list_demos
+
+            demos = list_demos()
+        except Exception:
+            demos = []
+        if len(demos) > 1:
+            labels = [d.label() for d in demos]
+            choice, ok = QInputDialog.getItem(
+                self,
+                "Demo clip",
+                "Choose a bundled sample:",
+                labels,
+                0,
+                False,
+            )
+            if not ok or not choice:
+                self.setFocus(Qt.FocusReason.OtherFocusReason)
+                return
+            idx = labels.index(choice)
+            self._pending_demo = demos[idx].name
+        elif len(demos) == 1:
+            self._pending_demo = demos[0].name
+        else:
+            self._pending_demo = None
         self._push_key(self.KEY_DEMO)
         self.setFocus(Qt.FocusReason.OtherFocusReason)
 
@@ -1316,6 +1344,11 @@ class MainWindow(QMainWindow):
         cfg = self._pending_config
         self._pending_config = None
         return cfg
+
+    def take_pending_demo(self) -> str | None:
+        name = self._pending_demo
+        self._pending_demo = None
+        return name
 
     def _close_clicked(self) -> None:
         """Always-available Close: leave Call/loading/Align, else same as Enter."""
@@ -1484,6 +1517,12 @@ class HawkeyeShell:
             return None
         return self.win.take_pending_config()
 
+    def poll_demo(self) -> str | None:
+        """Pending Demo picker name (once), or None for default."""
+        if self.win is None:
+            return None
+        return self.win.take_pending_demo()
+
     def update_start_info(self, info: dict[str, Any]) -> None:
         """Refresh Start RIG card after config save."""
         if self.win is not None:
@@ -1541,7 +1580,7 @@ class HawkeyeShell:
                 css = "#78c88c"
             elif "WIDE" in t:
                 css = "#f05a5a"
-            elif any(k in t for k in ("NO DEPTH", "NO CROSS", "SHORT", "POST", "CHECK")):
+            elif any(k in t for k in ("NO DEPTH", "NO GOAL", "NO CROSS", "SHORT", "POST", "CHECK")):
                 css = "#f0aa50"
         qn = max(0, int(queue_waiting))
         shown_detail = (detail or "").strip()

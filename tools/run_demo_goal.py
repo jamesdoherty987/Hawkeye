@@ -1,46 +1,27 @@
 #!/usr/bin/env python3
-"""
-Run Hawkeye on the bundled demo stereo clip (samples/demo_goal/).
-
-Same as the offline video command used for a known GOAL event:
-
-  python hawkeye.py --video-left samples/demo_goal/left.mp4 \\
-                    --video-right samples/demo_goal/right.mp4
-
-Or from the Start screen: **Demo clip**.
-"""
+"""Back-compat: runs samples/demo_goal (same as `python tools/run_demo.py goal`)."""
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from hawkeye.demo_clip import DEMO_DIR, demo_paths
-from hawkeye.live import main as hawkeye_main
+_RUN_DEMO = ROOT / "tools" / "run_demo.py"
 
 
 def main() -> int:
-    paths = demo_paths()
-    if paths is None:
-        print(f"ERROR: demo clip not found in {DEMO_DIR}", file=sys.stderr)
-        print("  Expected left.mp4 and right.mp4", file=sys.stderr)
+    if len(sys.argv) == 1:
+        sys.argv.append("demo_goal")
+    sys.argv[0] = str(_RUN_DEMO)
+    spec = importlib.util.spec_from_file_location("hawkeye_run_demo", _RUN_DEMO)
+    if spec is None or spec.loader is None:
+        print(f"ERROR: cannot load {_RUN_DEMO}", file=sys.stderr)
         return 1
-    left, right = paths
-    print(f"Demo clip: {DEMO_DIR}")
-    print(f"  L = {left.name}")
-    print(f"  R = {right.name}")
-    sys.argv = [
-        str(ROOT / "hawkeye.py"),
-        "--video-left",
-        str(left),
-        "--video-right",
-        str(right),
-    ]
-    return int(hawkeye_main() or 0)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return int(mod.main() or 0)
 
 
 if __name__ == "__main__":

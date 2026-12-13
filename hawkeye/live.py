@@ -5,7 +5,7 @@ Play pipeline (Pi-efficient):
   WATCH   motion only + pre-roll
   CHECK   YOLO only when motion wakes
   REC     buffer clip until ball lost
-  decide  background thread → GOAL / WIDE / NO CROSS
+  decide  background thread → GOAL / WIDE / NO GOAL
   RESULT  banner; I = instant replay of that event
 
 Usage
@@ -200,7 +200,7 @@ def print_startup_guide(
         f"  PLAY FLOW\n"
         f"    WATCH → motion → CHECK ball → REC → decide GOAL/WIDE\n"
         f"    GOAL/WIDE auto-replay → brief RESULT → Watch\n"
-        f"    NO CROSS / NO 3D flash briefly then Watch (Enter skips wait)\n"
+        f"    NO GOAL / NO 3D flash briefly then Watch (Enter skips wait)\n"
         f"{thin}\n"
         f"  CALIBRATE\n"
         f"    Bright panel = active camera · 8 clicks (far then near, L then R)\n"
@@ -1257,10 +1257,11 @@ def main() -> int:
                 leave_start()
                 return
             if not demo_clip.demo_available():
-                print("  ! Demo clip missing under samples/demo_goal/")
+                print("  ! Demo clip missing under samples/demo_*/")
                 return
+            name = shell.poll_demo() if shell is not None else None
             try:
-                demo_clip.spawn_demo_process()
+                demo_clip.spawn_demo_process(name)
             except FileNotFoundError as exc:
                 print(f"  ! {exc}")
                 return
@@ -1492,7 +1493,7 @@ def main() -> int:
             if frame_i % 15 == 0:
                 preroll.resize_for_fps(fps_ema)
 
-            # RESULT is temporary — auto-return to Watch (NO CROSS used to stick forever)
+            # RESULT is temporary — auto-return to Watch (NO GOAL used to stick forever)
             if (
                 mode == Mode.RESULT
                 and result_until > 0.0
