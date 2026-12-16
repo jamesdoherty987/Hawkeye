@@ -13,7 +13,6 @@ export function LivePage({
   onToast,
   onOpenLabel,
   onOpenSetup,
-  needsSetup = false,
 }: {
   state: SessionState | null;
   leftSrc: string;
@@ -21,7 +20,6 @@ export function LivePage({
   onToast: (t: Omit<Toast, "id">) => void;
   onOpenLabel: () => void;
   onOpenSetup?: () => void;
-  needsSetup?: boolean;
 }) {
   const [demos, setDemos] = useState<DemoItem[]>([]);
   const [busy, setBusy] = useState(false);
@@ -189,33 +187,9 @@ export function LivePage({
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-black">
-      {needsSetup && !inAlign && !inReplay && !armed ? (
-        <div className="flex shrink-0 items-center justify-center gap-3 border-b border-amber-warn/40 bg-amber-warn/15 px-3 py-2 text-sm text-amber-warn">
-          <span>Finish Setup once so calls are accurate.</span>
-          {onOpenSetup ? (
-            <button type="button" className="btn-primary min-h-8 px-3 text-xs" onClick={onOpenSetup}>
-              Open Setup
-            </button>
-          ) : null}
-        </div>
-      ) : armed ? (
-        <div className="shrink-0 border-b border-pitch-500 bg-pitch-500/25 px-3 py-1.5 text-center text-xs font-semibold text-pitch-400">
-          Watching for the ball
-        </div>
-      ) : inAlign ? (
-        <div className="shrink-0 border-b border-amber-warn bg-amber-warn/20 px-3 py-1.5 text-center text-xs font-semibold text-amber-warn">
-          Marking posts
-          {state?.align_step?.title ? ` · ${state.align_step.title}` : ""}
-        </div>
-      ) : deciding ? (
-        <div className="shrink-0 border-b border-amber-warn bg-amber-warn/15 px-3 py-1.5 text-center text-xs font-semibold text-amber-warn">
-          Making the call…
-        </div>
-      ) : !inReplay ? (
-        <div className="shrink-0 border-b border-ink-700 bg-ink-950 px-3 py-1 text-center text-[11px] text-mist-500">
-          {mode === "demo"
-            ? "Demo ready — press Run call when you want a call"
-            : "Not watching yet — press Start watching when ready"}
+      {inAlign && state?.align_step?.title ? (
+        <div className="shrink-0 border-b border-amber-warn/40 bg-amber-warn/10 px-3 py-1 text-center text-xs text-amber-warn">
+          {state.align_step.title}
         </div>
       ) : null}
 
@@ -336,16 +310,6 @@ export function LivePage({
                     ? "Run call"
                     : "Start watching"}
             </TooltipButton>
-            {onOpenSetup ? (
-              <TooltipButton
-                className="btn-ghost min-h-7 px-2 text-xs"
-                disabled={busy || switching || armed || deciding}
-                reason={armed ? "Stop watching first" : "Busy"}
-                onClick={onOpenSetup}
-              >
-                Setup
-              </TooltipButton>
-            ) : null}
             {inAlign ? (
               <>
                 <TooltipButton
@@ -362,7 +326,52 @@ export function LivePage({
                 >
                   Start over
                 </TooltipButton>
+                <TooltipButton
+                  className="btn-ghost min-h-7 px-2 text-xs"
+                  disabled={busy}
+                  title="Leave Align (Esc)"
+                  onClick={() => run(() => postAction("close_call"))}
+                >
+                  Cancel
+                </TooltipButton>
               </>
+            ) : (
+              <TooltipButton
+                className="btn-secondary min-h-7 px-3 text-xs"
+                disabled={!ready || busy || switching || deciding}
+                reason={
+                  !ready
+                    ? "Pick a demo (or turn on cameras) first"
+                    : deciding
+                      ? "Still deciding…"
+                      : "Busy"
+                }
+                title="Mark far + near posts (keyboard A). Works on demo clips."
+                onClick={() =>
+                  run(async () => {
+                    if (armed) await postAction("disarm");
+                    await postAction("align_start");
+                  }, "Tap the posts")
+                }
+              >
+                A · Align
+              </TooltipButton>
+            )}
+            {onOpenSetup && mode !== "demo" ? (
+              <TooltipButton
+                className="btn-ghost min-h-7 px-2 text-xs"
+                disabled={busy || switching || armed || deciding || inAlign}
+                reason={
+                  inAlign
+                    ? "Finish or cancel Align first"
+                    : armed
+                      ? "Stop watching first"
+                      : "Busy"
+                }
+                onClick={onOpenSetup}
+              >
+                Setup
+              </TooltipButton>
             ) : null}
           </div>
         ) : null}
@@ -375,13 +384,7 @@ export function LivePage({
           label="L"
           src={leftSrc}
           active={inAlign && state?.align_step?.side === "L"}
-          emptyText={
-            switching
-              ? "Opening…"
-              : ready
-                ? "Waiting for picture…"
-                : "Choose Demo or My cameras"
-          }
+          emptyText={switching ? "Opening…" : ready ? "" : "No source"}
           onClickFrame={
             inAlign
               ? (x, y, viewW, viewH) =>
@@ -396,13 +399,7 @@ export function LivePage({
           label="R"
           src={rightSrc}
           active={inAlign && state?.align_step?.side === "R"}
-          emptyText={
-            switching
-              ? "Opening…"
-              : ready
-                ? "Waiting for picture…"
-                : "Choose Demo or My cameras"
-          }
+          emptyText={switching ? "Opening…" : ready ? "" : "No source"}
           onClickFrame={
             inAlign
               ? (x, y, viewW, viewH) =>

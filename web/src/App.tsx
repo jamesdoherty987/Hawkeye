@@ -132,14 +132,31 @@ export default function App() {
         if (key === "escape") void postAction("close_call").catch(() => undefined);
         return;
       }
+      if (key === "a") {
+        e.preventDefault();
+        if (state?.phase === "align") return;
+        void (async () => {
+          try {
+            if (state?.detect_armed) await postAction("disarm");
+            await postAction("align_start");
+          } catch {
+            /* toast comes from Live if needed */
+          }
+        })();
+        return;
+      }
       if (key === "d") void postAction(state?.detect_armed ? "disarm" : "arm").catch(() => undefined);
-      if (key === "escape") void postAction("close_call").catch(() => undefined);
+      if (key === "escape") {
+        if (state?.phase === "align") {
+          void postAction("close_call").catch(() => undefined);
+          return;
+        }
+        void postAction("close_call").catch(() => undefined);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [tab, state?.detect_armed, state?.phase]);
-
-  const needsSetup = state != null && !state.aligned;
 
   const page = useMemo(() => {
     if (showAdvancedCalib) {
@@ -203,10 +220,9 @@ export default function App() {
         onToast={pushToast}
         onOpenLabel={() => setTab("label")}
         onOpenSetup={() => setTab("setup")}
-        needsSetup={needsSetup}
       />
     );
-  }, [tab, state, leftSrc, rightSrc, pushToast, showAdvancedCalib, needsSetup]);
+  }, [tab, state, leftSrc, rightSrc, pushToast, showAdvancedCalib]);
 
   const fullBleed = tab === "live" || (tab === "train" && !showAdvancedCalib);
 

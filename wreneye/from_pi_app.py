@@ -1560,16 +1560,22 @@ def run_from_pi(
                             align_wh=(align_w, align_h),
                         )
                     n_fr = max(0, len(last_event.frames_l) - 1)
+                    fd = last_event.dets[-1] if last_event.dets else None
                     ui.paint_triangulation_trail(
                         call_l, getattr(last_event, "frame_uv_l", None), n_fr,
                         crossing_uv=getattr(last_event, "crossing_uv_l", None),
+                        endpoint_uv=ui._det_center_uv(
+                            getattr(fd, "det_l", None) if fd else None
+                        ),
                     )
                     ui.paint_triangulation_trail(
                         call_r, getattr(last_event, "frame_uv_r", None), n_fr,
                         crossing_uv=getattr(last_event, "crossing_uv_r", None),
+                        endpoint_uv=ui._det_center_uv(
+                            getattr(fd, "det_r", None) if fd else None
+                        ),
                     )
-                    if last_event.dets:
-                        fd = last_event.dets[-1]
+                    if fd is not None:
                         ui.paint_ball_det(call_l, fd.det_l)
                         ui.paint_ball_det(call_r, fd.det_r)
                 else:

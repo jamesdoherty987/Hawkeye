@@ -386,7 +386,7 @@ def should_open_instant_replay(result) -> bool:
 
 # Rebuilt only when clip size / align changes — stamping every replay frame
 # used to rebuild the full plane and made Call play at ~1 fps.
-_REPLAY_OV_CACHE: dict = {"key": None, "l": None, "r": None, "ver": 5}
+_REPLAY_OV_CACHE: dict = {"key": None, "l": None, "r": None, "ver": 7}
 
 
 def _scale_click_pts(
@@ -642,16 +642,23 @@ def build_replay_sbs_cache(
         frame_xyz = getattr(result, "frame_xyz", None) or []
         if i < len(frame_xyz):
             xyz = frame_xyz[i]
+        det_l = det_r = None
+        if i < len(dets):
+            fd = dets[i]
+            det_l = getattr(fd, "det_l", None)
+            det_r = getattr(fd, "det_r", None)
         ui.paint_triangulation_trail(
             fl, uv_l, i, crossing_uv=cross_l,
+            endpoint_uv=ui._det_center_uv(det_l),
         )
         ui.paint_triangulation_trail(
             fr, uv_r, i, crossing_uv=cross_r,
+            endpoint_uv=ui._det_center_uv(det_r),
         )
-        if i < len(dets):
-            fd = dets[i]
-            ui.paint_ball_det(fl, getattr(fd, "det_l", None), xyz=xyz)
-            ui.paint_ball_det(fr, getattr(fd, "det_r", None), xyz=xyz)
+        if det_l is not None:
+            ui.paint_ball_det(fl, det_l, xyz=xyz)
+        if det_r is not None:
+            ui.paint_ball_det(fr, det_r, xyz=xyz)
         out.append(plane.side_by_side_full(fl, fr)[0])
     return out
 
@@ -704,10 +711,21 @@ def bake_replay_overlays(
     for i in range(n):
         fl, fr = out_l[i], out_r[i]
         xyz = frame_xyz[i] if i < len(frame_xyz) else None
-        ui.paint_triangulation_trail(fl, uv_l, i, crossing_uv=cross_l)
-        ui.paint_triangulation_trail(fr, uv_r, i, crossing_uv=cross_r)
+        det_l = det_r = None
         if i < len(dets):
             fd = dets[i]
-            ui.paint_ball_det(fl, getattr(fd, "det_l", None), xyz=xyz)
-            ui.paint_ball_det(fr, getattr(fd, "det_r", None), xyz=xyz)
+            det_l = getattr(fd, "det_l", None)
+            det_r = getattr(fd, "det_r", None)
+        ui.paint_triangulation_trail(
+            fl, uv_l, i, crossing_uv=cross_l,
+            endpoint_uv=ui._det_center_uv(det_l),
+        )
+        ui.paint_triangulation_trail(
+            fr, uv_r, i, crossing_uv=cross_r,
+            endpoint_uv=ui._det_center_uv(det_r),
+        )
+        if det_l is not None:
+            ui.paint_ball_det(fl, det_l, xyz=xyz)
+        if det_r is not None:
+            ui.paint_ball_det(fr, det_r, xyz=xyz)
     return out_l, out_r

@@ -38,7 +38,6 @@ export function StatusChips({
     <span className="flex items-center gap-2 text-[11px] tabular-nums">
       <span className={`font-medium ${modeClass}`}>{modeLabel}</span>
       <span className="text-mist-500">{fps > 0 ? `${fps.toFixed(0)} fps` : "—"}</span>
-      {!state?.aligned ? <span className="text-amber-warn">Setup needed</span> : null}
     </span>
   );
 }

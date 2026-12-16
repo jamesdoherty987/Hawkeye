@@ -21,6 +21,7 @@ Usage
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 from dataclasses import dataclass, field
@@ -98,6 +99,7 @@ class CamTrackState:
     last_wh: tuple[float, float] | None = None
     last_conf: float = 0.25
     _pred: tuple[float, float] | None = None
+    _last_xy: tuple[float, float] | None = None
 
     def reset(self) -> None:
         self.kalman.reset()
@@ -108,6 +110,7 @@ class CamTrackState:
         self.last_wh = None
         self.last_conf = 0.25
         self._pred = None
+        self._last_xy = None
 
     def begin_frame(self, time_s: float) -> tuple[tuple[float, float] | None, float]:
         if self.flight.can_predict():
@@ -127,7 +130,12 @@ class CamTrackState:
         self._pred = prediction
         return prediction, self.kalman.search_radius(base_radius=KALMAN_SEARCH_RADIUS)
 
-    def _coast_det(self, frame_hw: tuple[int, int] | None = None):
+    def _coast_det(
+        self,
+        frame_hw: tuple[int, int] | None = None,
+        *,
+        last_xy: tuple[float, float] | None = None,
+    ):
         """Keep the yellow box on the predicted path through brief misses."""
         if self.last_wh is None:
             return None
@@ -137,10 +145,12 @@ class CamTrackState:
         cx, cy = float(pred[0]), float(pred[1])
         if frame_hw is not None:
             fh, fw = int(frame_hw[0]), int(frame_hw[1])
-            m = KALMAN_OUT_MARGIN_PX
             # Ball left the picture — don't leave a zombie box on the last spot
-            if cx < -m or cy < -m or cx > fw + m or cy > fh + m:
+            if cx < 0.0 or cy < 0.0 or cx > float(fw - 1) or cy > float(fh - 1):
                 return None
+        # Never park on the last centre (wall exit / lost lock)
+        if last_xy is not None and math.hypot(cx - last_xy[0], cy - last_xy[1]) < 10.0:
+            return None
         w, h = self.last_wh
         xyxy = np.array(
             [cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h],
@@ -158,7 +168,7 @@ class CamTrackState:
         if pick is None:
             self.misses += 1
             self.source = ""
-            coast = self._coast_det(frame_hw)
+            coast = self._coast_det(frame_hw, last_xy=self._last_xy)
             # Near-static coast usually means lost lock, not a brief occlusion
             hold = KALMAN_MAX_MISSES
             if coast is None or float(self.kalman.speed_px) < 2.0:
@@ -166,6 +176,7 @@ class CamTrackState:
             if coast is None or self.misses > hold:
                 self.reset()
                 return None
+            self._last_xy = (float(coast[0]), float(coast[1]))
             return coast
 
         cx, cy = float(pick.cx), float(pick.cy)
@@ -177,6 +188,7 @@ class CamTrackState:
             max(4.0, float(pick.y2 - pick.y1)),
         )
         self.last_conf = float(pick.conf)
+        self._last_xy = (cx, cy)
         if self.flight.point_count > 0:
             last_t = self.flight._points[-1][0]
             if abs(time_s - last_t) <= 1e-6:

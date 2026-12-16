@@ -1452,10 +1452,10 @@ def draw_mouth_sheet_2d(
     """
     See-through mouth net: cross-strings only (no solid fill).
 
-    Horizontals are projective rungs on the two yellow post lines. Under the
-    bar those yellow lines are continued *off-frame* (same tip→bot direction
-    as the painted posts) so lower rungs stay on-plane even when only a side
-    edge of the mouth is visible.
+    Horizontals are projective rungs on the two yellow post lines (same f on
+    both uprights). Under the bar, f>1 continues past the bar clicks — including
+    off-frame — so lower rungs stay glued to the imaginary posts instead of
+    collapsing onto the far-post frame-exit when that bar mark is near the edge.
     """
     _ = (bar_thick, blend)
     h, w = img.shape[:2]
@@ -1531,39 +1531,14 @@ def draw_mouth_sheet_2d(
     exit0 = _ray_hit_border(t0, b0)
     exit1 = _ray_hit_border(t1, b1)
 
-    def _yellow_past_bar(tip: np.ndarray, bot: np.ndarray, y_target: float) -> np.ndarray:
-        """
-        Continue the yellow tip→bot line to an (possibly off-screen) y.
-
-        This is the imaginary post below the frame — x may leave left/right.
-        """
-        d = bot - tip
-        n = float(np.linalg.norm(d))
-        if n < 1e-6:
-            return np.array([float(bot[0]), float(y_target)], dtype=np.float64)
-        u = d / n
-        if abs(float(u[1])) < 1e-9:
-            # Horizontal in image — just push along the post direction
-            return bot + (0.75 * max(float(h), float(w))) * u
-        s = (float(y_target) - float(bot[1])) / float(u[1])
-        if s < 1.0:
-            # Ray not going toward y_target — still extend ground-ward a lot
-            s = 0.75 * max(float(h), float(w))
-        return bot + s * u
-
-    # Imaginary yellow ends at the bottom edge (x may be off left/right).
-    # Must NOT go past y=h — then whole rungs sit under the frame and vanish.
-    far0 = _yellow_past_bar(t0, b0, float(h - 1))
-    far1 = _yellow_past_bar(t1, b1, float(h - 1))
-
     # Outer yellow-aligned edges: sky + under-bar (same line, no kink)
     _seg(apex, b0, COL_MOUTH_GRID, 1)
     _seg(apex, b1, COL_MOUTH_GRID, 1)
     _seg(b0, exit0, COL_MOUTH_GRID, 1)
     _seg(b1, exit1, COL_MOUTH_GRID, 1)
 
-    # Radial strings: upper apex→bar, under-bar along the same apex ray
-    n_long = 7
+    # Sparse radial strings (keep light — not a dense net)
+    n_long = 4
     for i in range(1, n_long):
         t = i / float(n_long)
         through = b0 + t * (b1 - b0)
@@ -1571,24 +1546,34 @@ def draw_mouth_sheet_2d(
         _seg(apex, through, COL_MOUTH_GRID, 1)
         _seg(through, ground, COL_MOUTH_GRID, 1)
 
-    # Upper mouth rungs (VP → bar)
-    n_upper = max(4, int(rungs) // 2)
-    for i in range(1, n_upper):
-        f = i / float(n_upper)
+    # Same sparse df on both cams (3 rungs above the bar). Under-bar keeps
+    # that step and continues until the rung leaves the frame.
+    _ = rungs
+    n_upper = 3
+    df = 1.0 / float(n_upper + 1)
+    for i in range(1, n_upper + 1):
+        f = i * df
         _seg(_on_yellow(b0, f), _on_yellow(b1, f), COL_MOUTH_GRID, 1)
+    _seg(_on_yellow(b0, 1.0), _on_yellow(b1, 1.0), COL_MOUTH_GRID, 1)
 
-    # Under-bar horizontals: same fraction along both imaginary yellow extensions
-    # (bar → bottom-edge point on that yellow line). Space by pixel room so the
-    # strip under the bar is actually filled — not one lonely rung.
-    bar_y = 0.5 * (float(b0[1]) + float(b1[1]))
-    pixel_room = float(h - 1) - bar_y
-    if pixel_room >= 6.0:
-        n_under = max(4, min(8, int(round(pixel_room / 40.0))))
-        for i in range(1, n_under + 1):
-            t = i / float(n_under)
-            p0 = b0 + t * (far0 - b0)
-            p1 = b1 + t * (far1 - b1)
+    miss_streak = 0
+    f = 1.0 + df
+    for _ in range(48):
+        p0 = _on_yellow(b0, f)
+        p1 = _on_yellow(b1, f)
+        clipped = _clip_segment_to_image(
+            (float(p0[0]), float(p0[1])),
+            (float(p1[0]), float(p1[1])),
+            w, h,
+        )
+        if clipped is None:
+            miss_streak += 1
+            if miss_streak >= 2:
+                break
+        else:
+            miss_streak = 0
             _seg(p0, p1, COL_MOUTH_GRID, 1)
+        f += df
 
 
 def draw_post_ray(

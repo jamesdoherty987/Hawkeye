@@ -700,7 +700,9 @@ def _build_trail_uvs(
     pinned: list[bool] = []
     for i, fd in enumerate(dets):
         det = fd.det_l if side == "l" else fd.det_r
-        uv = _uv_from_det(det)
+        # min_conf=0 — any painted yellow box must anchor the trail (wall
+        # bounce / low-conf frames still show a box).
+        uv = _uv_from_det(det, min_conf=0.0)
         from_det = uv is not None
         if uv is None and P is not None:
             raw = None
@@ -715,9 +717,10 @@ def _build_trail_uvs(
         pinned.append(from_det)
 
     cleaned = _reject_uv_outliers(raw_uvs)
-    pinned = [bool(pinned[i] and cleaned[i] is not None) for i in range(len(cleaned))]
-    for i, is_pin in enumerate(pinned):
-        if is_pin and raw_uvs[i] is not None:
+    # Always keep real det centres. Outlier reject treats wall bounces as
+    # teleports and used to clear the pin — then the trail missed the box.
+    for i in range(len(cleaned)):
+        if pinned[i] and raw_uvs[i] is not None:
             cleaned[i] = (float(raw_uvs[i][0]), float(raw_uvs[i][1]))
     filled = _fill_uv_gaps(cleaned)
     return _smooth_trail_uvs(filled, pinned=pinned)
@@ -1954,44 +1957,61 @@ class _BallSideTrack:
         *,
         frame_hw: tuple[int, int] | None = None,
     ) -> tuple | None:
-        """Keep box only after firm confirm; snap to nearby motion when possible."""
+        """
+        Keep box only after firm confirm when the ball is still in play.
+
+        Coast box MUST move away from the last centre — wall debris / quiet
+        scenes must never park the yellow box on the last seen spot.
+        """
         if self.last is None or not self.confirmed:
             return None
         if motion is not None and motion.ready and motion.shake:
             self.reset()
             return None
         if self._pred is None:
-            # No motion prediction — never freeze the last box in place
             self.reset()
             return None
 
+        lx = float(self.last[0])
+        ly = float(self.last[1])
         cx, cy = float(self._pred[0]), float(self._pred[1])
-        _, _, conf, lxy = self.last
+        _, _, conf, _lxy = self.last
 
         if frame_hw is not None:
             fh, fw = int(frame_hw[0]), int(frame_hw[1])
-            margin = 12.0
-            if cx < -margin or cy < -margin or cx > fw + margin or cy > fh + margin:
+            if cx < 0.0 or cy < 0.0 or cx > float(fw - 1) or cy > float(fh - 1):
                 self.reset()
                 return None
 
-        if motion is not None and _real_scene_motion(motion):
-            lov = box_overlaps_motion(
-                float(lxy[0]), float(lxy[1]), float(lxy[2]), float(lxy[3]),
-                motion.blobs,
-            )
+        has_motion = motion is not None and _real_scene_motion(motion)
+        if has_motion:
             snapped = self._snap_to_motion(cx, cy, motion)
-            if snapped is not None:
-                cx, cy = snapped
-            elif lov < OFFLINE_MOTION_OVERLAP_TRACK:
-                # Clear mover elsewhere, lock not on it — drop
+            if snapped is None:
+                # YOLO miss + no ball-like mover under the pred → gone
                 self.reset()
                 return None
+            cx, cy = snapped
+        elif self.kalman.speed_px < OFFLINE_MIN_SPEED_PX * 3.0:
+            self.reset()
+            return None
+
+        # Hard rule: never emit a coast box that sits on the last centre
+        if math.hypot(cx - lx, cy - ly) < 10.0:
+            self.reset()
+            return None
 
         if self.ema_w <= 1.0:
             hw = hh = 12.0
         else:
             hw, hh = 0.5 * self.ema_w, 0.5 * self.ema_h
+        if frame_hw is not None:
+            fh, fw = int(frame_hw[0]), int(frame_hw[1])
+            x1, y1, x2, y2 = cx - hw, cy - hh, cx + hw, cy + hh
+            vis_w = max(0.0, min(x2, float(fw)) - max(x1, 0.0))
+            vis_h = max(0.0, min(y2, float(fh)) - max(y1, 0.0))
+            if vis_w * vis_h < 0.25 * (2.0 * hw) * (2.0 * hh):
+                self.reset()
+                return None
         xyxy = np.array([cx - hw, cy - hh, cx + hw, cy + hh], dtype=np.float64)
         out = (float(cx), float(cy), float(conf), xyxy)
         self.last = out
@@ -2004,11 +2024,10 @@ class _BallSideTrack:
         frame_hw: tuple[int, int] | None = None,
     ) -> tuple | None:
         self.misses += 1
-        # Provisional tracks die fast; firm tracks get a longer hold
-        hold = TRAJ_NEED_FRAMES + 2 if not self.confirmed else OFFLINE_HOLD_MISSES
-        # Lost + barely moving → ball likely left frame; don't linger
-        if self.kalman.speed_px < OFFLINE_MIN_SPEED_PX:
-            hold = min(hold, 4)
+        # Brief hold for mid-flight YOLO flicker only
+        hold = TRAJ_NEED_FRAMES + 2 if not self.confirmed else min(OFFLINE_HOLD_MISSES, 6)
+        if self.kalman.speed_px < OFFLINE_MIN_SPEED_PX * 2.0:
+            hold = min(hold, 1)
         if self.misses > hold:
             self.reset()
             return None
@@ -2294,6 +2313,44 @@ def _pick_stereo_pair(
     return pick_l, pick_r, False
 
 
+def _clear_exit_freeze_boxes(
+    dets: list[FrameDet],
+    *,
+    freeze_px: float = 10.0,
+) -> None:
+    """
+    Drop trailing boxes that sit on the last in-frame centre after the ball
+    left. Coast/YOLO can re-lock wall debris at that spot for several frames.
+    """
+    for side in ("l", "r"):
+        centres: list[tuple[int, float, float]] = []
+        for i, fd in enumerate(dets):
+            det = fd.det_l if side == "l" else fd.det_r
+            if det is None:
+                continue
+            try:
+                centres.append((i, float(det[0]), float(det[1])))
+            except (TypeError, ValueError, IndexError):
+                continue
+        if len(centres) < 2:
+            continue
+        # Last sample that still moved ≥ freeze_px from the previous hit
+        last_move_k = 0
+        for k in range(1, len(centres)):
+            _i, x, y = centres[k]
+            _pi, px, py = centres[k - 1]
+            if math.hypot(x - px, y - py) >= freeze_px:
+                last_move_k = k
+        # Keep that last real sighting; drop trailing parked duplicates
+        for k in range(last_move_k + 1, len(centres)):
+            fi = centres[k][0]
+            old = dets[fi]
+            if side == "l":
+                dets[fi] = FrameDet(det_l=None, det_r=old.det_r)
+            else:
+                dets[fi] = FrameDet(det_l=old.det_l, det_r=None)
+
+
 def track_clip_quality(
     frames_l: list[np.ndarray],
     frames_r: list[np.ndarray],
@@ -2468,12 +2525,6 @@ def track_clip_quality(
             if pick_r is not None
             else track_r.miss(res_r, frame_hw=hw_r)
         )
-        # Coast only after a firm (trajectory + stereo) lock
-        if last_det_l is None and track_l.confirmed:
-            last_det_l = track_l.coast(res_l, frame_hw=hw_l)
-        if last_det_r is None and track_r.confirmed:
-            last_det_r = track_r.coast(res_r, frame_hw=hw_r)
-
         def _apply_confirm_backfill(track: _BallSideTrack, side: str, trail: list) -> None:
             # 1) YOLO provisional boxes from the lock build-up
             for fi, box in track.take_backfill_boxes():
@@ -2528,6 +2579,8 @@ def track_clip_quality(
         if last_det_l is not None and last_det_r is not None:
             hits_both += 1
         dets.append(FrameDet(det_l=last_det_l, det_r=last_det_r))
+
+    _clear_exit_freeze_boxes(dets)
 
     stats = {
         "n": n,

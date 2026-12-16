@@ -161,6 +161,7 @@ class WebSession:
         self._replay_accum = 0.0
         self._last_frame_push = 0.0
         self._capture_paused = False
+        self._live_post_ov: dict[str, Any] = {"key": None, "l": None, "r": None}
 
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -492,6 +493,13 @@ class WebSession:
                     fl = det_l.overlay_bgr
                 if det_r.overlay_bgr is not None:
                     fr = det_r.overlay_bgr
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Subtle yellow posts on live / demo (not during Align clicks)
+        if self.phase != "align" and bool(get_settings().show_plane):
+            try:
+                self._stamp_live_posts(fl, fr)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -883,6 +891,83 @@ class WebSession:
         result.clip_fps = 15.0
         result.dets = list(dets)
         return result
+
+    def _stamp_live_posts(self, fl: np.ndarray, fr: np.ndarray) -> None:
+        """Draw muted yellow uprights onto live frames (in place)."""
+        if not (self.aligned or self.plane_snap):
+            return
+        kw = self._replay_plane_kwargs([fl], [fr])
+        if not kw:
+            return
+        from wreneye.app_common import pin_from_clicks
+
+        hl, wl = fl.shape[:2]
+        hr, wr = fr.shape[:2]
+        clicks = kw["clicks"]
+        baseline = float(kw["baseline"])
+        extend_up = float(kw["extend_up"])
+        half = baseline / 2.0
+        key = (
+            hl, wl, hr, wr,
+            round(baseline, 4),
+            len(clicks.far_l), len(clicks.near_l),
+            len(clicks.far_r), len(clicks.near_r),
+            id(kw.get("snap_l")), id(kw.get("snap_r")),
+        )
+        cache = self._live_post_ov
+        if cache.get("key") != key or cache.get("l") is None or cache.get("r") is None:
+            Po1, Po2 = kw["Po1"], kw["Po2"]
+            pos_ol, pos_or = kw["pos_ol"], kw["pos_or"]
+            sn_l, sn_r = kw.get("snap_l"), kw.get("snap_r")
+            vp_l = plane.resolve_post_vp(Po1, clicks.far_l, clicks.near_l)
+            vp_r = plane.resolve_post_vp(Po2, clicks.far_r, clicks.near_r)
+            pin_l = pin2_l = pin_r = pin2_r = None
+            pin_xl = pin2_xl = pin_xr = pin2_xr = None
+            if len(clicks.far_l) >= 2:
+                pin_l, pin_xl = pin_from_clicks(
+                    Po1, clicks.far_l, baseline, extend_up, +half,
+                )
+            if len(clicks.near_l) >= 2:
+                pin2_l, pin2_xl = pin_from_clicks(
+                    Po1, clicks.near_l, baseline, extend_up, -half,
+                )
+            if len(clicks.far_r) >= 2:
+                pin_r, pin_xr = pin_from_clicks(
+                    Po2, clicks.far_r, baseline, extend_up, -half,
+                )
+            if len(clicks.near_r) >= 2:
+                pin2_r, pin2_xr = pin_from_clicks(
+                    Po2, clicks.near_r, baseline, extend_up, +half,
+                )
+            cache["l"] = plane.build_plane_overlay(
+                (hl, wl), Po1, baseline, extend_up,
+                pos_ol, pos_or, "L", affine=sn_l,
+                posts_only=True, compact=True,
+                pin_uv=pin_l, pin_post_x=pin_xl, pin_vp=vp_l,
+                pin2_uv=pin2_l, pin2_post_x=pin2_xl,
+            )
+            cache["r"] = plane.build_plane_overlay(
+                (hr, wr), Po2, baseline, extend_up,
+                pos_ol, pos_or, "R", affine=sn_r,
+                posts_only=True, compact=True,
+                pin_uv=pin_r, pin_post_x=pin_xr, pin_vp=vp_r,
+                pin2_uv=pin2_r, pin2_post_x=pin2_xr,
+            )
+            cache["key"] = key
+
+        # Soft blend — live posts stay subtle vs bright Align / replay yellow
+        alpha = 0.38
+        for frame, ov in ((fl, cache["l"]), (fr, cache["r"])):
+            if ov is None or ov.shape[:2] != frame.shape[:2]:
+                continue
+            mask = ov.any(axis=2)
+            if not mask.any():
+                continue
+            base = frame[mask].astype(np.float32)
+            over = ov[mask].astype(np.float32)
+            frame[mask] = np.clip(
+                base * (1.0 - alpha) + over * alpha, 0, 255,
+            ).astype(np.uint8)
 
     def _replay_plane_kwargs(
         self,
@@ -1387,6 +1472,7 @@ class WebSession:
         )
         self.plane_snap = plane.load_plane() or {"ok": True}
         self.aligned = True
+        self._live_post_ov = {"key": None, "l": None, "r": None}
         with self._lock:
             self.phase = "watching"
         LOG.action(f"Plane saved → {plane.PLANE_PATH}", detail=note)

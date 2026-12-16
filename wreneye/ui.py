@@ -212,12 +212,30 @@ def _catmull_rom_polyline(
     return out if out else pts
 
 
+def _det_center_uv(det) -> tuple[float, float] | None:
+    """xyxy midpoint — same centre paint_ball_det uses (any conf)."""
+    if det is None:
+        return None
+    try:
+        xyxy = det[3]
+        return (
+            0.5 * (float(xyxy[0]) + float(xyxy[2])),
+            0.5 * (float(xyxy[1]) + float(xyxy[3])),
+        )
+    except (TypeError, ValueError, IndexError):
+        try:
+            return float(det[0]), float(det[1])
+        except (TypeError, ValueError, IndexError):
+            return None
+
+
 def paint_triangulation_trail(
     img: np.ndarray,
     frame_uvs: list | None,
     frame_i: int,
     *,
     crossing_uv: tuple[float, float] | None = None,
+    endpoint_uv: tuple[float, float] | None = None,
     color: tuple[int, int, int] = (0, 220, 255),
     crossing_color: tuple[int, int, int] = (0, 255, 80),
 ) -> None:
@@ -225,7 +243,8 @@ def paint_triangulation_trail(
     Draw the ball path up to this replay frame.
 
     UVs are decide-time yellow-box centres. Smooth curve still passes through
-    each centre; current-frame dot stays on the exact ball centre.
+    each centre; current-frame tip is forced to `endpoint_uv` (box centre)
+    whenever a detection exists — including wall bounces / big jumps.
     """
     if img is None:
         return
@@ -239,8 +258,26 @@ def paint_triangulation_trail(
                 pts.append((int(round(uv[0])), int(round(uv[1]))))
             except (TypeError, ValueError, IndexError):
                 continue
+    # Always end on this frame's painted ball centre when we have one
+    if endpoint_uv is not None:
+        try:
+            ep = (int(round(endpoint_uv[0])), int(round(endpoint_uv[1])))
+            cur_in_trail = (
+                frame_uvs is not None
+                and 0 <= int(frame_i) < len(frame_uvs)
+                and frame_uvs[int(frame_i)] is not None
+            )
+            if cur_in_trail and pts:
+                pts[-1] = ep
+            elif pts:
+                pts.append(ep)
+            else:
+                pts = [ep]
+        except (TypeError, ValueError, IndexError):
+            pass
     if len(pts) >= 2:
-        # Break on huge jumps so a bad sample doesn't draw a reverse slash
+        # Break smooth curve on huge jumps (bad ID), but still stroke a
+        # straight connector so the trail always meets the next ball centre.
         seg: list[tuple[int, int]] = [pts[0]]
         for p in pts[1:]:
             if abs(p[0] - seg[-1][0]) + abs(p[1] - seg[-1][1]) > 420:
@@ -248,6 +285,7 @@ def paint_triangulation_trail(
                 if len(smooth) >= 2:
                     arr = np.array(smooth, dtype=np.int32).reshape(-1, 1, 2)
                     cv2.polylines(img, [arr], False, color, 2, cv2.LINE_AA)
+                cv2.line(img, seg[-1], p, color, 2, cv2.LINE_AA)
                 seg = [p]
             else:
                 seg.append(p)
@@ -255,6 +293,9 @@ def paint_triangulation_trail(
         if len(smooth) >= 2:
             arr = np.array(smooth, dtype=np.int32).reshape(-1, 1, 2)
             cv2.polylines(img, [arr], False, color, 2, cv2.LINE_AA)
+        elif len(seg) == 1 and len(pts) >= 2:
+            # Orphan tip after a jump — connector above already drew to it
+            pass
     # Soft trail breadcrumbs (skip current — drawn larger below)
     for p in pts[-10:-1]:
         cv2.circle(img, p, 2, color, -1, cv2.LINE_AA)
