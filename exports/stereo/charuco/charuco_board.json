@@ -1,0 +1,10 @@
+{
+  "cols": 9,
+  "rows": 6,
+  "square_m": 0.025,
+  "marker_m": 0.018,
+  "dict_name": "DICT_4X4_50",
+  "square_cols": 10,
+  "square_rows": 7,
+  "note": "ChArUco: checkerboard + ArUco markers for unique orientation."
+}

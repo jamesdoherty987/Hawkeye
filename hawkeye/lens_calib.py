@@ -4,6 +4,9 @@ Checkerboard lens calibration (once per camera) + undistort helpers.
 Run once when you build / change the rig:
   python -m hawkeye.lens_calib --left 0 --right 1
 
+Prefer ChArUco (checkerboard + ArUco markers) from the web Calibrate tab
+(`hawkeye.charuco_board`) — unique orientation, same lens_calib.json output.
+
 Saves exports/stereo/lens_calib.json. Align / Play load it automatically.
 Does NOT need to run every startup.
 """

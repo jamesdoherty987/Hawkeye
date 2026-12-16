@@ -1,0 +1,106 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+  --bg: #0a0b0e;
+  --panel: #111318;
+  --elev: #181b22;
+  --line: #2a2e38;
+  --text: #e6e8ee;
+  --muted: #7a8294;
+  --accent: #4aa3c8;
+  --ok: #3dbf6e;
+  --warn: #e8a645;
+  --bad: #e85a5a;
+  --radius: 0px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: "IBM Plex Sans", system-ui, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  background: #323744;
+  border-radius: 2px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex min-h-9 items-center justify-center gap-1.5 rounded-none px-3 text-sm font-medium tracking-tight transition disabled:cursor-not-allowed disabled:opacity-40;
+  }
+  .btn-primary {
+    @apply btn bg-pitch-500 text-ink-950 hover:bg-pitch-400;
+  }
+  .btn-secondary {
+    @apply btn border border-ink-600 bg-ink-800 text-mist-100 hover:bg-ink-700;
+  }
+  .btn-ghost {
+    @apply btn bg-transparent text-mist-300 hover:bg-ink-800 hover:text-mist-100;
+  }
+  .btn-danger {
+    @apply btn bg-coral-bad/15 text-coral-bad hover:bg-coral-bad/25;
+  }
+  .chip {
+    @apply inline-flex items-center gap-1 rounded-none border border-ink-600/80 bg-ink-800 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-mist-300;
+  }
+  .panel {
+    @apply rounded-none border border-ink-700 bg-ink-900;
+  }
+  .field {
+    @apply w-full rounded-none border border-ink-600 bg-ink-800 px-2.5 py-1.5 text-sm text-mist-100 placeholder:text-mist-500;
+  }
+  .label {
+    @apply mb-1 block text-[10px] font-medium uppercase tracking-wider text-mist-500;
+  }
+  .seg {
+    @apply flex shrink-0 rounded-none border border-ink-600 bg-ink-900 p-px;
+  }
+  .seg-item {
+    @apply min-h-7 rounded-none px-2.5 text-xs font-medium text-mist-500 transition hover:text-mist-100;
+  }
+  .seg-item-on {
+    @apply seg-item bg-ink-700 text-mist-100;
+  }
+}

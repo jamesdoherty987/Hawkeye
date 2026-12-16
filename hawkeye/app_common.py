@@ -638,6 +638,10 @@ def build_replay_sbs_cache(
                 snap_l=snap_l, snap_r=snap_r, clicks=clicks,
                 align_wh=align_wh,
             )
+        xyz = None
+        frame_xyz = getattr(result, "frame_xyz", None) or []
+        if i < len(frame_xyz):
+            xyz = frame_xyz[i]
         ui.paint_triangulation_trail(
             fl, uv_l, i, crossing_uv=cross_l,
         )
@@ -646,7 +650,64 @@ def build_replay_sbs_cache(
         )
         if i < len(dets):
             fd = dets[i]
-            ui.paint_ball_det(fl, getattr(fd, "det_l", None))
-            ui.paint_ball_det(fr, getattr(fd, "det_r", None))
+            ui.paint_ball_det(fl, getattr(fd, "det_l", None), xyz=xyz)
+            ui.paint_ball_det(fr, getattr(fd, "det_r", None), xyz=xyz)
         out.append(plane.side_by_side_full(fl, fr)[0])
     return out
+
+
+def bake_replay_overlays(
+    result,
+    *,
+    copy_frames: bool = True,
+    plane_kwargs: dict | None = None,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """
+    Paint goal plane (optional) + trail + yellow ball box onto each L/R frame.
+
+    plane_kwargs: args for bake_replay_planes / stamp_replay_planes when a
+    saved Align plane should show between the posts. Clean copies stay on
+    result.frames_*_clean.
+    """
+    from hawkeye import ui
+
+    src_l = list(getattr(result, "frames_l_clean", None) or getattr(result, "frames_l", None) or [])
+    src_r = list(getattr(result, "frames_r_clean", None) or getattr(result, "frames_r", None) or [])
+    n = min(len(src_l), len(src_r))
+    if n < 1:
+        return [], []
+
+    dets = list(getattr(result, "dets", None) or [])
+    uv_l = getattr(result, "frame_uv_l", None)
+    uv_r = getattr(result, "frame_uv_r", None)
+    cross_l = getattr(result, "crossing_uv_l", None)
+    cross_r = getattr(result, "crossing_uv_r", None)
+    frame_xyz = list(getattr(result, "frame_xyz", None) or [])
+    planes_baked = bool(getattr(result, "planes_baked", False))
+
+    out_l: list[np.ndarray] = []
+    out_r: list[np.ndarray] = []
+    for i in range(n):
+        fl = src_l[i].copy() if copy_frames else src_l[i]
+        fr = src_r[i].copy() if copy_frames else src_r[i]
+        out_l.append(fl)
+        out_r.append(fr)
+
+    # Posts + mouth sheet under the ball trail
+    if plane_kwargs and not planes_baked:
+        try:
+            bake_replay_planes(out_l, out_r, **plane_kwargs)
+            setattr(result, "planes_baked", True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"  ! Replay plane bake skipped: {exc}")
+
+    for i in range(n):
+        fl, fr = out_l[i], out_r[i]
+        xyz = frame_xyz[i] if i < len(frame_xyz) else None
+        ui.paint_triangulation_trail(fl, uv_l, i, crossing_uv=cross_l)
+        ui.paint_triangulation_trail(fr, uv_r, i, crossing_uv=cross_r)
+        if i < len(dets):
+            fd = dets[i]
+            ui.paint_ball_det(fl, getattr(fd, "det_l", None), xyz=xyz)
+            ui.paint_ball_det(fr, getattr(fd, "det_r", None), xyz=xyz)
+    return out_l, out_r

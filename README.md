@@ -17,7 +17,30 @@ pip install -r requirements.txt
 
 Copy `models/football_yolov8n.pt` onto the machine if you already trained.
 
-## Main app — three ways to run
+## Web UI (primary)
+
+React operator console — Live / Label / Calibrate / Settings, demo switching, Keep replay, ChArUco lens board.
+
+```bash
+# backend (API + WebSocket on :8787)
+pip install -r requirements.txt
+python -m hawkeye.web
+
+# frontend (dev — proxies to the API)
+cd web
+npm install
+npm run dev
+# open http://127.0.0.1:5173
+```
+
+Production: `cd web && npm run build`, then `python -m hawkeye.web` also serves `web/dist`.
+
+**Day-to-day testing:** Live → **Demo** → pick clip → **Play demo** → **Keep replay** or Discard → Next demo.  
+**Match day:** Live → **From Pi** or **Local cams** → Align → Arm → Keep interesting replays → Label tab for ground truth.
+
+The Qt shell (`python hawkeye.py`) remains available as a fallback.
+
+## Main app — three ways to run (Qt / CLI)
 
 ### 1) Local live (cams on this machine)
 
@@ -169,12 +192,13 @@ From-Pi clips land in `pi_events` (TCP inbox / share); keep a replay with **K** 
 
 | Folder | Purpose |
 |--------|---------|
-| `hawkeye/` | Product code — live app, event pipeline, stereo, UI |
+| `hawkeye/` | Product code — live app, event pipeline, stereo, web API |
+| `web/` | React UI (Vite + TypeScript + Tailwind) |
 | `tools/` | Technique tests & offline utilities |
 | `training/` | Model training |
 | `dataset/` | Images / videos / YOLO export |
 | `models/` | Weights |
-| `exports/` | Plane JSON, event clips, recordings |
+| `exports/` | Plane JSON, event clips, recordings, labels, ChArUco board |
 
 ## Tools (optional)
 

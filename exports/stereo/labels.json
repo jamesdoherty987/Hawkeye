@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "labels": {
+    "initial_test_for_the_new_plane_z_0_20261216_134234_goal": {
+      "label": "goal",
+      "note": "Tester",
+      "source": "saved",
+      "auto_call": "goal",
+      "call_correct": true,
+      "title": "Initial test for the new plane z=0"
+    }
+  }
+}

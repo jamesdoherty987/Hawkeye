@@ -33,6 +33,7 @@ class DemoClip:
         return self.path / "right.mp4"
 
     def label(self) -> str:
+        """Picker label: clip folder + expected call in plain English."""
         tag = _call_display(self.call)
         return f"{self.name}  ({tag})" if tag else self.name
 
@@ -40,7 +41,11 @@ class DemoClip:
 def _call_display(call: str) -> str:
     c = (call or "").strip().lower()
     if c in ("no_cross", "no_goal"):
-        return "NO GOAL"
+        return "NO POINT"
+    if c in ("goal", "point"):
+        return "POINT"
+    if c in ("post", "on_post"):
+        return "OFF THE POST"
     if not c:
         return ""
     return c.upper().replace("_", " ")

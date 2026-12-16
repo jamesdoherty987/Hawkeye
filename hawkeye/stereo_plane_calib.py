@@ -72,6 +72,7 @@ import platform
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -2551,6 +2552,148 @@ def estimate_posts_from_clicks(
         f"[{far_note}; {near_note}]"
     )
     return (baseline, left_x, right_x), note
+
+
+@dataclass
+class GoalPlaneFrame:
+    """
+    Rigid map from camera-world XYZ → Align goal-plane coordinates.
+
+    After Align, the yellow posts/mouth define the physical goal plane.
+    Ball XYZ are expressed here so Z=0 is that whole plane (posts + mouth),
+    X runs left→right along the mouth, Y is up in the plane.
+    """
+
+    origin: np.ndarray
+    axes: np.ndarray  # 3×3, rows = unit X,Y,Z in world
+    baseline_m: float
+    note: str = ""
+
+    def to_local(self, xyz: np.ndarray | tuple[float, float, float]) -> np.ndarray:
+        p = np.asarray(xyz, dtype=np.float64).reshape(3)
+        return self.axes @ (p - self.origin)
+
+    def to_world(self, xyz_local: np.ndarray | tuple[float, float, float]) -> np.ndarray:
+        p = np.asarray(xyz_local, dtype=np.float64).reshape(3)
+        return self.origin + self.axes.T @ p
+
+
+def _project_onto_plane(
+    p: np.ndarray, origin: np.ndarray, normal: np.ndarray,
+) -> np.ndarray:
+    d = float(np.dot(p - origin, normal))
+    return p - d * normal
+
+
+def fit_goal_plane_from_clicks(
+    clicks: ClickState,
+    P1: np.ndarray,
+    P2: np.ndarray,
+    *,
+    pos_l: np.ndarray | None = None,
+    pos_r: np.ndarray | None = None,
+    baseline_fallback: float = 1.83,
+) -> tuple[GoalPlaneFrame | None, str]:
+    """
+    Build a Z=0 frame from Align far/near post stereo marks.
+
+    Triangulates the post clicks with P1/P2, fits a plane through them, and
+    returns a frame where that plane is Z=0 (same plane the overlay draws).
+    """
+    if not clicks.both_posts_ready():
+        return None, "Need far+near marks on both cameras"
+
+    pts: list[np.ndarray] = []
+    far_pts: list[np.ndarray] = []
+    near_pts: list[np.ndarray] = []
+
+    def _pair(
+        pts_l: list[tuple[int, int]],
+        pts_r: list[tuple[int, int]],
+        bucket: list[np.ndarray],
+    ) -> None:
+        n = min(len(pts_l), len(pts_r), 2)
+        for i in range(n):
+            xyz = triangulate_3d(P1, P2, pts_l[i], pts_r[i])
+            if xyz is None:
+                continue
+            p = np.asarray(xyz, dtype=np.float64).reshape(3)
+            if not np.all(np.isfinite(p)):
+                continue
+            pts.append(p)
+            bucket.append(p)
+
+    _pair(clicks.far_l, clicks.far_r, far_pts)
+    _pair(clicks.near_l, clicks.near_r, near_pts)
+    if len(pts) < 3:
+        return None, f"Need ≥3 triangulated post marks (got {len(pts)})"
+    if not far_pts or not near_pts:
+        return None, "Need at least one stereo hit on far and near posts"
+
+    cloud = np.stack(pts, axis=0)
+    centroid = cloud.mean(axis=0)
+    _, _, vt = np.linalg.svd(cloud - centroid, full_matrices=False)
+    normal = vt[-1].astype(np.float64)
+    nlen = float(np.linalg.norm(normal))
+    if nlen < 1e-9:
+        return None, "Post marks are degenerate (no plane)"
+    normal = normal / nlen
+
+    # Cams should sit on the −Z side of the goal plane (behind the wood)
+    if pos_l is not None and pos_r is not None:
+        cam = 0.5 * (
+            np.asarray(pos_l, dtype=np.float64).reshape(3)
+            + np.asarray(pos_r, dtype=np.float64).reshape(3)
+        )
+        if float(np.dot(cam - centroid, normal)) > 0.0:
+            normal = -normal
+    else:
+        # Prefer world −Z if poses unknown (matches toml convention)
+        if float(normal[2]) > 0.0:
+            normal = -normal
+
+    far_m = np.mean(np.stack(far_pts, axis=0), axis=0)
+    near_m = np.mean(np.stack(near_pts, axis=0), axis=0)
+    far_m = _project_onto_plane(far_m, centroid, normal)
+    near_m = _project_onto_plane(near_m, centroid, normal)
+    origin = 0.5 * (far_m + near_m)
+
+    # X = left → right along the mouth
+    if float(far_m[0]) >= float(near_m[0]):
+        right_m, left_m = far_m, near_m
+    else:
+        right_m, left_m = near_m, far_m
+    x_axis = right_m - left_m
+    span = float(np.linalg.norm(x_axis))
+    if span < 0.05:
+        return None, f"Posts too close in 3D ({span:.3f}m) — cannot set mouth X"
+    x_axis = x_axis / span
+
+    # Z = plane normal with cams on −Z (behind wood); field / entering = +Z
+    z_axis = normal.copy()
+    y_axis = np.cross(z_axis, x_axis)
+    ylen = float(np.linalg.norm(y_axis))
+    if ylen < 1e-9:
+        return None, "Could not build plane up-axis"
+    y_axis = y_axis / ylen
+    x_axis = np.cross(y_axis, z_axis)
+    x_axis = x_axis / max(float(np.linalg.norm(x_axis)), 1e-12)
+
+    axes = np.stack([x_axis, y_axis, z_axis], axis=0)
+    baseline = float(span) if span >= 0.15 else float(baseline_fallback)
+    note = (
+        f"Align plane Z=0 from posts  mouth {baseline:.3f}m  "
+        f"n={len(pts)} marks"
+    )
+    return (
+        GoalPlaneFrame(
+            origin=origin.astype(np.float64),
+            axes=axes.astype(np.float64),
+            baseline_m=baseline,
+            note=note,
+        ),
+        note,
+    )
 
 
 def overlay_snap_to_clicks(

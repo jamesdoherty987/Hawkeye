@@ -1863,11 +1863,23 @@ def main() -> int:
                                     f"conf≤{track_conf:.2f}"
                                     f"{'' if stereo_gate else ', mono fallback'})"
                                 )
-                            # Posts / green at Z=0; cams at Z=−behind.
+                            # Z=0 = Align posts/mouth plane (same as yellow overlay)
+                            plane_frame = None
+                            if clicks.both_posts_ready():
+                                plane_frame, pnote = plane.fit_goal_plane_from_clicks(
+                                    clicks, Pb1, Pb2,
+                                    pos_l=pos_l, pos_r=pos_r,
+                                    baseline_fallback=baseline,
+                                )
+                                if plane_frame is None:
+                                    print(f"  ! Align plane fit skipped: {pnote}")
+                                else:
+                                    print(f"  · {pnote}")
                             ok = worker.submit(
                                 decide_dets, record.frames_l, record.frames_r,
                                 Pb1, Pb2, pos_l, pos_r, baseline, decide_fps,
                                 z_plane=0.0,
+                                plane_frame=plane_frame,
                                 quality_retrack=do_retrack,
                                 model=model if do_retrack else None,
                                 ball_classes=ball_classes,

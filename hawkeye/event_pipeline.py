@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 from collections import deque
@@ -123,6 +124,8 @@ class EventResult:
     saved_path: str | None = None
     message: str = ""
     clip_fps: float = 0.0  # source capture rate for replay timing
+    confidence: float = 0.0  # 0–100 call confidence
+    confidence_note: str = ""
 
 
 def shrink(frame: np.ndarray, scale: float) -> np.ndarray:
@@ -244,15 +247,98 @@ def _call_to_event(call: str) -> EventCall | None:
 
 def _banner_for(call: EventCall, n_stereo: int) -> str:
     if call == EventCall.GOAL:
-        return "GOAL"
+        return "POINT"
     if call == EventCall.WIDE:
         return "WIDE"
     if call == EventCall.POST:
-        return "ON POST"
+        return "OFF THE POST"
     if n_stereo == 0:
         # Not a stereo bug by itself — ball never locked in BOTH cams for 3D
-        return "NO 3D"
-    return "NO GOAL"
+        return "NO DEPTH"
+    return "NO POINT"
+
+
+def _score_call_confidence(
+    call: EventCall,
+    *,
+    crossing: tuple[float, float, float] | None,
+    baseline: float,
+    n_stereo: int,
+    n_frames: int,
+    dets: list[FrameDet],
+    cross_i_a: int | None,
+    cross_i_b: int | None,
+    plane_frame_ok: bool,
+) -> tuple[float, str]:
+    """
+    0–100 confidence for the final Call.
+
+    Geometry (clear of posts) + stereo coverage + YOLO conf near the
+    crossing. Post calls stay capped — they are inherently ambiguous.
+    """
+    if call == EventCall.SHORT:
+        return 25.0, "clip too short"
+    if n_stereo < MIN_STEREO_FOR_CALL:
+        return 20.0, "not enough stereo depth"
+    if crossing is None and call == EventCall.NO_CROSS:
+        cov = min(1.0, float(n_stereo) / max(4.0, 0.25 * max(n_frames, 1)))
+        score = 45.0 + 35.0 * cov
+        return round(min(85.0, score), 0), "no plane crossing seen"
+
+    half = max(0.05, float(baseline) * 0.5)
+    x = float(crossing[0]) if crossing is not None else 0.0
+    # Clearance from nearest upright (m); larger ⇒ clearer goal/wide
+    margin = abs(abs(x) - half)
+
+    if call == EventCall.GOAL:
+        # Deep inside mouth → high; near post band → lower
+        geo = float(np.clip(margin / max(0.15, half * 0.35), 0.0, 1.0))
+        base = 55.0 + 35.0 * geo
+    elif call == EventCall.WIDE:
+        geo = float(np.clip(margin / max(0.12, half * 0.3), 0.0, 1.0))
+        base = 55.0 + 35.0 * geo
+    elif call == EventCall.POST:
+        # On-post is a thin band — never claim near-certainty
+        base = 50.0 + 15.0 * float(np.clip(1.0 - margin / 0.06, 0.0, 1.0))
+    else:
+        base = 50.0
+
+    cov = float(np.clip(n_stereo / max(6.0, 0.35 * max(n_frames, 1)), 0.35, 1.0))
+    score = base * (0.55 + 0.45 * cov)
+
+    # YOLO confidence around the crossing frames
+    idxs = [i for i in (cross_i_a, cross_i_b) if i is not None]
+    if not idxs and crossing is not None:
+        idxs = list(range(max(0, n_frames - 3), n_frames))
+    yolo_vals: list[float] = []
+    for i in idxs:
+        if i < 0 or i >= len(dets):
+            continue
+        fd = dets[i]
+        for det in (fd.det_l, fd.det_r):
+            c = _det_conf(det)
+            if c >= 0.07:
+                yolo_vals.append(c)
+    if yolo_vals:
+        yolo = float(sum(yolo_vals) / len(yolo_vals))
+        score *= 0.7 + 0.3 * float(np.clip(yolo / 0.55, 0.0, 1.0))
+        yolo_note = f"det {yolo:.0%}"
+    else:
+        yolo_note = "weak dets"
+        score *= 0.85
+
+    if plane_frame_ok:
+        score = min(98.0, score + 4.0)
+        plane_note = "Align plane"
+    else:
+        score *= 0.92
+        plane_note = "no Align plane"
+
+    if call == EventCall.POST:
+        score = min(score, 72.0)
+    score = float(np.clip(round(score), 15.0, 98.0))
+    note = f"{plane_note} · margin {margin:.2f}m · {yolo_note}"
+    return score, note
 
 
 def _interpolate_crossing(
@@ -554,6 +640,48 @@ def _fill_uv_gaps(
     return out
 
 
+def _smooth_trail_uvs(
+    uvs: list[tuple[float, float] | None],
+    *,
+    pinned: list[bool] | None = None,
+) -> list[tuple[float, float] | None]:
+    """
+    Light 3-tap smooth on filled trail points; keep real det centres pinned.
+
+    Reduces jitter between frames without letting the curve drift off the
+    yellow-box centre on frames that actually had a detection.
+    """
+    n = len(uvs)
+    if n < 3:
+        return list(uvs)
+    pin = pinned if pinned is not None and len(pinned) == n else [False] * n
+    out: list[tuple[float, float] | None] = [None] * n
+    for i in range(n):
+        p = uvs[i]
+        if p is None:
+            continue
+        if pin[i]:
+            out[i] = (float(p[0]), float(p[1]))
+            continue
+        prev = uvs[i - 1] if i > 0 else None
+        nxt = uvs[i + 1] if i + 1 < n else None
+        if prev is None or nxt is None:
+            out[i] = (float(p[0]), float(p[1]))
+            continue
+        # Skip smooth across a break
+        if abs(prev[0] - p[0]) + abs(prev[1] - p[1]) > 280:
+            out[i] = (float(p[0]), float(p[1]))
+            continue
+        if abs(nxt[0] - p[0]) + abs(nxt[1] - p[1]) > 280:
+            out[i] = (float(p[0]), float(p[1]))
+            continue
+        out[i] = (
+            0.25 * prev[0] + 0.50 * p[0] + 0.25 * nxt[0],
+            0.25 * prev[1] + 0.50 * p[1] + 0.25 * nxt[1],
+        )
+    return out
+
+
 def _build_trail_uvs(
     dets: list[FrameDet],
     *,
@@ -568,10 +696,12 @@ def _build_trail_uvs(
     Never reproject plane-shifted XYZ (P expects raw camera-world). Optional
     raw_frame_xyz / P only fills frames with no solid det on that side.
     """
-    uvs: list[tuple[float, float] | None] = []
+    raw_uvs: list[tuple[float, float] | None] = []
+    pinned: list[bool] = []
     for i, fd in enumerate(dets):
         det = fd.det_l if side == "l" else fd.det_r
         uv = _uv_from_det(det)
+        from_det = uv is not None
         if uv is None and P is not None:
             raw = None
             if raw_frame_xyz is not None and i < len(raw_frame_xyz):
@@ -581,8 +711,16 @@ def _build_trail_uvs(
                 raw = frame_xyz[i]
             if raw is not None:
                 uv = _project_xyz_uv(raw, P)
-        uvs.append(uv)
-    return _fill_uv_gaps(_reject_uv_outliers(uvs))
+        raw_uvs.append(uv)
+        pinned.append(from_det)
+
+    cleaned = _reject_uv_outliers(raw_uvs)
+    pinned = [bool(pinned[i] and cleaned[i] is not None) for i in range(len(cleaned))]
+    for i, is_pin in enumerate(pinned):
+        if is_pin and raw_uvs[i] is not None:
+            cleaned[i] = (float(raw_uvs[i][0]), float(raw_uvs[i][1]))
+    filled = _fill_uv_gaps(cleaned)
+    return _smooth_trail_uvs(filled, pinned=pinned)
 
 
 def _crossing_uv_from_dets(
@@ -636,9 +774,10 @@ def _stereo_xyz_for_frame(
     solid = 0.07
     weak_l = _det_conf(fd.det_l) < solid
     weak_r = _det_conf(fd.det_r) < solid
+    # face_correct=False: box centre is the ball — face nudge biases Z on Call
     if not (weak_l and weak_r):
         xyz = plane.estimate_ball_xyz(
-            fd.det_l, fd.det_r, P1, P2, pos_l, pos_r, face_correct=True,
+            fd.det_l, fd.det_r, P1, P2, pos_l, pos_r, face_correct=False,
         )
         if xyz is not None:
             return xyz, "same"
@@ -656,7 +795,7 @@ def _stereo_xyz_for_frame(
             ):
                 xyz = plane.estimate_ball_xyz(
                     fd.det_l, od.det_r, P1, P2, pos_l, pos_r,
-                    face_correct=True,
+                    face_correct=False,
                 )
                 if xyz is not None:
                     return xyz, f"L0/R{j - i:+d}"
@@ -668,7 +807,7 @@ def _stereo_xyz_for_frame(
             ):
                 xyz = plane.estimate_ball_xyz(
                     od.det_l, fd.det_r, P1, P2, pos_l, pos_r,
-                    face_correct=True,
+                    face_correct=False,
                 )
                 if xyz is not None:
                     return xyz, f"L{j - i:+d}/R0"
@@ -705,47 +844,67 @@ def decide_from_dets(
     baseline: float,
     *,
     z_plane: float = 0.0,
+    plane_frame: "plane.GoalPlaneFrame | None" = None,
 ) -> EventResult:
     """
     Stereo path + Call from ball centres vs posts.
 
     Call = first field→through only (+Z → −Z). Rebound is ignored.
 
-    z_plane: goal-plane Z in the triangulation frame. Posts / green mouth are
-    already at Z=0 (cams at Z=−behind). Leave at 0 — do not pass −behind or
-    invent radius offsets; wrong-side camera mounts need a re-record, not a nudge.
+    plane_frame: when set (from Align posts), every XYZ is mapped so the
+    drawn goal plane is Z=0 — same plane as the yellow posts/mouth overlay.
+    Mouth width for Call uses plane_frame.baseline_m when available.
+
+    z_plane: legacy absolute Z shift when plane_frame is None. Leave at 0.
 
     Trail UVs come from image det centres. Crossing UV uses det lerp (or raw
     reproject) — never reproject plane-shifted XYZ with P.
     """
-    raw_frame_xyz: list[tuple[float, float, float] | None] = []
+    # Camera-world XYZ (for P-reproject fills) vs plane-frame XYZ (Call / HUD)
+    world_xyz: list[tuple[float, float, float] | None] = []
+    plane_xyz: list[tuple[float, float, float] | None] = []
     cross_frame_hits = 0
-    z_shift = float(z_plane)
+    z_shift = 0.0 if plane_frame is not None else float(z_plane)
+    call_baseline = float(
+        plane_frame.baseline_m if plane_frame is not None else baseline
+    )
 
     for i, _fd in enumerate(dets):
         xyz, how = _stereo_xyz_for_frame(i, dets, P1, P2, pos_l, pos_r)
         if xyz is None:
-            raw_frame_xyz.append(None)
+            world_xyz.append(None)
+            plane_xyz.append(None)
             continue
         if how and how != "same":
             cross_frame_hits += 1
-        raw_frame_xyz.append((float(xyz[0]), float(xyz[1]), float(xyz[2])))
+        w = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
+        world_xyz.append(w)
+        if plane_frame is not None:
+            loc = plane_frame.to_local(xyz)
+            plane_xyz.append((float(loc[0]), float(loc[1]), float(loc[2])))
+        else:
+            plane_xyz.append(w)
 
-    # Plane-relative for Call / metrics (green mouth at Z=0)
-    frame_xyz = _shift_z(raw_frame_xyz, z_shift)
+    # Plane-relative for Call / metrics (Align mouth / posts at Z=0)
+    frame_xyz = _shift_z(plane_xyz, z_shift)
     frame_xyz, z_flipped = _ensure_field_positive_z(frame_xyz)
-    if z_flipped:
-        # Rebuild raw from flipped relative so P-reproject stays consistent
-        raw_frame_xyz = [
+    if z_flipped and plane_frame is None:
+        # Rebuild camera-world from flipped relative so P-reproject stays consistent
+        world_xyz = [
             None if p is None else (float(p[0]), float(p[1]), float(p[2]) + z_shift)
             for p in frame_xyz
         ]
+    elif z_flipped and plane_frame is not None:
+        # Flip stored plane-frame Z; world stays for optional fills via to_world
+        pass
 
     samples = [(i, p) for i, p in enumerate(frame_xyz) if p is not None]
     n_stereo = len(samples)
     note = f"stereo pts={n_stereo}/{len(dets)}"
     if cross_frame_hits:
         note += f" (cross-frame {cross_frame_hits})"
+    if plane_frame is not None:
+        note += f"; {plane_frame.note or 'Align plane Z=0'}"
     if abs(z_shift) > 1e-6:
         note += f"; plane Z shift {-z_shift:+.3f}m"
     if z_flipped:
@@ -757,15 +916,15 @@ def decide_from_dets(
     cross_z_a = 0.0
     cross_z_b = 0.0
     final = EventCall.NO_CROSS
-    plane_z = 0.0  # after shift
+    plane_z = 0.0  # after shift / Align frame
     if n_stereo >= MIN_STEREO_FOR_CALL:
         crossing, tag, fi = _find_one_way_crossing(samples, frame_xyz, plane_z)
         if crossing is not None:
-            raw = plane.live_ball_call(crossing[0], plane_z, baseline, 0.0)
+            raw = plane.live_ball_call(crossing[0], plane_z, call_baseline, 0.0)
             ev = _call_to_event(raw)
             if ev is not None:
                 final = ev
-                half = float(baseline) * 0.5
+                half = float(call_baseline) * 0.5
                 note += (
                     f"; {tag} X={crossing[0]:+.3f} "
                     f"(posts ±{half:.3f}m) {raw} (one-way)"
@@ -805,15 +964,18 @@ def decide_from_dets(
     ):
         path.append(crossing)
 
-    # Trail locked to yellow-box centres; raw 3D only fills missing dets
+    # Trail locked to yellow-box centres; camera-world 3D only fills missing dets
     frame_uv_l = _build_trail_uvs(
-        dets, side="l", raw_frame_xyz=raw_frame_xyz, P=P1,
+        dets, side="l", raw_frame_xyz=world_xyz, P=P1,
     )
     frame_uv_r = _build_trail_uvs(
-        dets, side="r", raw_frame_xyz=raw_frame_xyz, P=P2,
+        dets, side="r", raw_frame_xyz=world_xyz, P=P2,
     )
 
-    crossing_raw = _unshift_crossing(crossing, z_shift)
+    if plane_frame is not None and crossing is not None:
+        crossing_raw = tuple(float(v) for v in plane_frame.to_world(crossing))
+    else:
+        crossing_raw = _unshift_crossing(crossing, z_shift)
     if cross_i_a is not None and cross_i_b is not None:
         crossing_uv_l = _crossing_uv_from_dets(
             dets, side="l",
@@ -829,6 +991,19 @@ def decide_from_dets(
         crossing_uv_l = _project_xyz_uv(crossing_raw, P1)
         crossing_uv_r = _project_xyz_uv(crossing_raw, P2)
 
+    conf, conf_note = _score_call_confidence(
+        final,
+        crossing=crossing,
+        baseline=call_baseline,
+        n_stereo=n_stereo,
+        n_frames=len(dets),
+        dets=dets,
+        cross_i_a=cross_i_a,
+        cross_i_b=cross_i_b,
+        plane_frame_ok=plane_frame is not None,
+    )
+    note = f"{note}; conf {conf:.0f}% ({conf_note})"
+
     return EventResult(
         call=final,
         banner=_banner_for(final, n_stereo),
@@ -841,7 +1016,10 @@ def decide_from_dets(
         crossing_uv_r=crossing_uv_r,
         n_frames=len(dets),
         n_stereo=n_stereo,
+        dets=list(dets),
         message=note,
+        confidence=conf,
+        confidence_note=conf_note,
     )
 
 
@@ -913,16 +1091,26 @@ def save_event(
     return str(mp4)
 
 
+def _slug_title(title: str, *, fallback: str = "clip") -> str:
+    raw = (title or "").strip().lower()
+    slug = re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
+    return (slug[:48] or fallback)
+
+
 def save_kept_recording(
     result: EventResult,
     *,
     fps: float | None = None,
     out_root: Path | str | None = None,
+    title: str = "",
+    note: str = "",
+    truth_label: str = "",
+    call_correct: bool | None = None,
 ) -> str | None:
     """
     Keep a replay clip on disk for later (operator Save / K).
 
-    Writes exports/stereo/saved/event_<stamp>_<call>/ with left.mp4, right.mp4,
+    Writes exports/stereo/saved/<name>_<stamp>_<call>/ with left.mp4, right.mp4,
     side_by_side.mp4 (plane/posts if already baked for replay), matching
     *_clean.mp4 when pre-bake frames were kept, still.png, call_packet.json,
     and meta.json — thesis-friendly Call packet.
@@ -933,10 +1121,11 @@ def save_kept_recording(
     root.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     call = getattr(result.call, "value", str(result.call or "clip"))
-    folder = root / f"event_{stamp}_{call}"
+    slug = _slug_title(title, fallback=f"event_{call}")
+    folder = root / f"{slug}_{stamp}_{call}"
     n = 1
     while folder.exists():
-        folder = root / f"event_{stamp}_{call}_{n}"
+        folder = root / f"{slug}_{stamp}_{call}_{n}"
         n += 1
     folder.mkdir(parents=True, exist_ok=True)
 
@@ -1012,8 +1201,22 @@ def save_kept_recording(
         json.dumps(packet, indent=2), encoding="utf-8",
     )
 
+    title_clean = (title or "").strip()
+    note_clean = (note or "").strip()
+    truth = (truth_label or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if truth in ("no_goal", "nocross"):
+        truth = "no_cross"
+    if truth in ("on_post", "onpost"):
+        truth = "post"
+    if truth not in ("goal", "wide", "post", "no_cross", "discard", ""):
+        truth = ""
+
     payload = {
         **packet,
+        "title": title_clean,
+        "operator_note": note_clean,
+        "truth_label": truth or None,
+        "call_correct": call_correct,
         "left": left_path.name,
         "right": right_path.name,
         "side_by_side": side_path.name,
@@ -1040,6 +1243,7 @@ class _Job:
     baseline: float
     fps: float
     z_plane: float = 0.0
+    plane_frame: object | None = None  # plane.GoalPlaneFrame | None
     # Optional quality retrack on the worker thread (keeps UI responsive)
     quality_retrack: bool = False
     model: object | None = None
@@ -1081,6 +1285,7 @@ class DecideWorker:
         fps: float,
         *,
         z_plane: float = 0.0,
+        plane_frame=None,
         quality_retrack: bool = False,
         model=None,
         ball_classes: list | None = None,
@@ -1100,6 +1305,7 @@ class DecideWorker:
             baseline=float(baseline),
             fps=float(fps),
             z_plane=float(z_plane),
+            plane_frame=plane_frame,
             quality_retrack=bool(quality_retrack),
             model=model,
             ball_classes=list(ball_classes) if ball_classes else None,
@@ -1215,6 +1421,7 @@ class DecideWorker:
                 result = decide_from_dets(
                     dets, job.P1, job.P2, job.pos_l, job.pos_r, job.baseline,
                     z_plane=float(getattr(job, "z_plane", 0.0) or 0.0),
+                    plane_frame=getattr(job, "plane_frame", None),
                 )
                 result.frames_l = job.frames_l
                 result.frames_r = job.frames_r

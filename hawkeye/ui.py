@@ -111,6 +111,9 @@ def paint_ball_det(
     img: np.ndarray,
     det,
     color: tuple[int, int, int] = (0, 255, 255),
+    *,
+    xyz: tuple[float, float, float] | None = None,
+    show_coords: bool = True,
 ) -> None:
     """Draw YOLO ball box + centre (xyxy midpoint — same as trail)."""
     if det is None or img is None:
@@ -119,10 +122,40 @@ def paint_ball_det(
         x1, y1, x2, y2 = map(int, det[3])
         cx = int(round(0.5 * (float(det[3][0]) + float(det[3][2]))))
         cy = int(round(0.5 * (float(det[3][1]) + float(det[3][3]))))
-        cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
-        cv2.circle(img, (cx, cy), 5, color, -1)
-        conf = float(det[2])
-        _text(img, f"ball {conf:.2f}", (x1, max(18, y1 - 6)), 0.45, color, 1)
+        # Box — crisp yellow outline
+        cv2.rectangle(img, (x1, y1), (x2, y2), color, 2, cv2.LINE_AA)
+        # Centre locked to box midpoint (trail endpoint)
+        cv2.drawMarker(
+            img, (cx, cy), color,
+            markerType=cv2.MARKER_CROSS, markerSize=12, thickness=1,
+            line_type=cv2.LINE_AA,
+        )
+        cv2.circle(img, (cx, cy), 3, color, -1, cv2.LINE_AA)
+        if show_coords:
+            conf = float(det[2])
+            if xyz is not None:
+                label = (
+                    f"{cx},{cy}  "
+                    f"X{float(xyz[0]):+.2f} Y{float(xyz[1]):+.2f} Z{float(xyz[2]):+.2f}"
+                )
+            else:
+                label = f"{cx},{cy}  {conf:.2f}"
+            scale, thick = 0.72, 2
+            tw, th = _text_size(label, scale, thick)
+            tx = max(2, min(x1, img.shape[1] - tw - 4))
+            ty = max(th + 6, y1 - 8)
+            pad = 5
+            _fill_round(
+                img,
+                tx - pad,
+                ty - th - pad,
+                tx + tw + pad,
+                ty + pad,
+                BG_ELEV,
+                3,
+                0.82,
+            )
+            _text(img, label, (tx, ty), scale, color, thick)
     except (TypeError, ValueError, IndexError):
         return
 
@@ -130,7 +163,7 @@ def paint_ball_det(
 def _catmull_rom_polyline(
     pts: list[tuple[int, int]],
     *,
-    samples_per_seg: int = 6,
+    samples_per_seg: int = 10,
 ) -> list[tuple[int, int]]:
     """
     Smooth polyline through the samples (centripetal Catmull-Rom).
@@ -211,22 +244,24 @@ def paint_triangulation_trail(
         seg: list[tuple[int, int]] = [pts[0]]
         for p in pts[1:]:
             if abs(p[0] - seg[-1][0]) + abs(p[1] - seg[-1][1]) > 420:
-                smooth = _catmull_rom_polyline(seg)
+                smooth = _catmull_rom_polyline(seg, samples_per_seg=10)
                 if len(smooth) >= 2:
                     arr = np.array(smooth, dtype=np.int32).reshape(-1, 1, 2)
                     cv2.polylines(img, [arr], False, color, 2, cv2.LINE_AA)
                 seg = [p]
             else:
                 seg.append(p)
-        smooth = _catmull_rom_polyline(seg)
+        smooth = _catmull_rom_polyline(seg, samples_per_seg=10)
         if len(smooth) >= 2:
             arr = np.array(smooth, dtype=np.int32).reshape(-1, 1, 2)
             cv2.polylines(img, [arr], False, color, 2, cv2.LINE_AA)
-    for p in pts[-8:]:
-        cv2.circle(img, p, 3, color, -1, cv2.LINE_AA)
+    # Soft trail breadcrumbs (skip current — drawn larger below)
+    for p in pts[-10:-1]:
+        cv2.circle(img, p, 2, color, -1, cv2.LINE_AA)
     # Current frame centre — exact ball centre (trail endpoint)
     if pts:
         cv2.circle(img, pts[-1], 5, color, -1, cv2.LINE_AA)
+        cv2.circle(img, pts[-1], 8, color, 1, cv2.LINE_AA)
     if crossing_uv is not None:
         try:
             cx, cy = int(round(crossing_uv[0])), int(round(crossing_uv[1]))
@@ -258,42 +293,43 @@ def explain_call(
     tech_note: str = "",
 ) -> CallCopy:
     """
-    Turn GOAL / WIDE / NO 3D / … into a headline + what it means + what to do.
+    Plain-English call copy for operators.
 
     Prefer the decide `banner` string; `call_value` is a fallback (e.g. event_call.value).
+    Internal codes stay goal/wide/post/no_cross — titles say POINT / OFF THE POST / …
     """
     raw = (banner or call_value or "").strip().upper().replace("_", " ")
     note = (tech_note or "").strip()
 
-    if raw in ("GOAL",):
+    if raw in ("GOAL", "POINT"):
         return CallCopy(
-            title="GOAL",
-            meaning="Ball centre crossed the goal plane between the posts.",
-            next_step="Call stands. Press Enter to close, or I to watch again.",
+            title="POINT",
+            meaning="The ball crossed the line between the posts.",
+            next_step="Call stands. Close when you are done, or replay to check.",
             color=GOAL,
-            short="GOAL",
+            short="POINT",
         )
     if raw in ("WIDE",):
         return CallCopy(
             title="WIDE",
-            meaning="Ball centre crossed the goal plane outside the posts.",
-            next_step="Missed left or right of the uprights. Enter closes Call.",
+            meaning="The ball crossed the line wide of the posts.",
+            next_step="Missed left or right of the uprights.",
             color=WIDE,
             short="WIDE",
         )
-    if raw in ("ON POST", "POST"):
+    if raw in ("ON POST", "POST", "OFF THE POST", "OFF POST"):
         return CallCopy(
-            title="ON POST",
-            meaning="Ball centre hit an upright at the goal plane.",
-            next_step="Borderline hit. Enter closes Call, I replays.",
+            title="OFF THE POST",
+            meaning="The ball came off the post as it crossed the line.",
+            next_step="Tight call — replay if you want a second look.",
             color=ACCENT,
-            short="ON POST",
+            short="OFF POST",
         )
     if raw in ("TOO SHORT", "SHORT"):
         return CallCopy(
             title="TOO SHORT",
-            meaning="The clip was too brief to make a fair call.",
-            next_step="Wait for a longer shot, or arm detect again with D.",
+            meaning="The clip was too short for a fair call.",
+            next_step="Wait for a fuller shot, then arm detect again.",
             color=WARN,
             short="TOO SHORT",
         )
@@ -301,35 +337,37 @@ def explain_call(
         return CallCopy(
             title="NO DEPTH",
             meaning=(
-                "Ball was never locked in BOTH cameras at once, "
-                "so depth could not be measured. This is not a stereo crash."
+                "The ball was never seen clearly in both cameras at once, "
+                "so depth could not be measured."
             ),
             next_step=(
-                "Press A to re-line posts if yellow looks off. "
-                "Check lighting and that the ball is visible left+right."
+                "Re-align the posts if the overlay looks off. "
+                "Check light and that the ball is visible on both sides."
             ),
             color=WARN,
             short="NO DEPTH",
         )
-    if raw in ("NO GOAL", "NO_GOAL", "NO CROSS", "NO_CROSS", "NONE"):
+    if raw in ("NO GOAL", "NO POINT", "NO CROSS", "NO_CROSS", "NONE"):
         return CallCopy(
-            title="NO GOAL",
+            title="NO POINT",
             meaning=(
-                "Ball was tracked in 3D but never crossed the goal plane "
-                "(stayed short or stayed field-side)."
+                "The ball was tracked in 3D but never crossed the line "
+                "(stayed short or stayed on the field side)."
             ),
-            next_step="Not a goal/wide. Enter closes Call, I replays the clip.",
+            next_step="Not a point or a wide. Replay if you want to check.",
             color=WARN,
-            short="NO GOAL",
+            short="NO POINT",
         )
 
     # Unknown / custom banner — still explain something useful
     title = raw or "NO CALL"
+    if title == "GOAL":
+        title = "POINT"
     meaning = note or "Hawkeye could not classify this clip."
     return CallCopy(
         title=title,
         meaning=meaning,
-        next_step="Enter closes Call. Press A to re-Align if posts look off.",
+        next_step="Close when finished. Re-align if the posts look off.",
         color=WARN,
         short=title[:16] or "NO CALL",
     )
@@ -819,18 +857,18 @@ def format_crossing_summary(
     """Short plain-language crossing line for Call metrics."""
     half = float(baseline_m) * 0.5
     if crossing_xyz is None:
-        return "No plane crossing"
+        return "Did not cross the line"
     x = float(crossing_xyz[0])
     if abs(x) < 0.02:
-        lat = "Centre of mouth"
+        lat = "Through the centre"
     elif abs(x) <= half:
         side = "left" if x < 0 else "right"
-        lat = f"{(half - abs(x)) * 100:.0f} cm inside {side} post"
+        lat = f"{(half - abs(x)) * 100:.0f} cm inside the {side} post"
     else:
         side = "left" if x < 0 else "right"
-        lat = f"{(abs(x) - half) * 100:.0f} cm outside {side} post"
+        lat = f"{(abs(x) - half) * 100:.0f} cm outside the {side} post"
     _ = call_banner  # kept for callers / logging
-    return f"{lat}   ·   posts ±{half:.2f}m"
+    return f"{lat}  ·  posts ±{half:.2f} m"
 
 
 def format_frame_metrics(
