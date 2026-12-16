@@ -1,6 +1,3 @@
-INFO:     Started server process [18464]
-INFO:     Waiting for application startup.
-INFO:     Application startup complete.
-ERROR:    [Errno 10048] error while attempting to bind on address ('127.0.0.1', 8787): only one usage of each socket address (protocol/network address/port) is normally permitted
-INFO:     Waiting for application shutdown.
-INFO:     Application shutdown complete.
+ERROR: port 8787 in use by PID 11604.
+  Free it:  Stop-Process -Id 11604 -Force
+  Or start: python -m wreneye.web --port 8787 --force

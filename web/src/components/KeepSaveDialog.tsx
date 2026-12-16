@@ -15,7 +15,7 @@ const FALLBACK_OUTCOMES: CategoryOutcome[] = [
   { id: "goal", title: "Point" },
   { id: "wide", title: "Wide" },
   { id: "post", title: "Off the post" },
-  { id: "no_cross", title: "No point" },
+  { id: "no_cross", title: "Still in play" },
   { id: "no_ball", title: "No ball" },
 ];
 

@@ -733,7 +733,7 @@ class WebSession:
             "goal": "POINT",
             "wide": "WIDE",
             "post": "OFF THE POST",
-            "no_cross": "NO POINT",
+            "no_cross": "STILL IN PLAY",
         }.get(call, call.upper())
 
         result: EventResult | None = None
@@ -817,8 +817,9 @@ class WebSession:
         model = YOLO(str(model_path))
         h, w = frames_l[0].shape[:2]
         data = self.plane_snap if isinstance(self.plane_snap, dict) else {}
-        baseline = float(data.get("baseline_m", s.baseline_m))
-        behind = float(data.get("cam_behind_post_m", s.behind_m))
+        # Mouth / cam spacing = settings only (never plane.json / click span)
+        baseline = float(s.baseline_m)
+        behind = float(s.behind_m)
         h_left = float(data.get("h_left_deg", data.get("h_angle_deg", s.h_angle_deg)))
         h_right = float(data.get("h_right_deg", -abs(s.h_angle_deg)))
         v_angle = float(data.get("v_angle_deg", s.v_angle_deg))
@@ -866,6 +867,7 @@ class WebSession:
             result = decide_from_dets(
                 dets, P1, P2, pos_l, pos_r, baseline,
                 plane_frame=plane_frame,
+                align_clicks=clicks,
             )
         else:
             # Boxes + 2D trail without a plane (no 3D call)
@@ -876,7 +878,7 @@ class WebSession:
             )
             result = EventResult(
                 call=EventCall.NO_CROSS,
-                banner="NO POINT",
+                banner="STILL IN PLAY",
                 n_frames=len(dets),
                 n_stereo=0,
                 dets=list(dets),
@@ -985,7 +987,7 @@ class WebSession:
             s = get_settings()
             hl, wl = frames_l[0].shape[:2]
             hr, wr = frames_r[0].shape[:2]
-            baseline = float(data.get("baseline_m", s.baseline_m))
+            baseline = float(s.baseline_m)
             extend_up = float(data.get("extend_up_m", 3.0))
             h_left = float(data.get("h_left_deg", data.get("h_angle_deg", s.h_angle_deg)))
             h_right = float(data.get("h_right_deg", -abs(s.h_angle_deg)))
@@ -1079,8 +1081,10 @@ class WebSession:
                 metrics=metrics0
                 or ui_helpers.format_crossing_summary(
                     result.crossing_xyz,
-                    float(s.baseline_m),
+                    float(getattr(result, "call_baseline_m", 0.0) or s.baseline_m),
                     call_banner=result.banner,
+                    call_x_m=getattr(result, "call_x_m", None),
+                    from_2d_bar=bool(getattr(result, "from_2d_bar", False)),
                 ),
                 confidence=conf,
                 confidence_note=conf_note,
@@ -1094,13 +1098,21 @@ class WebSession:
         if result is None:
             return ""
         s = get_settings()
+        call_base = float(getattr(result, "call_baseline_m", 0.0) or 0.0) or float(
+            s.baseline_m
+        )
+        from_2d = bool(getattr(result, "from_2d_bar", False))
+        call_x = getattr(result, "call_x_m", None)
         xyz = None
         if result.frame_xyz and 0 <= frame_i < len(result.frame_xyz):
             xyz = result.frame_xyz[frame_i]
-        # Prefer per-frame 3D when available
+        xyz_world = None
+        world_list = getattr(result, "frame_xyz_world", None) or []
+        if world_list and 0 <= frame_i < len(world_list):
+            xyz_world = world_list[frame_i]
+        # Prefer per-frame 3D when available (plane-frame XYZ + world for range)
         if xyz is not None:
             try:
-                from wreneye import stereo_config as scfg
                 from wreneye.stereo_config import camera_positions
 
                 pos_l_t, pos_r_t = camera_positions(s.baseline_m, s.behind_m)
@@ -1111,8 +1123,11 @@ class WebSession:
                     frame_i=frame_i,
                     frame_n=result.n_frames or len(result.frames_l),
                     crossing_xyz=result.crossing_xyz,
-                    baseline_m=float(s.baseline_m),
+                    baseline_m=call_base,
                     call_banner=result.banner,
+                    xyz_world=xyz_world,
+                    from_2d_bar=from_2d,
+                    call_x_m=call_x,
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -1125,14 +1140,18 @@ class WebSession:
         lines = [
             ui_helpers.format_crossing_summary(
                 result.crossing_xyz,
-                float(s.baseline_m),
+                call_base,
                 call_banner=result.banner,
+                call_x_m=call_x,
+                from_2d_bar=from_2d,
             )
         ]
         if uv is not None:
             lines.append(f"Image  u {uv[0]:.0f}  v {uv[1]:.0f}")
         else:
             lines.append("No ball this frame")
+        if xyz is None:
+            lines.append("No 3D this frame (need both cameras)")
         return "\n".join(lines)
 
     def _clear_call_locked(self) -> None:

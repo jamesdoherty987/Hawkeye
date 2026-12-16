@@ -41,7 +41,7 @@ class DemoClip:
 def _call_display(call: str) -> str:
     c = (call or "").strip().lower()
     if c in ("no_cross", "no_goal"):
-        return "NO POINT"
+        return "STILL IN PLAY"
     if c in ("goal", "point"):
         return "POINT"
     if c in ("post", "on_post"):

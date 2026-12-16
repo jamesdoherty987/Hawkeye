@@ -3,12 +3,89 @@ Wreneye web UI entry point.
 
     python -m wreneye.web
     python -m wreneye.web --port 8787
+    python -m wreneye.web --port 8787 --force   # free the port first
 """
 
 from __future__ import annotations
 
 import argparse
+import socket
+import subprocess
 import sys
+
+
+def _pids_listening_on_port(port: int) -> list[int]:
+    """Return PIDs with a TCP LISTENING socket on port (Windows + best-effort)."""
+    pids: set[int] = set()
+    if sys.platform == "win32":
+        try:
+            out = subprocess.check_output(
+                ["netstat", "-ano"], text=True, errors="replace",
+            )
+        except (OSError, subprocess.CalledProcessError):
+            return []
+        needle = f":{int(port)}"
+        for line in out.splitlines():
+            if "LISTENING" not in line.upper():
+                continue
+            if needle not in line:
+                continue
+            # Only match local bind …:port in the local-address column
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            local = parts[1] if parts[0].upper().startswith("TCP") else parts[0]
+            if not (local.endswith(needle) or local.endswith(f"]{needle}")):
+                continue
+            try:
+                pids.add(int(parts[-1]))
+            except ValueError:
+                continue
+        return sorted(pids)
+
+    # POSIX
+    try:
+        out = subprocess.check_output(
+            ["lsof", "-ti", f"tcp:{int(port)}", "-sTCP:LISTEN"],
+            text=True, errors="replace",
+        )
+        for tok in out.split():
+            try:
+                pids.add(int(tok))
+            except ValueError:
+                continue
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return sorted(pids)
+
+
+def _port_free(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, int(port)))
+            return True
+        except OSError:
+            return False
+
+
+def _force_free_port(port: int) -> None:
+    pids = _pids_listening_on_port(port)
+    if not pids:
+        print(f"  Port {port} busy but no LISTENING PID found — retry in a second")
+        return
+    for proc_id in pids:
+        print(f"  Freeing port {port} — stopping PID {proc_id}")
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/PID", str(proc_id), "/F"],
+                check=False, capture_output=True,
+            )
+        else:
+            subprocess.run(
+                ["kill", "-9", str(proc_id)],
+                check=False, capture_output=True,
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -16,6 +93,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--reload", action="store_true")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Kill whatever is already listening on --port, then start",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -26,6 +108,40 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
+
+    if not _port_free(args.host, args.port):
+        holders = _pids_listening_on_port(args.port)
+        if args.force:
+            _force_free_port(args.port)
+            import time
+            time.sleep(0.6)
+            if not _port_free(args.host, args.port):
+                print(
+                    f"ERROR: port {args.port} still busy after --force "
+                    f"(PIDs {holders or '?'}).",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            if holders:
+                kill_hint = (
+                    f"Stop-Process -Id {holders[0]} -Force"
+                    if sys.platform == "win32"
+                    else f"kill -9 {holders[0]}"
+                )
+                print(
+                    f"ERROR: port {args.port} in use by PID {', '.join(map(str, holders))}.\n"
+                    f"  Free it:  {kill_hint}\n"
+                    f"  Or start: python -m wreneye.web --port {args.port} --force",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"ERROR: port {args.port} in use.\n"
+                    f"  Or start: python -m wreneye.web --port {args.port} --force",
+                    file=sys.stderr,
+                )
+            return 1
 
     print(f"  Wreneye web → http://{args.host}:{args.port}")
     print("  Dev UI: cd web && npm run dev  (proxies /api + /ws here)")

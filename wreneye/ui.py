@@ -388,16 +388,19 @@ def explain_call(
             color=WARN,
             short="NO DEPTH",
         )
-    if raw in ("NO GOAL", "NO POINT", "NO CROSS", "NO_CROSS", "NONE"):
+    if raw in (
+        "NO GOAL", "NO POINT", "NO CROSS", "NO_CROSS", "NONE",
+        "STILL IN PLAY", "STILL_IN_PLAY",
+    ):
         return CallCopy(
-            title="NO POINT",
+            title="STILL IN PLAY",
             meaning=(
-                "The ball was tracked in 3D but never crossed the line "
-                "(stayed short or stayed on the field side)."
+                "No confirmed cross of the goal line in this clip "
+                "(still on the field side, or the cross was not locked in 3D)."
             ),
-            next_step="Not a point or a wide. Replay if you want to check.",
+            next_step="Not a point or a wide yet. Replay if you want to check.",
             color=WARN,
-            short="NO POINT",
+            short="IN PLAY",
         )
 
     # Unknown / custom banner — still explain something useful
@@ -894,12 +897,18 @@ def format_crossing_summary(
     baseline_m: float,
     *,
     call_banner: str = "",
+    call_x_m: float | None = None,
+    from_2d_bar: bool = False,
 ) -> str:
     """Short plain-language crossing line for Call metrics."""
     half = float(baseline_m) * 0.5
-    if crossing_xyz is None:
+    x: float | None = None
+    if crossing_xyz is not None:
+        x = float(crossing_xyz[0])
+    elif call_x_m is not None:
+        x = float(call_x_m)
+    if x is None:
         return "Did not cross the line"
-    x = float(crossing_xyz[0])
     if abs(x) < 0.02:
         lat = "Through the centre"
     elif abs(x) <= half:
@@ -909,7 +918,8 @@ def format_crossing_summary(
         side = "left" if x < 0 else "right"
         lat = f"{(abs(x) - half) * 100:.0f} cm outside the {side} post"
     _ = call_banner  # kept for callers / logging
-    return f"{lat}  ·  posts ±{half:.2f} m"
+    prefix = "2D mouth cross · " if from_2d_bar else ""
+    return f"{prefix}{lat}  ·  posts ±{half:.2f} m"
 
 
 def format_frame_metrics(
@@ -923,29 +933,39 @@ def format_frame_metrics(
     crossing_xyz: tuple[float, float, float] | None = None,
     baseline_m: float | None = None,
     call_banner: str = "",
+    xyz_world: tuple[float, float, float] | None = None,
+    from_2d_bar: bool = False,
+    call_x_m: float | None = None,
 ) -> str:
     """
     Compact Call metrics (Qt label under the video).
 
-    Frame count lives on the timeline — keep this to short readable lines.
+    `xyz` is Call/plane-frame (X along mouth, Z through plane).
+    `xyz_world` is camera-world for range — do not mix the two.
     """
     _ = (side_label, frame_i, frame_n)  # timeline already shows frame
     lines: list[str] = []
     if baseline_m is not None:
         lines.append(
             format_crossing_summary(
-                crossing_xyz, float(baseline_m), call_banner=call_banner,
+                crossing_xyz,
+                float(baseline_m),
+                call_banner=call_banner,
+                call_x_m=call_x_m,
+                from_2d_bar=from_2d_bar,
             )
         )
-    if xyz is None or pos_l is None or pos_r is None:
-        lines.append("No 3D this frame")
+    if xyz is None:
+        lines.append("No 3D this frame (need both cameras)")
         return "\n".join(lines)
     x, y, z = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
-    p = np.asarray(xyz, dtype=np.float64)
-    d_l = float(np.linalg.norm(p - np.asarray(pos_l, dtype=np.float64)))
-    d_r = float(np.linalg.norm(p - np.asarray(pos_r, dtype=np.float64)))
     lines.append(f"X {x:+.2f}m     Y {y:+.2f}m     Z {z:+.2f}m")
-    lines.append(f"Range     L {d_l:.2f}m     R {d_r:.2f}m")
+    world = xyz_world if xyz_world is not None else xyz
+    if pos_l is not None and pos_r is not None and world is not None:
+        p = np.asarray(world, dtype=np.float64)
+        d_l = float(np.linalg.norm(p - np.asarray(pos_l, dtype=np.float64)))
+        d_r = float(np.linalg.norm(p - np.asarray(pos_r, dtype=np.float64)))
+        lines.append(f"Range     L {d_l:.2f}m     R {d_r:.2f}m")
     return "\n".join(lines)
 
 

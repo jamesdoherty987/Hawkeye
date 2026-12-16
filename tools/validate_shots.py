@@ -154,8 +154,22 @@ def main() -> int:
             P1=P1, P2=P2, pos_l=pos_l, pos_r=pos_r,
             require_stereo=True,
         )
+        plane_frame = None
+        align_clicks = None
+        pdata = plane.load_plane()
+        if pdata:
+            align_clicks = plane.ClickState()
+            align_clicks.load_dict((pdata or {}).get("clicks") or {})
+            if align_clicks.both_posts_ready():
+                plane_frame, _ = plane.fit_goal_plane_from_clicks(
+                    align_clicks, P1, P2,
+                    pos_l=pos_l, pos_r=pos_r,
+                    baseline_fallback=baseline,
+                )
         result = ev.decide_from_dets(
             dets, P1, P2, pos_l, pos_r, baseline, z_plane=0.0,
+            plane_frame=plane_frame,
+            align_clicks=align_clicks,
         )
         got = result.call.value.upper()
         cross = format_crossing_summary(result.crossing_xyz, baseline, call_banner=got)

@@ -1451,6 +1451,10 @@ def main() -> int:
                                 elif done.crossing_xyz is not None:
                                     xyz0 = done.crossing_xyz
                                     side0 = "crossing"
+                                xyz0_w = None
+                                fw0 = getattr(done, "frame_xyz_world", None) or []
+                                if fw0 and fw0[0] is not None:
+                                    xyz0_w = fw0[0]
                                 shell.set_call_metrics(
                                     ui.format_frame_metrics(
                                         xyz0, pos_l, pos_r,
@@ -1458,8 +1462,15 @@ def main() -> int:
                                         frame_i=0,
                                         frame_n=len(replay_sbs_cache),
                                         crossing_xyz=done.crossing_xyz,
-                                        baseline_m=baseline,
+                                        baseline_m=float(
+                                            getattr(done, "call_baseline_m", 0.0)
+                                            or baseline
+                                        ),
                                         call_banner=copy.short,
+                                        xyz_world=xyz0_w,
+                                        from_2d_bar=bool(
+                                            getattr(done, "from_2d_bar", False)
+                                        ),
                                     )
                                 )
                     except Exception as exc:  # noqa: BLE001
@@ -1832,10 +1843,8 @@ def main() -> int:
                     small_l = ev.shrink(view_l, buf_scale)
                     small_r = ev.shrink(view_r, buf_scale)
                     if len(record.frames_l) < max_frames:
-                        record.frames_l.append(small_l)
-                        record.frames_r.append(small_r)
-                        # Placeholder dets — quality retrack replaces before decide
-                        record.dets.append(ev.FrameDet(det_l=None, det_r=None))
+                        # Exact dupes skipped inside append_pair (stale cam buffer)
+                        record.append_pair(small_l, small_r)
                         if moving:
                             record.note_flight_motion(now)
                     rec_frames_ui = len(record.frames_l)
@@ -1912,6 +1921,7 @@ def main() -> int:
                                 Pb1, Pb2, pos_l, pos_r, baseline, decide_fps,
                                 z_plane=0.0,
                                 plane_frame=plane_frame,
+                                align_clicks=clicks,
                                 quality_retrack=do_retrack,
                                 model=model if do_retrack else None,
                                 ball_classes=ball_classes,
@@ -2139,6 +2149,11 @@ def main() -> int:
                             len(last_event.frames_l) if last_event else 0
                         )
                         n_rep = max(n_rep, 1)
+                        xyz_w = None
+                        if last_event is not None:
+                            fw = getattr(last_event, "frame_xyz_world", None) or []
+                            if fw and 0 <= replay_idx < len(fw):
+                                xyz_w = fw[replay_idx]
                         shell.set_call_metrics(
                             ui.format_frame_metrics(
                                 distance_xyz,
@@ -2150,10 +2165,17 @@ def main() -> int:
                                 crossing_xyz=(
                                     last_event.crossing_xyz if last_event else None
                                 ),
-                                baseline_m=baseline,
+                                baseline_m=float(
+                                    getattr(last_event, "call_baseline_m", 0.0)
+                                    or baseline
+                                ) if last_event else baseline,
                                 call_banner=(
                                     last_event.banner if last_event else ""
                                 ),
+                                xyz_world=xyz_w,
+                                from_2d_bar=bool(
+                                    getattr(last_event, "from_2d_bar", False)
+                                ) if last_event else False,
                             )
                         )
                         shell.set_call_transport(

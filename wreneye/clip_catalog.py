@@ -17,7 +17,7 @@ OUTCOMES = (
     ("goal", "Point"),
     ("wide", "Wide"),
     ("post", "Off the post"),
-    ("no_cross", "No point"),
+    ("no_cross", "Still in play"),
     ("no_ball", "No ball"),  # motion / bird / false trigger — great for Train negatives
     ("other", "Other"),
 )

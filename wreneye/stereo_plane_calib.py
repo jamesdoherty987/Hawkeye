@@ -2415,6 +2415,23 @@ class BallDetectScheduler:
         return f"yolo={self.last_mode} runs={self.yolo_runs}"
 
 
+def _det_xyxy_center(det) -> tuple[float, float] | None:
+    """Ball centre = yellow-box midpoint (same as paint / trail)."""
+    if det is None:
+        return None
+    try:
+        xyxy = det[3]
+        return (
+            0.5 * (float(xyxy[0]) + float(xyxy[2])),
+            0.5 * (float(xyxy[1]) + float(xyxy[3])),
+        )
+    except (TypeError, ValueError, IndexError):
+        try:
+            return float(det[0]), float(det[1])
+        except (TypeError, ValueError, IndexError):
+            return None
+
+
 def estimate_ball_xyz(
     det_l,
     det_r,
@@ -2424,6 +2441,7 @@ def estimate_ball_xyz(
     pos_r: np.ndarray,
     *,
     face_correct: bool = True,
+    reproj_max_px: float | None = None,
 ) -> np.ndarray | None:
     if det_l is None or det_r is None:
         return None
@@ -2432,17 +2450,21 @@ def estimate_ball_xyz(
             det_l, det_r, pos_l, pos_r, P1, P2,
         )
     else:
-        # Live / decide: YOLO box centre is the ball centre — SW/SE face
-        # nudge is for bar-looking-up calib and systematically biases Z.
-        pt_l = (float(det_l[0]), float(det_l[1]))
-        pt_r = (float(det_r[0]), float(det_r[1]))
+        # Live / decide: yellow-box midpoint — must match painted centre.
+        # det[0]/det[1] can drift from xyxy and kill stereo / Z.
+        pt_l = _det_xyxy_center(det_l)
+        pt_r = _det_xyxy_center(det_r)
+        if pt_l is None or pt_r is None:
+            return None
     xyz = triangulate_3d(P1, P2, pt_l, pt_r)
     if xyz is None:
         return None
-    if reproj_err_px(P1, xyz, pt_l) > REPROJ_MAX_PX:
-        return None
-    if reproj_err_px(P2, xyz, pt_r) > REPROJ_MAX_PX:
-        return None
+    lim = float(REPROJ_MAX_PX if reproj_max_px is None else reproj_max_px)
+    if lim > 0.0:
+        if reproj_err_px(P1, xyz, pt_l) > lim:
+            return None
+        if reproj_err_px(P2, xyz, pt_r) > lim:
+            return None
     return xyz
 
 
@@ -2614,6 +2636,8 @@ class GoalPlaneFrame:
     After Align, the yellow posts/mouth define the physical goal plane.
     Ball XYZ are expressed here so Z=0 is that whole plane (posts + mouth),
     X runs left→right along the mouth, Y is up in the plane.
+
+    baseline_m is always the config/tape mouth width (never from click span).
     """
 
     origin: np.ndarray
@@ -2645,107 +2669,184 @@ def fit_goal_plane_from_clicks(
     pos_l: np.ndarray | None = None,
     pos_r: np.ndarray | None = None,
     baseline_fallback: float = 1.83,
+    max_reproj_px: float = 80.0,
 ) -> tuple[GoalPlaneFrame | None, str]:
     """
     Build a Z=0 frame from Align far/near post stereo marks.
 
-    Triangulates the post clicks with P1/P2, fits a plane through them, and
-    returns a frame where that plane is Z=0 (same plane the overlay draws).
+    - Drop marks with bad reprojection (near-post stereo often blows up;
+      ~50–70px far marks still usable; ~140px near junk is not).
+    - Local X is *scaled* so posts land on ±baseline/2 (config/tape width).
+    - If near 3D is unusable, fall back to far-upright + config mouth width.
     """
     if not clicks.both_posts_ready():
         return None, "Need far+near marks on both cameras"
 
-    pts: list[np.ndarray] = []
+    baseline = float(baseline_fallback) if float(baseline_fallback) > 0.05 else 1.0
+    half = 0.5 * baseline
+
+    def _good_pair(
+        pt_l: tuple[int, int] | tuple[float, float],
+        pt_r: tuple[int, int] | tuple[float, float],
+    ) -> tuple[np.ndarray | None, float]:
+        xyz = triangulate_3d(P1, P2, pt_l, pt_r)
+        if xyz is None:
+            return None, 1e9
+        p = np.asarray(xyz, dtype=np.float64).reshape(3)
+        if not np.all(np.isfinite(p)):
+            return None, 1e9
+        el = reproj_err_px(P1, p, (float(pt_l[0]), float(pt_l[1])))
+        er = reproj_err_px(P2, p, (float(pt_r[0]), float(pt_r[1])))
+        err = 0.5 * (float(el) + float(er))
+        if err > float(max_reproj_px):
+            return None, err
+        return p, err
+
     far_pts: list[np.ndarray] = []
     near_pts: list[np.ndarray] = []
-
-    def _pair(
-        pts_l: list[tuple[int, int]],
-        pts_r: list[tuple[int, int]],
-        bucket: list[np.ndarray],
-    ) -> None:
-        n = min(len(pts_l), len(pts_r), 2)
-        for i in range(n):
-            xyz = triangulate_3d(P1, P2, pts_l[i], pts_r[i])
-            if xyz is None:
+    rejected: list[str] = []
+    for i in range(min(len(clicks.far_l), len(clicks.far_r), 2)):
+        p, err = _good_pair(clicks.far_l[i], clicks.far_r[i])
+        if p is None:
+            rejected.append(f"far{i}@{err:.0f}px")
+        else:
+            far_pts.append(p)
+    for i in range(min(len(clicks.near_l), len(clicks.near_r), 2)):
+        p, err = _good_pair(clicks.near_l[i], clicks.near_r[i])
+        if p is None:
+            rejected.append(f"near{i}@{err:.0f}px")
+            continue
+        # Near marks that triangulate metres away from the far upright are junk
+        if far_pts:
+            far_ref = np.mean(np.stack(far_pts, axis=0), axis=0)
+            if float(np.linalg.norm(p - far_ref)) > max(4.0, 3.0 * baseline):
+                rejected.append(f"near{i}@far")
                 continue
-            p = np.asarray(xyz, dtype=np.float64).reshape(3)
-            if not np.all(np.isfinite(p)):
-                continue
-            pts.append(p)
-            bucket.append(p)
+        near_pts.append(p)
 
-    _pair(clicks.far_l, clicks.far_r, far_pts)
-    _pair(clicks.near_l, clicks.near_r, near_pts)
-    if len(pts) < 3:
-        return None, f"Need ≥3 triangulated post marks (got {len(pts)})"
-    if not far_pts or not near_pts:
-        return None, "Need at least one stereo hit on far and near posts"
-
-    cloud = np.stack(pts, axis=0)
-    centroid = cloud.mean(axis=0)
-    _, _, vt = np.linalg.svd(cloud - centroid, full_matrices=False)
-    normal = vt[-1].astype(np.float64)
-    nlen = float(np.linalg.norm(normal))
-    if nlen < 1e-9:
-        return None, "Post marks are degenerate (no plane)"
-    normal = normal / nlen
-
-    # Cams should sit on the −Z side of the goal plane (behind the wood)
+    cam = None
     if pos_l is not None and pos_r is not None:
         cam = 0.5 * (
             np.asarray(pos_l, dtype=np.float64).reshape(3)
             + np.asarray(pos_r, dtype=np.float64).reshape(3)
         )
-        if float(np.dot(cam - centroid, normal)) > 0.0:
-            normal = -normal
-    else:
-        # Prefer world −Z if poses unknown (matches toml convention)
-        if float(normal[2]) > 0.0:
-            normal = -normal
 
-    far_m = np.mean(np.stack(far_pts, axis=0), axis=0)
-    near_m = np.mean(np.stack(near_pts, axis=0), axis=0)
-    far_m = _project_onto_plane(far_m, centroid, normal)
-    near_m = _project_onto_plane(near_m, centroid, normal)
-    origin = 0.5 * (far_m + near_m)
+    def _orient_z(normal: np.ndarray, origin: np.ndarray) -> np.ndarray:
+        n = normal / max(float(np.linalg.norm(normal)), 1e-12)
+        if cam is not None:
+            if float(np.dot(cam - origin, n)) > 0.0:
+                n = -n
+        elif float(n[2]) > 0.0:
+            n = -n
+        return n
 
-    # X = left → right along the mouth
-    if float(far_m[0]) >= float(near_m[0]):
-        right_m, left_m = far_m, near_m
-    else:
-        right_m, left_m = near_m, far_m
-    x_axis = right_m - left_m
-    span = float(np.linalg.norm(x_axis))
-    if span < 0.05:
-        return None, f"Posts too close in 3D ({span:.3f}m) — cannot set mouth X"
-    x_axis = x_axis / span
-
-    # Z = plane normal with cams on −Z (behind wood); field / entering = +Z
-    z_axis = normal.copy()
-    y_axis = np.cross(z_axis, x_axis)
-    ylen = float(np.linalg.norm(y_axis))
-    if ylen < 1e-9:
-        return None, "Could not build plane up-axis"
-    y_axis = y_axis / ylen
-    x_axis = np.cross(y_axis, z_axis)
-    x_axis = x_axis / max(float(np.linalg.norm(x_axis)), 1e-12)
-
-    axes = np.stack([x_axis, y_axis, z_axis], axis=0)
-    baseline = float(span) if span >= 0.15 else float(baseline_fallback)
-    note = (
-        f"Align plane Z=0 from posts  mouth {baseline:.3f}m  "
-        f"n={len(pts)} marks"
-    )
-    return (
-        GoalPlaneFrame(
+    def _frame_from_axes(
+        origin: np.ndarray,
+        x_unit: np.ndarray,
+        y_unit: np.ndarray,
+        z_unit: np.ndarray,
+        *,
+        x_scale: float,
+        note: str,
+    ) -> GoalPlaneFrame:
+        # Scale X only: posts at ±half in local metres matching config baseline
+        axes = np.stack(
+            [x_unit * float(x_scale), y_unit, z_unit],
+            axis=0,
+        )
+        return GoalPlaneFrame(
             origin=origin.astype(np.float64),
             axes=axes.astype(np.float64),
             baseline_m=baseline,
             note=note,
-        ),
-        note,
+        )
+
+    # ── Preferred: good far + good near → mouth span, then rescale X ──
+    if len(far_pts) >= 1 and len(near_pts) >= 1:
+        pts = far_pts + near_pts
+        cloud = np.stack(pts, axis=0)
+        centroid = cloud.mean(axis=0)
+        _, _, vt = np.linalg.svd(cloud - centroid, full_matrices=False)
+        normal = vt[-1].astype(np.float64)
+        if float(np.linalg.norm(normal)) < 1e-9:
+            return None, "Post marks are degenerate (no plane)"
+        normal = _orient_z(normal, centroid)
+
+        far_m = _project_onto_plane(np.mean(np.stack(far_pts, axis=0), axis=0), centroid, normal)
+        near_m = _project_onto_plane(np.mean(np.stack(near_pts, axis=0), axis=0), centroid, normal)
+        origin = 0.5 * (far_m + near_m)
+
+        if float(far_m[0]) >= float(near_m[0]):
+            right_m, left_m = far_m, near_m
+        else:
+            right_m, left_m = near_m, far_m
+        x_axis = right_m - left_m
+        span = float(np.linalg.norm(x_axis))
+        if span < 0.05:
+            return None, f"Posts too close in 3D ({span:.3f}m) — cannot set mouth X"
+        x_unit = x_axis / span
+        z_unit = normal.copy()
+        y_unit = np.cross(z_unit, x_unit)
+        ylen = float(np.linalg.norm(y_unit))
+        if ylen < 1e-9:
+            return None, "Could not build plane up-axis"
+        y_unit = y_unit / ylen
+        x_unit = np.cross(y_unit, z_unit)
+        x_unit = x_unit / max(float(np.linalg.norm(x_unit)), 1e-12)
+
+        x_scale = baseline / span  # posts → ±half
+        rej = f" drop[{','.join(rejected)}]" if rejected else ""
+        note = (
+            f"Align plane Z=0  mouth {baseline:.3f}m (config)  "
+            f"stereo_span {span:.3f}m → X×{x_scale:.2f}  "
+            f"n={len(pts)}{rej}"
+        )
+        return _frame_from_axes(
+            origin, x_unit, y_unit, z_unit, x_scale=x_scale, note=note,
+        ), note
+
+    # ── Fallback: far upright only (near stereo unusable) ──
+    if len(far_pts) < 1:
+        why = ",".join(rejected) if rejected else "none"
+        return None, f"No usable post stereo (rejected {why})"
+
+    far_m = np.mean(np.stack(far_pts, axis=0), axis=0)
+    if len(far_pts) >= 2:
+        # clicks order: [0]=BOT [1]=TOP
+        y_vec = far_pts[1] - far_pts[0] if len(clicks.far_l) >= 2 else far_pts[-1] - far_pts[0]
+        # Prefer BOT→TOP along stored order when both survived filter
+        if len(far_pts) == 2:
+            y_vec = far_pts[1] - far_pts[0]
+        y_unit = y_vec / max(float(np.linalg.norm(y_vec)), 1e-12)
+    else:
+        y_unit = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+
+    if cam is None:
+        z_guess = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    else:
+        look = far_m - cam
+        z_guess = look - float(np.dot(look, y_unit)) * y_unit
+        if float(np.linalg.norm(z_guess)) < 1e-9:
+            z_guess = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    z_unit = _orient_z(z_guess, far_m)
+    x_unit = np.cross(y_unit, z_unit)
+    if float(np.linalg.norm(x_unit)) < 1e-9:
+        return None, "Far-only plane: could not build mouth X"
+    x_unit = x_unit / float(np.linalg.norm(x_unit))
+    y_unit = np.cross(z_unit, x_unit)
+    y_unit = y_unit / max(float(np.linalg.norm(y_unit)), 1e-12)
+
+    # Place far post at ±half (world X sign); origin = mouth centre
+    far_sign = -1.0 if float(far_m[0]) <= 0.0 else 1.0
+    origin = far_m - far_sign * half * x_unit
+    rej = f" drop[{','.join(rejected)}]" if rejected else ""
+    note = (
+        f"Align plane Z=0  mouth {baseline:.3f}m (config)  "
+        f"far-only (near stereo bad)  X scaled to ±{half:.3f}m{rej}"
     )
+    return _frame_from_axes(
+        origin, x_unit, y_unit, z_unit, x_scale=1.0, note=note,
+    ), note
 
 
 def overlay_snap_to_clicks(

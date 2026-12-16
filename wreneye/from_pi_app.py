@@ -1561,19 +1561,30 @@ def run_from_pi(
                         )
                     n_fr = max(0, len(last_event.frames_l) - 1)
                     fd = last_event.dets[-1] if last_event.dets else None
+                    det_l = getattr(fd, "det_l", None) if fd else None
+                    det_r = getattr(fd, "det_r", None) if fd else None
+
+                    # Green mark only when both cams have a ball box
+                    both = det_l is not None and det_r is not None
+                    cross_fi = getattr(last_event, "crossing_frame_i", None)
+                    near = cross_fi is not None and abs(int(n_fr) - int(cross_fi)) <= 2
+                    show_l = (
+                        getattr(last_event, "crossing_uv_l", None)
+                        if (both and near) else None
+                    )
+                    show_r = (
+                        getattr(last_event, "crossing_uv_r", None)
+                        if (both and near) else None
+                    )
                     ui.paint_triangulation_trail(
                         call_l, getattr(last_event, "frame_uv_l", None), n_fr,
-                        crossing_uv=getattr(last_event, "crossing_uv_l", None),
-                        endpoint_uv=ui._det_center_uv(
-                            getattr(fd, "det_l", None) if fd else None
-                        ),
+                        crossing_uv=show_l,
+                        endpoint_uv=ui._det_center_uv(det_l),
                     )
                     ui.paint_triangulation_trail(
                         call_r, getattr(last_event, "frame_uv_r", None), n_fr,
-                        crossing_uv=getattr(last_event, "crossing_uv_r", None),
-                        endpoint_uv=ui._det_center_uv(
-                            getattr(fd, "det_r", None) if fd else None
-                        ),
+                        crossing_uv=show_r,
+                        endpoint_uv=ui._det_center_uv(det_r),
                     )
                     if fd is not None:
                         ui.paint_ball_det(call_l, fd.det_l)

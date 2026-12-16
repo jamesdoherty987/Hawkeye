@@ -63,7 +63,7 @@ function outcomeLabel(outcome?: string) {
   if (outcome === "goal") return "Point";
   if (outcome === "wide") return "Wide";
   if (outcome === "post") return "Post";
-  if (outcome === "no_cross") return "No point";
+  if (outcome === "no_cross") return "Still in play";
   return "";
 }
 
