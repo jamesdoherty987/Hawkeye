@@ -1,6 +1,6 @@
 # Demo clips
 
-Bundled stereo pairs for offline Hawkeye demos. Each folder is:
+Bundled stereo pairs for offline Wreneye demos. Each folder is:
 
 ```
 samples/demo_<name>/

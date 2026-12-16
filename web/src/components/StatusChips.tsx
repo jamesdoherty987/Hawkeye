@@ -15,34 +15,30 @@ export function StatusChips({
   const replay = state?.phase === "replay";
 
   if (!linkOk) {
-    return (
-      <span className="font-mono text-[11px] uppercase tracking-wide text-amber-warn">
-        {wsStatus}
-      </span>
-    );
+    return <span className="text-[11px] text-amber-warn">Connecting…</span>;
   }
 
-  let modeLabel = "IDLE";
+  let modeLabel = "Ready";
   let modeClass = "text-mist-500";
   if (deciding) {
-    modeLabel = "DECIDING";
+    modeLabel = "Calling";
     modeClass = "text-amber-warn";
   } else if (replay) {
-    modeLabel = "REPLAY";
+    modeLabel = "Replay";
     modeClass = "text-steel-400";
   } else if (aligning) {
-    modeLabel = "ALIGN";
+    modeLabel = "Marking posts";
     modeClass = "text-amber-warn";
   } else if (armed) {
-    modeLabel = "ARMED";
+    modeLabel = "Watching";
     modeClass = "text-pitch-400";
   }
 
   return (
-    <span className="flex items-center gap-2 font-mono text-[11px] tabular-nums tracking-wide">
-      <span className={`font-semibold ${modeClass}`}>{modeLabel}</span>
+    <span className="flex items-center gap-2 text-[11px] tabular-nums">
+      <span className={`font-medium ${modeClass}`}>{modeLabel}</span>
       <span className="text-mist-500">{fps > 0 ? `${fps.toFixed(0)} fps` : "—"}</span>
-      {!state?.aligned ? <span className="text-amber-warn">no plane</span> : null}
+      {!state?.aligned ? <span className="text-amber-warn">Setup needed</span> : null}
     </span>
   );
 }

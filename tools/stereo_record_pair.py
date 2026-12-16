@@ -58,14 +58,14 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from hawkeye.auto_exposure import try_set
-from hawkeye import stereo_config as cfg
+from wreneye.auto_exposure import try_set
+from wreneye import stereo_config as cfg
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = PROJECT_ROOT / "exports" / "stereo" / "pairs"
 VIDEO_CODEC = "mp4v"
-WINDOW = "Hawkeye Dual Record — R record | Q quit"
+WINDOW = "Wreneye Dual Record — R record | Q quit"
 PLACEHOLDER_FPS = 30.0  # rewritten to measured fps on stop
 
 

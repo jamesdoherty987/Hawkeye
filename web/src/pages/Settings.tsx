@@ -12,23 +12,23 @@ type Field = {
 
 const SECTIONS: { title: string; fields: Field[] }[] = [
   {
-    title: "Rig",
+    title: "Cameras & goal",
     fields: [
-      { key: "gaa_goal", label: "GAA goal (6.5 m)", type: "bool", hint: "Locks baseline / behind presets" },
-      { key: "baseline_m", label: "Baseline (m)", type: "number", step: 0.01 },
+      { key: "gaa_goal", label: "GAA goal width", type: "bool", hint: "Use standard 6.5 m goal presets" },
+      { key: "baseline_m", label: "Camera spacing (m)", type: "number", step: 0.01, hint: "Prefer Setup in centimetres" },
       { key: "behind_m", label: "Behind posts (m)", type: "number", step: 0.01 },
-      { key: "h_angle_deg", label: "H angle (°)", type: "number", step: 0.5 },
-      { key: "v_angle_deg", label: "V angle (°)", type: "number", step: 0.5 },
+      { key: "h_angle_deg", label: "Horizontal angle (°)", type: "number", step: 0.5 },
+      { key: "v_angle_deg", label: "Vertical angle (°)", type: "number", step: 0.5 },
       { key: "ball_diameter_m", label: "Ball diameter (m)", type: "number", step: 0.01 },
     ],
   },
   {
-    title: "Pipeline",
+    title: "Detection",
     fields: [
-      { key: "live_imgsz", label: "Live YOLO size", type: "number", step: 32 },
-      { key: "imgsz", label: "Quality YOLO size", type: "number", step: 32 },
-      { key: "yolo_conf", label: "YOLO confidence", type: "number", step: 0.01 },
-      { key: "show_plane", label: "Show plane overlay", type: "bool" },
+      { key: "live_imgsz", label: "Live detect size", type: "number", step: 32 },
+      { key: "imgsz", label: "Quality detect size", type: "number", step: 32 },
+      { key: "yolo_conf", label: "Detect confidence", type: "number", step: 0.01 },
+      { key: "show_plane", label: "Show post lines on video", type: "bool" },
     ],
   },
 ];
@@ -101,7 +101,7 @@ export function SettingsPage({ onToast }: { onToast: (t: Omit<Toast, "id">) => v
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 pb-8">
       {sessionActive ? (
         <div className="rounded-none border border-amber-warn/40 bg-amber-warn/10 px-4 py-3 text-sm text-amber-warn">
-          A live session is active - saved changes take effect on the next Arm / Align.
+          A live session is active — changes apply next time you start watching or re-run Setup.
         </div>
       ) : null}
 
@@ -146,8 +146,8 @@ export function SettingsPage({ onToast }: { onToast: (t: Omit<Toast, "id">) => v
       ))}
 
       <section className="panel p-4">
-        <h2 className="font-display text-lg font-semibold">Network (read-only here)</h2>
-        <p className="text-sm text-mist-300">Edit preview_host in hawkeye.toml for Pi LIVE.</p>
+        <h2 className="font-display text-lg font-semibold">Network</h2>
+        <p className="text-sm text-mist-300">Shown for reference. Edit wreneye.toml to change Pi preview settings.</p>
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
           <div>
             <div className="label">preview_host</div>

@@ -1,0 +1,835 @@
+"""FastAPI + WebSocket bridge for the Wreneye React UI."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import shutil
+import subprocess
+import threading
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from wreneye import clip_catalog, labels_store, train_annot
+from wreneye.charuco_board import (
+    BoardConfig,
+    detect_board,
+    save_board_png,
+    save_side_to_store,
+    solve_intrinsics_charuco,
+)
+from wreneye.demo_clip import list_demos
+from wreneye.event_pipeline import EVENTS_DIR, SAVED_DIR
+from wreneye.lens_calib import MIN_CAPTURES, load_lens_calib
+from wreneye.settings import (
+    CONFIG_UI_KEYS,
+    get_settings,
+    save_config_from_ui,
+    validate_config_updates,
+)
+from wreneye.web_errors import BOARD_NOT_FOUND, AppError, wrap_exception
+from wreneye.web_log import LOG
+from wreneye.web_session import SESSION, EXPORTS
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+WEB_DIST = PROJECT_ROOT / "web" / "dist"
+
+app = FastAPI(title="Wreneye", version="1.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Per-side lens capture buffers (in-memory)
+_lens_caps: dict[str, list] = {"left": [], "right": []}
+_lens_lock = threading.Lock()
+
+
+# —— helpers ——
+def _ok(data: Any = None, **extra: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {"ok": True}
+    if data is not None:
+        out["data"] = data
+    out.update(extra)
+    return out
+
+
+def _safe_under(root: Path, rel: str) -> Path:
+    root = root.resolve()
+    target = (root / rel).resolve()
+    if not str(target).startswith(str(root)):
+        raise HTTPException(status_code=400, detail="Invalid path")
+    return target
+
+
+@app.exception_handler(AppError)
+async def _app_error_handler(_req, exc: AppError):
+    LOG.error(exc.title, code=exc.code, detail=exc.detail, hint=exc.hint)
+    return JSONResponse(status_code=exc.status, content=exc.to_dict())
+
+
+@app.exception_handler(Exception)
+async def _generic_handler(_req, exc: Exception):
+    err, tb = wrap_exception(exc)
+    LOG.error(err.title, code=err.code, detail=err.detail or tb, hint=err.hint)
+    if tb:
+        LOG.error(tb[:2000], code="TRACE")
+    return JSONResponse(status_code=err.status, content=err.to_dict())
+
+
+# —— health / state ——
+@app.get("/api/health")
+def health():
+    return {"ok": True, "service": "wreneye-web"}
+
+
+@app.get("/api/state")
+def get_state():
+    return SESSION.snapshot()
+
+
+@app.get("/api/logs")
+def get_logs(level: str = "all", limit: int = 200):
+    return {"logs": LOG.list(level=level, limit=limit)}
+
+
+@app.post("/api/logs/clear")
+def clear_logs():
+    LOG.clear()
+    return _ok()
+
+
+# —— demos / source ——
+@app.get("/api/demos")
+def demos():
+    items = []
+    for d in list_demos():
+        items.append({
+            "name": d.name,
+            "label": d.label(),
+            "call": d.call,
+            "path": str(d.path),
+        })
+    return {"demos": items}
+
+
+class SourceBody(BaseModel):
+    mode: str
+    demo: str | None = None
+
+
+@app.post("/api/source")
+def set_source(body: SourceBody):
+    state = SESSION.set_source(body.mode, body.demo)
+    return _ok(state)
+
+
+class ActionBody(BaseModel):
+    name: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+@app.post("/api/action")
+def do_action(body: ActionBody):
+    LOG.action(f"Action {body.name}")
+    result = SESSION.action(body.name, body.payload)
+    return _ok(result)
+
+
+# —— frames (HTTP poll fallback) ——
+@app.get("/api/frame/{side}")
+def frame_side(side: str):
+    jl, jr = SESSION.get_jpegs()
+    data = jl if side.lower().startswith("l") else jr
+    if not data:
+        return Response(status_code=204)
+    return Response(content=data, media_type="image/jpeg")
+
+
+# —— settings ——
+@app.get("/api/settings")
+def settings_get():
+    s = get_settings(reload=True)
+    flat = {key: getattr(s, key) for _, key in CONFIG_UI_KEYS}
+    # Extra read-only / editable network fields for the Settings page
+    flat.update({
+        "preview_host": s.preview_host,
+        "preview_port": s.preview_port,
+        "clip_port": s.clip_port,
+        "motion_diff_threshold": s.motion_diff_threshold,
+        "motion_min_blob_area": s.motion_min_blob_area,
+        "plane_cross_m": s.plane_cross_m,
+        "post_margin_m": s.post_margin_m,
+        "yolo_conf": s.yolo_conf,
+        "pre_roll_s": s.pre_roll_s,
+        "lost_s": s.lost_s,
+    })
+    return {
+        "settings": flat,
+        "editable": [k for _, k in CONFIG_UI_KEYS],
+        "session_active": SESSION.source_ready and SESSION.phase not in ("idle",),
+    }
+
+
+class SettingsBody(BaseModel):
+    updates: dict[str, Any]
+
+
+@app.put("/api/settings")
+def settings_put(body: SettingsBody):
+    # Only CONFIG_UI_KEYS go through save_config_from_ui
+    allowed = {k for _, k in CONFIG_UI_KEYS}
+    filtered = {k: v for k, v in body.updates.items() if k in allowed}
+    if not filtered:
+        raise ValueError("No editable fields in update")
+    # Validate first for clear field errors
+    keyed = {}
+    for sec, key in CONFIG_UI_KEYS:
+        if key in filtered:
+            keyed[(sec, key)] = filtered[key]
+    validate_config_updates(keyed)
+    s = save_config_from_ui(filtered)
+    active = SESSION.source_ready and SESSION.phase not in ("idle",)
+    msg = "Saved wreneye.toml"
+    if active:
+        msg += " — takes effect on next Arm / Align"
+        LOG.warn(msg)
+    else:
+        LOG.action(msg)
+    flat = {key: getattr(s, key) for _, key in CONFIG_UI_KEYS}
+    return _ok({"settings": flat, "message": msg, "deferred": active})
+
+
+# —— events / saved / labels ——
+def ensure_browser_mp4(src: Path) -> Path:
+    """
+    Return an H.264/yuv420p MP4 browsers can decode.
+
+    OpenCV writes mp4v (MPEG-4 Part 2) which Chrome/Edge often show as a grey
+    box. Prefer a cached *_web.mp4 built with ffmpeg when available.
+    """
+    if not src.is_file():
+        raise FileNotFoundError(src)
+    if src.suffix.lower() != ".mp4":
+        return src
+    web = src.with_name(f"{src.stem}_web.mp4")
+    try:
+        if web.is_file() and web.stat().st_mtime >= src.stat().st_mtime and web.stat().st_size > 0:
+            return web
+    except OSError:
+        pass
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        LOG.warn(
+            f"ffmpeg missing — serving {src.name} as-is (may not play in browser)",
+            hint="Install ffmpeg for Label playback",
+        )
+        return src
+    tmp = web.with_name(f"{web.stem}.tmp{web.suffix}")
+    try:
+        if tmp.is_file():
+            tmp.unlink()
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-movflags",
+            "+faststart",
+            "-an",
+            str(tmp),
+        ]
+        subprocess.run(cmd, check=True, capture_output=True)
+        tmp.replace(web)
+        LOG.info(f"Browser MP4 ready · {web.name}")
+        return web
+    except Exception as exc:  # noqa: BLE001
+        LOG.warn(f"H.264 convert failed for {src.name}: {exc}")
+        try:
+            if tmp.is_file():
+                tmp.unlink()
+        except OSError:
+            pass
+        return src
+
+
+def _folder_key(lab: dict[str, Any] | None, meta: dict[str, Any] | None = None) -> str:
+    """Virtual folder: unlabeled | goal | wide | post | no_cross | no_ball | other | discard."""
+    key = ""
+    if meta:
+        key = clip_catalog.normalize_outcome(
+            str(meta.get("outcome") or meta.get("truth_label") or "")
+        )
+    if not key and lab and lab.get("label"):
+        key = clip_catalog.normalize_outcome(str(lab.get("label") or ""))
+    if not key:
+        return "unlabeled"
+    if key == "discard":
+        return "discard"
+    if key in ("goal", "wide", "post", "no_cross", "no_ball", "other"):
+        return key
+    return "unlabeled"
+
+
+def _list_events() -> list[dict[str, Any]]:
+    out = []
+    if not EVENTS_DIR.is_dir():
+        return out
+    for p in sorted(EVENTS_DIR.glob("event_*.json"), reverse=True):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        eid = p.stem
+        lab = labels_store.get_label(eid)
+        mp4 = p.with_suffix(".mp4")
+        title = (lab or {}).get("title") or data.get("title") or ""
+        out.append({
+            "id": eid,
+            "kind": "event",
+            "title": title,
+            "call": data.get("call") or data.get("banner", ""),
+            "banner": data.get("banner", ""),
+            "note": (lab or {}).get("note") or data.get("message", ""),
+            "n_frames": data.get("n_frames"),
+            "message": data.get("message", ""),
+            "video": mp4.name if mp4.is_file() else data.get("video"),
+            "has_video": mp4.is_file(),
+            "label": lab,
+            "call_correct": (lab or {}).get("call_correct"),
+            "folder": _folder_key(lab),
+            "mtime": p.stat().st_mtime,
+        })
+    return out
+
+
+def _list_saved() -> list[dict[str, Any]]:
+    out = []
+    if not SAVED_DIR.is_dir():
+        return out
+    for folder in sorted(SAVED_DIR.iterdir(), reverse=True):
+        if not folder.is_dir():
+            continue
+        # Skip junk; require meta or a video
+        meta: dict[str, Any] = {}
+        mp = folder / "meta.json"
+        if mp.is_file():
+            try:
+                meta = json.loads(mp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                meta = {}
+        has_video = (folder / "side_by_side.mp4").is_file()
+        if not meta and not has_video:
+            continue
+        lab = labels_store.get_label(folder.name)
+        cats = clip_catalog.classify_from_meta(meta, lab)
+        title = (
+            meta.get("title")
+            or (lab or {}).get("title")
+            or meta.get("operator_note")
+            or ""
+        )
+        out.append({
+            "id": folder.name,
+            "kind": "saved",
+            "title": title,
+            "call": meta.get("call", ""),
+            "banner": meta.get("banner", ""),
+            "note": meta.get("operator_note", "") or (lab or {}).get("note") or "",
+            "n_frames": meta.get("n_frames"),
+            "has_video": has_video,
+            "has_still": (folder / "still.png").is_file(),
+            "label": lab,
+            "call_correct": (
+                (lab or {}).get("call_correct")
+                if lab and "call_correct" in (lab or {})
+                else meta.get("call_correct")
+            ),
+            "place": cats["place"],
+            "outcome": cats["outcome"],
+            "verdict": cats["verdict"],
+            "folder": _folder_key(lab, meta),
+            "path": str(folder),
+            "mtime": folder.stat().st_mtime,
+        })
+    return out
+
+
+@app.get("/api/events")
+def events_list():
+    return {"events": _list_events(), "progress": labels_store.progress()}
+
+
+@app.get("/api/saved")
+def saved_list():
+    return {"saved": _list_saved(), "progress": labels_store.progress()}
+
+
+@app.get("/api/events/{item_id}/media")
+def event_media(item_id: str):
+    path = _safe_under(EVENTS_DIR, f"{item_id}.mp4")
+    if not path.is_file():
+        raise HTTPException(404, "Video not found")
+    playable = ensure_browser_mp4(path)
+    return FileResponse(playable, media_type="video/mp4", filename=playable.name)
+
+
+@app.get("/api/saved/{item_id}/media")
+def saved_media(item_id: str, which: str = "side_by_side"):
+    folder = _safe_under(SAVED_DIR, item_id)
+    name = {
+        "side_by_side": "side_by_side.mp4",
+        "left": "left.mp4",
+        "right": "right.mp4",
+        "still": "still.png",
+    }.get(which, "side_by_side.mp4")
+    path = folder / name
+    if not path.is_file():
+        raise HTTPException(404, "Media not found")
+    if path.suffix.lower() == ".png":
+        return FileResponse(path, media_type="image/png", filename=path.name)
+    playable = ensure_browser_mp4(path)
+    return FileResponse(playable, media_type="video/mp4", filename=playable.name)
+
+
+class LabelBody(BaseModel):
+    label: str
+    note: str = ""
+    source: str = "event"
+    auto_call: str = ""
+    call_correct: bool | None = None
+    title: str = ""
+
+
+@app.put("/api/events/{item_id}/label")
+@app.put("/api/saved/{item_id}/label")
+def put_label(item_id: str, body: LabelBody):
+    entry = labels_store.set_label(
+        item_id,
+        body.label,
+        note=body.note,
+        source=body.source,
+        auto_call=body.auto_call,
+        call_correct=body.call_correct,
+        title=body.title,
+    )
+    # Keep meta.json in sync for saved runs
+    try:
+        folder = SAVED_DIR / item_id
+        mp = folder / "meta.json"
+        if folder.is_dir() and mp.is_file():
+            data = json.loads(mp.read_text(encoding="utf-8"))
+            data["truth_label"] = entry.get("label")
+            data["call_correct"] = entry.get("call_correct")
+            if body.note:
+                data["operator_note"] = body.note
+            if body.title:
+                data["title"] = body.title
+            mp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+    LOG.action(f"Labeled {item_id} → {entry['label']}")
+    return _ok(entry)
+
+
+class SavedNoteBody(BaseModel):
+    note: str = ""
+    title: str | None = None
+    call_correct: bool | None = None
+    place: str | None = None
+    outcome: str | None = None
+    verdict: str | None = None
+
+
+@app.patch("/api/saved/{item_id}")
+def patch_saved(item_id: str, body: SavedNoteBody):
+    folder = _safe_under(SAVED_DIR, item_id)
+    mp = folder / "meta.json"
+    if not mp.is_file():
+        raise HTTPException(404, "Saved run not found")
+    fields: dict[str, Any] = {}
+    if body.note is not None:
+        fields["note"] = body.note
+    if body.title is not None:
+        fields["title"] = body.title
+    if body.place is not None:
+        fields["place"] = body.place
+    if body.outcome is not None:
+        fields["outcome"] = body.outcome
+    if body.verdict is not None:
+        fields["verdict"] = body.verdict
+    elif body.call_correct is not None or "call_correct" in body.model_fields_set:
+        fields["verdict"] = clip_catalog.normalize_verdict(body.call_correct)
+    data = clip_catalog.apply_categories(folder, **fields)
+    # Keep labels store in sync when outcome set
+    if body.outcome:
+        try:
+            labels_store.set_label(
+                item_id,
+                body.outcome,
+                note=body.note or str(data.get("operator_note") or ""),
+                source="saved",
+                auto_call=str(data.get("call") or ""),
+                call_correct=data.get("call_correct"),
+                title=body.title if body.title is not None else str(data.get("title") or ""),
+            )
+        except ValueError:
+            pass
+    return _ok(data)
+
+
+@app.get("/api/categories")
+def get_categories():
+    return clip_catalog.catalog_public()
+
+
+class PlaceBody(BaseModel):
+    name: str
+
+
+@app.post("/api/categories/places")
+def post_place(body: PlaceBody):
+    try:
+        slug = clip_catalog.add_place(body.name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return _ok({"place": slug, **clip_catalog.catalog_public()})
+
+
+class SyncBody(BaseModel):
+    ids: list[str] | None = None
+
+
+@app.post("/api/labels/sync-manifest")
+def sync_manifest(body: SyncBody):
+    result = labels_store.sync_to_manifest(body.ids)
+    LOG.action(f"Synced {result['synced']} labels → manifest")
+    return _ok(result)
+
+
+@app.get("/api/labels")
+def labels_all():
+    return {"labels": labels_store.all_labels(), "progress": labels_store.progress()}
+
+
+# —— train / frame annotation (ball boxes + negatives) ——
+@app.get("/api/train/videos")
+def train_videos():
+    return {"videos": train_annot.list_videos(), "stats": train_annot.dataset_stats()}
+
+
+def _train_vid(video_id: str) -> str:
+    return train_annot.decode_video_id(video_id)
+
+
+@app.get("/api/train/videos/{video_id}/meta")
+def train_video_meta(video_id: str):
+    try:
+        return train_annot.video_detail(_train_vid(video_id))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/train/videos/{video_id}/frame/{frame_i}")
+def train_frame_image(video_id: str, frame_i: int):
+    vid = _train_vid(video_id)
+    try:
+        frame, info = train_annot.read_frame(vid, frame_i)
+        jpeg = train_annot.encode_jpeg(frame)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except IndexError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, str(exc)) from exc
+    headers = {
+        "X-Frame-Status": info.get("status") or "todo",
+        "X-Frame-Index": str(info.get("frame_i", frame_i)),
+        "Cache-Control": "no-store",
+    }
+    return Response(content=jpeg, media_type="image/jpeg", headers=headers)
+
+
+@app.get("/api/train/videos/{video_id}/strip")
+def train_strip(video_id: str, start: int = 0, count: int = 120):
+    try:
+        return {"frames": train_annot.strip_status(_train_vid(video_id), start, count)}
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/train/videos/{video_id}/overview")
+def train_overview(video_id: str, buckets: int = 180):
+    try:
+        return train_annot.overview(_train_vid(video_id), buckets=buckets)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/train/videos/{video_id}/labels")
+def train_labels_map(video_id: str):
+    try:
+        return train_annot.labels_map(_train_vid(video_id))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+class TrainLabelBody(BaseModel):
+    action: str
+    box: dict[str, float] | None = None
+
+
+@app.post("/api/train/videos/{video_id}/frame/{frame_i}/label")
+def train_label_frame(video_id: str, frame_i: int, body: TrainLabelBody):
+    vid = _train_vid(video_id)
+    try:
+        result = train_annot.label_frame(vid, frame_i, body.action, body.box)
+        nxt = train_annot.next_todo(vid, after=frame_i)
+        LOG.action(f"Train label {vid} f{frame_i} → {result.get('status')}")
+        return _ok({**result, "next_todo": nxt})
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, str(exc)) from exc
+
+
+@app.get("/api/train/videos/{video_id}/next-todo")
+def train_next_todo(video_id: str, after: int = -1):
+    try:
+        return {"frame_i": train_annot.next_todo(_train_vid(video_id), after=after)}
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.post("/api/train/videos/{video_id}/skip-static")
+def train_skip_static(video_id: str):
+    """Mark unlabeled static frames as skip (motion filter)."""
+    vid = _train_vid(video_id)
+    try:
+        result = train_annot.skip_static_frames(vid)
+        LOG.action(
+            f"Train skip-static {vid}: skipped {result.get('skipped')} "
+            f"kept {result.get('kept_todo')}"
+        )
+        return _ok(result)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, str(exc)) from exc
+
+
+@app.get("/api/train/status")
+def train_job_status():
+    return train_annot.train_status()
+
+
+@app.post("/api/train/start")
+def train_job_start():
+    try:
+        return _ok(train_annot.start_train())
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+# —— calibration / board ——
+@app.get("/api/calib/board")
+def board_info():
+    cfg = BoardConfig()
+    png = EXPORTS / "charuco" / "charuco_board.png"
+    return {
+        "config": cfg.to_dict(),
+        "exists": png.is_file(),
+        "path": str(png) if png.is_file() else None,
+        "min_captures": MIN_CAPTURES,
+    }
+
+
+@app.post("/api/calib/board/generate")
+def board_generate():
+    path = save_board_png()
+    LOG.action(f"Generated ChArUco board → {path}")
+    return _ok({"path": str(path), "url": "/api/calib/board/image"})
+
+
+@app.get("/api/calib/board/image")
+def board_image():
+    png = EXPORTS / "charuco" / "charuco_board.png"
+    if not png.is_file():
+        save_board_png(png)
+    return FileResponse(png, media_type="image/png")
+
+
+@app.post("/api/calib/board/detect")
+def board_detect_once(side: str = "left"):
+    frame = SESSION.capture_for_lens(side)
+    det = detect_board(frame, draw=True)
+    if not det.found:
+        raise BOARD_NOT_FOUND
+    overlay_b64 = None
+    if det.overlay_bgr is not None:
+        import cv2
+        ok, buf = cv2.imencode(".jpg", det.overlay_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        if ok:
+            overlay_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+    return _ok({**det.to_dict(), "overlay_jpeg_b64": overlay_b64})
+
+
+@app.post("/api/calib/lens/capture")
+def lens_capture(side: str = "left"):
+    side = "left" if side.lower().startswith("l") else "right"
+    frame = SESSION.capture_for_lens(side)
+    det = detect_board(frame, draw=False)
+    if not det.found:
+        raise BOARD_NOT_FOUND
+    with _lens_lock:
+        _lens_caps[side].append(frame)
+        n = len(_lens_caps[side])
+    LOG.action(f"Lens capture {side}: {n}/{MIN_CAPTURES}")
+    return _ok({"side": side, "count": n, "need": MIN_CAPTURES, "ready": n >= MIN_CAPTURES})
+
+
+@app.get("/api/calib/lens/status")
+def lens_status():
+    store = load_lens_calib()
+    with _lens_lock:
+        counts = {k: len(v) for k, v in _lens_caps.items()}
+    return {
+        "captures": counts,
+        "need": MIN_CAPTURES,
+        "summary": store.summary(),
+        "path": str(store.path) if store.path else None,
+    }
+
+
+@app.post("/api/calib/lens/reset")
+def lens_reset(side: str | None = None):
+    with _lens_lock:
+        if side:
+            key = "left" if side.lower().startswith("l") else "right"
+            _lens_caps[key] = []
+        else:
+            _lens_caps["left"] = []
+            _lens_caps["right"] = []
+    return _ok(lens_status())
+
+
+@app.post("/api/calib/lens/solve")
+def lens_solve(side: str = "left"):
+    side = "left" if side.lower().startswith("l") else "right"
+    with _lens_lock:
+        frames = list(_lens_caps[side])
+    if len(frames) < MIN_CAPTURES:
+        raise ValueError(f"Need ≥{MIN_CAPTURES} captures for {side}, have {len(frames)}")
+    try:
+        intr = solve_intrinsics_charuco(frames, side=side)
+    except RuntimeError as exc:
+        raise ValueError(str(exc)) from exc
+    path = save_side_to_store(intr)
+    LOG.action(f"Lens calib {side} RMS={intr.rms:.3f}px → {path}")
+    return _ok({
+        "side": side,
+        "rms": intr.rms,
+        "path": str(path),
+        "width": intr.image_width,
+        "height": intr.image_height,
+    })
+
+
+# —— WebSocket ——
+@app.websocket("/ws")
+async def ws_endpoint(ws: WebSocket):
+    await ws.accept()
+    queue: asyncio.Queue = asyncio.Queue(maxsize=64)
+    loop = asyncio.get_event_loop()
+
+    def _push(msg: dict) -> None:
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, msg)
+        except Exception:  # noqa: BLE001
+            pass
+
+    unsub_session = SESSION.subscribe(_push)
+    unsub_log = LOG.subscribe(lambda e: _push({"type": "log", **e.to_dict()}))
+
+    await ws.send_json({"type": "state", "state": SESSION.snapshot()})
+    await ws.send_json({"type": "logs", "logs": LOG.list(limit=50)})
+
+    async def sender():
+        while True:
+            msg = await queue.get()
+            if msg.get("type") == "frames":
+                jl, jr = SESSION.get_jpegs()
+                await ws.send_json(
+                    {
+                        "type": "frames",
+                        "ts": msg.get("ts"),
+                        "left_b64": base64.b64encode(jl).decode("ascii") if jl else "",
+                        "right_b64": base64.b64encode(jr).decode("ascii") if jr else "",
+                    }
+                )
+            else:
+                await ws.send_json(msg)
+
+    send_task = asyncio.create_task(sender())
+    try:
+        while True:
+            raw = await ws.receive_text()
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            typ = data.get("type")
+            if typ == "ping":
+                await ws.send_json({"type": "pong"})
+            elif typ == "action":
+                try:
+                    SESSION.action(data.get("name", ""), data.get("payload") or {})
+                except AppError as exc:
+                    await ws.send_json({"type": "error", **exc.to_dict()})
+                except Exception as exc:  # noqa: BLE001
+                    err, _tb = wrap_exception(exc)
+                    await ws.send_json({"type": "error", **err.to_dict()})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        send_task.cancel()
+        unsub_session()
+        unsub_log()
+
+
+# —— static UI ——
+if WEB_DIST.is_dir():
+    app.mount("/", StaticFiles(directory=str(WEB_DIST), html=True), name="ui")

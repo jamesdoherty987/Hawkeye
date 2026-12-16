@@ -45,11 +45,11 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
-from hawkeye.auto_exposure import SoftwareAutoExposure, read_frame, try_set
-from hawkeye.ball_fusion import fuse_ball_detection, fusion_pick_to_tuple
-from hawkeye.ball_kalman import BallKalman
-from hawkeye.ball_physics import BallFlightModel
-from hawkeye.sky_motion import (
+from wreneye.auto_exposure import SoftwareAutoExposure, read_frame, try_set
+from wreneye.ball_fusion import fuse_ball_detection, fusion_pick_to_tuple
+from wreneye.ball_kalman import BallKalman
+from wreneye.ball_physics import BallFlightModel
+from wreneye.sky_motion import (
     MotionResult,
     SkyMotionDetector,
     draw_motion_overlay,
@@ -87,7 +87,7 @@ SHOW_MOTION = False  # debug: faint motion blobs; fused box is always single
 FRAME_WIDTH = 1280
 FRAME_HEIGHT = 720
 CAMERA_INDEX = 1  # match record_video.py / test_detect.py; use --camera-index 0 if needed
-WINDOW_NAME = "Hawkeye Track — Space pause | A/D seek | Q quit"
+WINDOW_NAME = "Wreneye Track — Space pause | A/D seek | Q quit"
 
 
 def camera_backends() -> list[tuple[str, int]]:

@@ -1,4 +1,4 @@
-# Hawkeye
+# Wreneye
 
 Final year project — stereo goal-line system for a football (sliotar later).
 Arducam UC-844 USB cameras + YOLOv8, OpenCV (Mac / Windows / Raspberry Pi).
@@ -8,8 +8,8 @@ Arducam UC-844 USB cameras + YOLOv8, OpenCV (Mac / Windows / Raspberry Pi).
 Use **Python 3.11** (3.14 cannot install the pinned torch build).
 
 ```bash
-git clone https://github.com/jamesdoherty987/Hawkeye.git
-cd Hawkeye
+git clone https://github.com/jamesdoherty987/Wreneye.git
+cd Wreneye
 python3.11 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
@@ -24,7 +24,7 @@ React operator console — Live / Label / Calibrate / Settings, demo switching, 
 ```bash
 # backend (API + WebSocket on :8787)
 pip install -r requirements.txt
-python -m hawkeye.web
+python -m wreneye.web
 
 # frontend (dev — proxies to the API)
 cd web
@@ -33,23 +33,23 @@ npm run dev
 # open http://127.0.0.1:5173
 ```
 
-Production: `cd web && npm run build`, then `python -m hawkeye.web` also serves `web/dist`.
+Production: `cd web && npm run build`, then `python -m wreneye.web` also serves `web/dist`.
 
 **Day-to-day testing:** Live → **Demo** → pick clip → **Play demo** → **Keep replay** or Discard → Next demo.  
 **Match day:** Live → **From Pi** or **Local cams** → Align → Arm → Keep interesting replays → Label tab for ground truth.
 
-The Qt shell (`python hawkeye.py`) remains available as a fallback.
+The Qt shell (`python wreneye.py`) remains available as a fallback.
 
 ## Main app — three ways to run (Qt / CLI)
 
 ### 1) Local live (cams on this machine)
 
 ```bash
-python hawkeye.py              # start screen → auto-finds two cameras
-python hawkeye.py --gaa-goal   # 6.5 m GAA posts, behind 5 cm
-python hawkeye.py --list
-python hawkeye.py --left 2 --right 1
-python hawkeye.py --fast
+python wreneye.py              # start screen → auto-finds two cameras
+python wreneye.py --gaa-goal   # 6.5 m GAA posts, behind 5 cm
+python wreneye.py --list
+python wreneye.py --left 2 --right 1
+python wreneye.py --fast
 ```
 
 Motion → YOLO → decide all happen on this PC.
@@ -62,7 +62,7 @@ python tools/run_demo.py            # first sample (GOAL)
 python tools/run_demo.py goal_2     # second GOAL
 python tools/run_demo.py no_goal    # NO GOAL (alias: no_cross)
 # or any pair:
-python hawkeye.py --video-left exports/stereo/pairs/pair_…_left.mp4 --video-right exports/stereo/pairs/pair_…_right.mp4
+python wreneye.py --video-left exports/stereo/pairs/pair_…_left.mp4 --video-right exports/stereo/pairs/pair_…_right.mp4
 ```
 
 From the Start screen: **Demo clip** (picker). **Home** / Esc returns to Start (Q still quits). See `samples/README.md`.
@@ -76,9 +76,9 @@ The Windows share is an optional fallback (and handy for syncing code).
 |------|----------------|
 | LIVE dual JPEG + arm | TCP `:8765` (HKPV / HKCT) |
 | Clip upload Pi → laptop | TCP `:8767` (HKCL) |
-| Share fallback | `C:\HawkeyeShare\pi_events` ↔ `/mnt/share/pi_events` |
+| Share fallback | `C:\WreneyeShare\pi_events` ↔ `/mnt/share/pi_events` |
 
-Set Pi IP in `hawkeye.toml`: `preview_host = "192.168.137.147"`.  
+Set Pi IP in `wreneye.toml`: `preview_host = "192.168.137.147"`.  
 **Cams:** usually **`--left 0 --right 2`** (odd nodes are often metadata).  
 **Capture:** `1280×800` full FOV (`[lens] capture_width/height` in toml). VGA `640×480` is a center crop — only use it if USB stalls. Re-Align after changing size.
 
@@ -89,7 +89,7 @@ Set Pi IP in `hawkeye.toml`: `preview_host = "192.168.137.147"`.
 #### Every session — Pi (SSH)
 
 ```bash
-cd ~/Hawkeye
+cd ~/Wreneye
 # One command: optional share mount + edge (TCP works even if mount fails)
 bash scripts/pi_session.sh --left 0 --right 2 --preview-fps 15
 ```
@@ -97,24 +97,24 @@ bash scripts/pi_session.sh --left 0 --right 2 --preview-fps 15
 Or step-by-step:
 
 ```bash
-cd ~/Hawkeye
+cd ~/Wreneye
 source .venv/bin/activate
 
 # Optional — share for code sync / clip fallback (after every reboot)
 sudo mkdir -p /mnt/share
-sudo mount -t cifs //192.168.137.1/HawkeyeShare /mnt/share \
-  -o credentials=/etc/hawkeye-smb.cred,uid=$(id -u),gid=$(id -g),file_mode=0666,dir_mode=0777,vers=3.0,sec=ntlmssp
-bash /mnt/share/hawkeye_sync/apply_on_pi.sh   # optional code sync
+sudo mount -t cifs //192.168.137.1/WreneyeShare /mnt/share \
+  -o credentials=/etc/wreneye-smb.cred,uid=$(id -u),gid=$(id -g),file_mode=0666,dir_mode=0777,vers=3.0,sec=ntlmssp
+bash /mnt/share/wreneye_sync/apply_on_pi.sh   # optional code sync
 
-python -m hawkeye.edge --out /mnt/share/pi_events --left 0 --right 2 --preview-fps 15
+python -m wreneye.edge --out /mnt/share/pi_events --left 0 --right 2 --preview-fps 15
 ```
 
 If the cred file is missing (one-time):
 
 ```bash
-printf '%s\n' 'username=hawkeye' 'password=SharePass123!' 'domain=JAMES_LAPTOP' \
-  | sudo tee /etc/hawkeye-smb.cred
-sudo chmod 600 /etc/hawkeye-smb.cred
+printf '%s\n' 'username=wreneye' 'password=SharePass123!' 'domain=JAMES_LAPTOP' \
+  | sudo tee /etc/wreneye-smb.cred
+sudo chmod 600 /etc/wreneye-smb.cred
 ```
 
 If a cam won’t open: `sudo fuser -k /dev/video0 /dev/video2` then retry.  
@@ -123,16 +123,16 @@ Confirm devices: `v4l2-ctl --list-devices` (each Arducam has two nodes; use the 
 #### Every session — Windows (PowerShell)
 
 ```powershell
-cd C:\Users\jkdoh\VSCodeProjects\Hawkeye
+cd C:\Users\jkdoh\VSCodeProjects\Wreneye
 .\.venv\Scripts\Activate.ps1
-python hawkeye.py --from-pi
+python wreneye.py --from-pi
 ```
 
 Laptop dials the Pi LIVE port and listens for clip uploads on `:8767` into `pi_events_dir`.
 
-**Keep laptop + Pi on the same git checkout** (or sync with `scripts/sync_to_pi.ps1`). Call/Align/decide run on the laptop — pull the latest Hawkeye code there. The Pi only needs a re-sync when `hawkeye/edge_capture.py` (or shared config) changes; UI-only laptop changes do not require a Pi reboot.
+**Keep laptop + Pi on the same git checkout** (or sync with `scripts/sync_to_pi.ps1`). Call/Align/decide run on the laptop — pull the latest Wreneye code there. The Pi only needs a re-sync when `wreneye/edge_capture.py` (or shared config) changes; UI-only laptop changes do not require a Pi reboot.
 
-**Per-camera rotate / flip:** In the live UI use **L ⟳** / **R ⟳** (cycles 90° / flip / 270°…). Saves `exports/stereo/cam_orient.json` and `C:\HawkeyeShare\cam_orient.json` so the Pi LIVE stream follows within ~1s. Re-Align after you change orientation.
+**Per-camera rotate / flip:** In the live UI use **L ⟳** / **R ⟳** (cycles 90° / flip / 270°…). Saves `exports/stereo/cam_orient.json` and `C:\WreneyeShare\cam_orient.json` so the Pi LIVE stream follows within ~1s. Re-Align after you change orientation.
 
 #### In the app
 
@@ -144,9 +144,9 @@ Laptop dials the Pi LIVE port and listens for clip uploads on `:8767` into `pi_e
 
 Stop Pi with **Ctrl+C**.
 
-### Config (`hawkeye.toml`)
+### Config (`wreneye.toml`)
 
-Edit **`hawkeye.toml`** for rig geometry (`gaa_goal`, baseline, behind), FOV, YOLO, motion, etc. Alignment snaps save to `exports/stereo/plane.json`. CLI overrides toml.
+Edit **`wreneye.toml`** for rig geometry (`gaa_goal`, baseline, behind), FOV, YOLO, motion, etc. Alignment snaps save to `exports/stereo/plane.json`. CLI overrides toml.
 
 Camera pick order (local live): CLI → last saved pair → first two devices that open.
 
@@ -175,7 +175,7 @@ Align draws the green overlay with a convenience `behind=0` model so the posts d
 ### Local-live Pi-friendly flags (optional)
 
 ```bash
-python hawkeye.py --left 0 --right 2 --imgsz 256 --buffer-scale 0.5
+python wreneye.py --left 0 --right 2 --imgsz 256 --buffer-scale 0.5
 ```
 
 | Flag | Role |
@@ -192,7 +192,7 @@ From-Pi clips land in `pi_events` (TCP inbox / share); keep a replay with **K** 
 
 | Folder | Purpose |
 |--------|---------|
-| `hawkeye/` | Product code — live app, event pipeline, stereo, web API |
+| `wreneye/` | Product code — live app, event pipeline, stereo, web API |
 | `web/` | React UI (Vite + TypeScript + Tailwind) |
 | `tools/` | Technique tests & offline utilities |
 | `training/` | Model training |

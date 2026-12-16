@@ -12,12 +12,16 @@ export function LivePage({
   rightSrc,
   onToast,
   onOpenLabel,
+  onOpenSetup,
+  needsSetup = false,
 }: {
   state: SessionState | null;
   leftSrc: string;
   rightSrc: string;
   onToast: (t: Omit<Toast, "id">) => void;
   onOpenLabel: () => void;
+  onOpenSetup?: () => void;
+  needsSetup?: boolean;
 }) {
   const [demos, setDemos] = useState<DemoItem[]>([]);
   const [busy, setBusy] = useState(false);
@@ -62,21 +66,20 @@ export function LivePage({
     payload: Record<string, unknown> = {},
     opts?: { queue?: boolean },
   ) {
-    // Keys/buttons: one command at a time (prevents Space double-toggle / arrow skips).
-    // Scrubber: allow without lock so dragging stays responsive.
+    // Short debounce so Space doesn't double-fire via focused buttons.
+    // Never wait on the network — a hung lock made keys feel "dead".
     if (!opts?.queue) {
       if (replayCmdLock.current) return;
       replayCmdLock.current = true;
+      window.setTimeout(() => {
+        replayCmdLock.current = false;
+      }, 120);
     }
-    void postAction(name, payload)
-      .catch((e) => {
-        if (e instanceof ApiError) {
-          onToast({ kind: "error", title: e.body.title, detail: e.body.detail, hint: e.body.hint });
-        }
-      })
-      .finally(() => {
-        if (!opts?.queue) replayCmdLock.current = false;
-      });
+    void postAction(name, payload).catch((e) => {
+      if (e instanceof ApiError) {
+        onToast({ kind: "error", title: e.body.title, detail: e.body.detail, hint: e.body.hint });
+      }
+    });
   }
 
   // Replay keys: Space play/pause · ←/→ one frame · Home/End
@@ -84,10 +87,14 @@ export function LivePage({
   // synthetic click from Space (classic double-toggle bug).
   useEffect(() => {
     if (state?.phase !== "replay") return;
-    const isTyping = (t: EventTarget | null) =>
-      t instanceof HTMLInputElement ||
-      t instanceof HTMLTextAreaElement ||
-      t instanceof HTMLSelectElement;
+    const isTyping = (t: EventTarget | null) => {
+      if (t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement) return true;
+      if (t instanceof HTMLInputElement) {
+        // Timeline scrubber is an <input type="range"> — must NOT swallow replay keys
+        return t.type !== "range" && t.type !== "button" && t.type !== "submit";
+      }
+      return false;
+    };
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (isTyping(e.target)) return;
@@ -96,18 +103,21 @@ export function LivePage({
       if (key === " " || key === "Spacebar") {
         e.preventDefault();
         e.stopPropagation();
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
         replayCmd("replay_toggle");
         return;
       }
       if (key === "ArrowLeft") {
         e.preventDefault();
         e.stopPropagation();
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
         replayCmd("replay_step", { delta: -1 });
         return;
       }
       if (key === "ArrowRight") {
         e.preventDefault();
         e.stopPropagation();
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
         replayCmd("replay_step", { delta: 1 });
         return;
       }
@@ -179,23 +189,33 @@ export function LivePage({
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-black">
-      {/* Mode banner — obvious armed / align / idle */}
-      {armed ? (
-        <div className="shrink-0 border-b border-pitch-500 bg-pitch-500/25 px-3 py-1.5 text-center font-mono text-xs font-semibold tracking-widest text-pitch-400">
-          DETECTION ARMED — watching for ball
+      {needsSetup && !inAlign && !inReplay && !armed ? (
+        <div className="flex shrink-0 items-center justify-center gap-3 border-b border-amber-warn/40 bg-amber-warn/15 px-3 py-2 text-sm text-amber-warn">
+          <span>Finish Setup once so calls are accurate.</span>
+          {onOpenSetup ? (
+            <button type="button" className="btn-primary min-h-8 px-3 text-xs" onClick={onOpenSetup}>
+              Open Setup
+            </button>
+          ) : null}
+        </div>
+      ) : armed ? (
+        <div className="shrink-0 border-b border-pitch-500 bg-pitch-500/25 px-3 py-1.5 text-center text-xs font-semibold text-pitch-400">
+          Watching for the ball
         </div>
       ) : inAlign ? (
-        <div className="shrink-0 border-b border-amber-warn bg-amber-warn/20 px-3 py-1.5 text-center font-mono text-xs font-semibold tracking-widest text-amber-warn">
-          ALIGN — click posts
+        <div className="shrink-0 border-b border-amber-warn bg-amber-warn/20 px-3 py-1.5 text-center text-xs font-semibold text-amber-warn">
+          Marking posts
           {state?.align_step?.title ? ` · ${state.align_step.title}` : ""}
         </div>
       ) : deciding ? (
-        <div className="shrink-0 border-b border-amber-warn bg-amber-warn/15 px-3 py-1.5 text-center font-mono text-xs font-semibold tracking-widest text-amber-warn">
-          DECIDING…
+        <div className="shrink-0 border-b border-amber-warn bg-amber-warn/15 px-3 py-1.5 text-center text-xs font-semibold text-amber-warn">
+          Making the call…
         </div>
       ) : !inReplay ? (
-        <div className="shrink-0 border-b border-ink-700 bg-ink-950 px-3 py-1 text-center font-mono text-[11px] tracking-wide text-mist-500">
-          IDLE — not detecting
+        <div className="shrink-0 border-b border-ink-700 bg-ink-950 px-3 py-1 text-center text-[11px] text-mist-500">
+          {mode === "demo"
+            ? "Demo ready — press Run call when you want a call"
+            : "Not watching yet — press Start watching when ready"}
         </div>
       ) : null}
 
@@ -213,7 +233,7 @@ export function LivePage({
                 })
               }
             >
-              {m === "pi" ? "Pi" : m === "local" ? "Cams" : "Demo"}
+              {m === "pi" ? "Pi" : m === "local" ? "My cameras" : "Demo"}
             </TooltipButton>
           ))}
         </div>
@@ -284,19 +304,19 @@ export function LivePage({
               disabled={!ready || busy || switching || deciding || inAlign}
               reason={
                 inAlign
-                  ? "Finish or cancel Align first"
+                  ? "Finish marking posts first"
                   : !ready
-                    ? "Open a source first"
+                    ? "Turn on cameras or pick a demo first"
                     : deciding
                       ? "Still deciding…"
                       : "Busy"
               }
               title={
                 mode === "demo"
-                  ? "Run this demo through detect → open Call replay"
+                  ? "Run this demo and open the call replay"
                   : armed
                     ? "Stop watching for the ball"
-                    : "Arm detection — watch for the ball"
+                    : "Start watching for the ball"
               }
               onClick={() =>
                 run(async () => {
@@ -311,29 +331,38 @@ export function LivePage({
               {deciding
                 ? "Calling…"
                 : armed
-                  ? "Disarm"
+                  ? "Stop"
                   : mode === "demo"
                     ? "Run call"
-                    : "Arm"}
+                    : "Start watching"}
             </TooltipButton>
-            <TooltipButton
-              className={`min-h-7 px-3 text-xs ${
-                inAlign ? "btn-primary" : "btn-secondary"
-              }`}
-              disabled={!ready || busy || switching || armed}
-              reason={armed ? "Disarm first" : "Open a source first"}
-              onClick={() => run(() => postAction(inAlign ? "align_save" : "align_start"))}
-            >
-              {inAlign ? "Save" : "Align"}
-            </TooltipButton>
-            {inAlign ? (
+            {onOpenSetup ? (
               <TooltipButton
                 className="btn-ghost min-h-7 px-2 text-xs"
-                disabled={busy}
-                onClick={() => run(() => postAction("align_reset"))}
+                disabled={busy || switching || armed || deciding}
+                reason={armed ? "Stop watching first" : "Busy"}
+                onClick={onOpenSetup}
               >
-                Reset
+                Setup
               </TooltipButton>
+            ) : null}
+            {inAlign ? (
+              <>
+                <TooltipButton
+                  className="btn-primary min-h-7 px-3 text-xs"
+                  disabled={!ready || busy || switching}
+                  onClick={() => run(() => postAction("align_save"))}
+                >
+                  Save posts
+                </TooltipButton>
+                <TooltipButton
+                  className="btn-ghost min-h-7 px-2 text-xs"
+                  disabled={busy}
+                  onClick={() => run(() => postAction("align_reset"))}
+                >
+                  Start over
+                </TooltipButton>
+              </>
             ) : null}
           </div>
         ) : null}
@@ -346,7 +375,13 @@ export function LivePage({
           label="L"
           src={leftSrc}
           active={inAlign && state?.align_step?.side === "L"}
-          emptyText={switching ? "Opening…" : ready ? "Waiting for frames…" : "Open a source"}
+          emptyText={
+            switching
+              ? "Opening…"
+              : ready
+                ? "Waiting for picture…"
+                : "Choose Demo or My cameras"
+          }
           onClickFrame={
             inAlign
               ? (x, y, viewW, viewH) =>
@@ -361,7 +396,13 @@ export function LivePage({
           label="R"
           src={rightSrc}
           active={inAlign && state?.align_step?.side === "R"}
-          emptyText={switching ? "Opening…" : ready ? "Waiting for frames…" : "Open a source"}
+          emptyText={
+            switching
+              ? "Opening…"
+              : ready
+                ? "Waiting for picture…"
+                : "Choose Demo or My cameras"
+          }
           onClickFrame={
             inAlign
               ? (x, y, viewW, viewH) =>
@@ -492,6 +533,9 @@ export function LivePage({
               name: fields.name,
               title: fields.name,
               label: fields.label,
+              outcome: fields.label,
+              place: fields.place,
+              verdict: fields.verdict,
               call_correct: fields.call_correct,
               note: fields.note,
             })) as { data?: { path?: string; already?: boolean } };
@@ -500,7 +544,7 @@ export function LivePage({
               kind: "success",
               title: res.data?.already ? "Already saved" : "Saved",
               detail: fields.name || res.data?.path,
-              actionLabel: "Open Label",
+              actionLabel: "Open Clips",
               onAction: onOpenLabel,
             });
           });

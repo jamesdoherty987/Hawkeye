@@ -1,4 +1,4 @@
-export type TabId = "live" | "label" | "calibrate" | "settings";
+export type TabId = "live" | "setup" | "label" | "train" | "calibrate" | "settings";
 
 export type AppErrorBody = {
   code: string;
@@ -92,7 +92,10 @@ export type EventItem = {
     title?: string;
   } | null;
   call_correct?: boolean | null;
-  folder?: "unlabeled" | "goal" | "wide" | "post" | "no_cross" | "discard" | string;
+  place?: string;
+  outcome?: string;
+  verdict?: string;
+  folder?: "unlabeled" | "goal" | "wide" | "post" | "no_cross" | "no_ball" | "other" | "discard" | string;
   path?: string;
   mtime: number;
 };

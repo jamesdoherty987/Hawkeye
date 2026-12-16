@@ -17,7 +17,15 @@ const FOLDERS: { id: string; title: string }[] = [
   { id: "wide", title: "Wide" },
   { id: "post", title: "Off the post" },
   { id: "no_cross", title: "No point" },
+  { id: "no_ball", title: "No ball" },
   { id: "discard", title: "Skipped" },
+];
+
+const VERDICT_FILTERS: { id: string; title: string }[] = [
+  { id: "all", title: "Any verdict" },
+  { id: "correct", title: "Correct" },
+  { id: "incorrect", title: "Wrong" },
+  { id: "unsure", title: "Unsure" },
 ];
 
 const LABEL_FPS = 15;
@@ -194,10 +202,14 @@ function ClipTransport({
 
   // Space / arrows — same as Live replay (ignore key-repeat + block keyup click)
   useEffect(() => {
-    const isTyping = (t: EventTarget | null) =>
-      t instanceof HTMLInputElement ||
-      t instanceof HTMLTextAreaElement ||
-      t instanceof HTMLSelectElement;
+    const isTyping = (t: EventTarget | null) => {
+      if (t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement) return true;
+      if (t instanceof HTMLInputElement) {
+        // Range scrubbers must not eat Space / arrows
+        return t.type !== "range" && t.type !== "button" && t.type !== "submit";
+      }
+      return false;
+    };
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (isTyping(e.target)) return;
@@ -205,18 +217,21 @@ function ClipTransport({
       if (e.key === " " || e.key === "Spacebar") {
         e.preventDefault();
         e.stopPropagation();
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
         void togglePlay();
         return;
       }
       if (e.key === "ArrowLeft") {
         e.preventDefault();
         e.stopPropagation();
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
         step(-1);
         return;
       }
       if (e.key === "ArrowRight") {
         e.preventDefault();
         e.stopPropagation();
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
         step(1);
         return;
       }
@@ -368,6 +383,8 @@ function ClipTransport({
 export function LabelPage({ onToast }: { onToast: (t: Omit<Toast, "id">) => void }) {
   const [tab, setTab] = useState<"event" | "saved">("saved");
   const [folder, setFolder] = useState("all");
+  const [placeFilter, setPlaceFilter] = useState("all");
+  const [verdictFilter, setVerdictFilter] = useState("all");
   const [events, setEvents] = useState<EventItem[]>([]);
   const [saved, setSaved] = useState<EventItem[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
@@ -394,19 +411,40 @@ export function LabelPage({ onToast }: { onToast: (t: Omit<Toast, "id">) => void
 
   const library = tab === "event" ? events : saved;
 
+  const places = useMemo(() => {
+    const set = new Set<string>();
+    for (const x of saved) {
+      if (x.place) set.add(x.place);
+    }
+    return ["all", ...Array.from(set).sort()];
+  }, [saved]);
+
   const folderCounts = useMemo(() => {
-    const counts: Record<string, number> = { all: library.length };
+    const base =
+      tab === "saved" && placeFilter !== "all"
+        ? library.filter((x) => (x.place || "uncategorized") === placeFilter)
+        : library;
+    const counts: Record<string, number> = { all: base.length };
     for (const f of FOLDERS) {
       if (f.id === "all") continue;
-      counts[f.id] = library.filter((x) => (x.folder || "unlabeled") === f.id).length;
+      counts[f.id] = base.filter((x) => (x.folder || x.outcome || "unlabeled") === f.id).length;
     }
     return counts;
-  }, [library]);
+  }, [library, placeFilter, tab]);
 
   const list = useMemo(() => {
-    if (folder === "all") return library;
-    return library.filter((x) => (x.folder || "unlabeled") === folder);
-  }, [library, folder]);
+    let rows = library;
+    if (tab === "saved" && placeFilter !== "all") {
+      rows = rows.filter((x) => (x.place || "uncategorized") === placeFilter);
+    }
+    if (folder !== "all") {
+      rows = rows.filter((x) => (x.folder || x.outcome || "unlabeled") === folder);
+    }
+    if (tab === "saved" && verdictFilter !== "all") {
+      rows = rows.filter((x) => (x.verdict || "unsure") === verdictFilter);
+    }
+    return rows;
+  }, [library, folder, placeFilter, verdictFilter, tab]);
 
   const current = list.find((x) => x.id === selected) || list[0] || null;
 
@@ -484,16 +522,27 @@ export function LabelPage({ onToast }: { onToast: (t: Omit<Toast, "id">) => void
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      const map: Record<string, string> = { "1": "goal", "2": "wide", "3": "post", "4": "no_cross" };
+      const map: Record<string, string> = {
+        "1": "goal",
+        "2": "wide",
+        "3": "post",
+        "4": "no_cross",
+        "5": "no_ball",
+      };
       if (map[e.key]) {
         (document.querySelector(`[data-label="${map[e.key]}"]`) as HTMLButtonElement | null)?.click();
         return;
       }
-      if (e.key === "n" || e.key === "N") {
+      if (e.key === "s" || e.key === "S") {
+        e.preventDefault();
+        void applyLabel("discard");
+        return;
+      }
+      if (e.key === "." || e.key === "]") {
         const idx = list.findIndex((x) => x.id === current?.id);
         if (list[idx + 1]) setSelected(list[idx + 1].id);
       }
-      if (e.key === "p" || e.key === "P") {
+      if (e.key === "," || e.key === "[") {
         const idx = list.findIndex((x) => x.id === current?.id);
         if (list[idx - 1]) setSelected(list[idx - 1].id);
       }
@@ -507,8 +556,8 @@ export function LabelPage({ onToast }: { onToast: (t: Omit<Toast, "id">) => void
 
   return (
     <div className="flex flex-col gap-3 pb-10 lg:flex-row lg:items-start">
-      <aside className="panel flex w-full shrink-0 flex-col lg:sticky lg:top-0 lg:max-h-[calc(100vh-4.5rem)] lg:w-[300px]">
-        <div className="flex shrink-0 items-center gap-1 border-b border-ink-700 px-2 py-2">
+      <aside className="panel flex w-full shrink-0 flex-col lg:sticky lg:top-0 lg:max-h-[calc(100vh-4.5rem)] lg:w-[240px]">
+        <div className="flex shrink-0 items-center gap-0.5 border-b border-ink-700 px-1.5 py-1">
           {(
             [
               ["saved", "Kept"],
@@ -517,100 +566,183 @@ export function LabelPage({ onToast }: { onToast: (t: Omit<Toast, "id">) => void
           ).map(([id, title]) => (
             <button
               key={id}
-              className={`h-8 rounded-none px-3 text-xs font-medium ${
+              type="button"
+              className={`flex h-7 items-center gap-1 rounded px-2 text-[11px] font-medium tabular-nums ${
                 tab === id ? "bg-ink-700 text-mist-100" : "text-mist-500 hover:text-mist-100"
               }`}
               onClick={() => {
                 setTab(id);
                 setFolder("all");
+                setPlaceFilter("all");
+                setVerdictFilter("all");
               }}
             >
               {title}
-              <span className="ml-1 opacity-50">
-                {id === "saved" ? saved.length : events.length}
-              </span>
+              <span className="text-mist-500">{id === "saved" ? saved.length : events.length}</span>
             </button>
           ))}
           <button
-            className="ml-auto h-8 rounded-none px-2 text-xs text-mist-500 hover:text-mist-100"
+            type="button"
+            className="ml-auto h-7 px-1.5 text-[10px] text-mist-500 hover:text-mist-100"
             onClick={() => void refresh()}
             title="Refresh"
           >
-            Refresh
+            ↻
           </button>
         </div>
 
-        {/* Folder tree */}
-        <div className="shrink-0 border-b border-ink-700 px-2 py-2">
-          <div className="mb-1 px-1 font-mono text-[10px] uppercase tracking-wider text-mist-500">
-            Folders
-          </div>
-          <div className="flex flex-col gap-0.5">
-            {FOLDERS.map((f) => {
-              const count = folderCounts[f.id] ?? 0;
-              if (f.id !== "all" && f.id !== "unlabeled" && count === 0) return null;
-              return (
+        <div className="shrink-0 space-y-3 bg-ink-900/50 px-2 py-2.5">
+          {tab === "saved" ? (
+            <div>
+              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-mist-500">
+                Place
+              </div>
+              <div className="overflow-hidden rounded border border-ink-700">
+                {places.map((p, i) => {
+                  const count =
+                    p === "all"
+                      ? saved.length
+                      : saved.filter((x) => (x.place || "uncategorized") === p).length;
+                  const label =
+                    p === "all"
+                      ? "All"
+                      : p === "uncategorized"
+                        ? "Uncategorized"
+                        : p.replace(/_/g, " ");
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      className={`flex h-7 w-full items-center justify-between gap-2 px-2.5 text-left text-[12px] ${
+                        i > 0 ? "border-t border-ink-700" : ""
+                      } ${
+                        placeFilter === p
+                          ? "bg-ink-700 text-mist-100"
+                          : "text-mist-400 hover:bg-ink-800 hover:text-mist-100"
+                      }`}
+                      onClick={() => setPlaceFilter(p)}
+                    >
+                      <span className="min-w-0 truncate capitalize">{label}</span>
+                      <span className="shrink-0 tabular-nums text-[11px] text-mist-500">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          <div>
+            <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-mist-500">
+              Outcome
+            </div>
+            <div className="overflow-hidden rounded border border-ink-700">
+              {FOLDERS.filter((f) => {
+                const c = folderCounts[f.id] ?? 0;
+                return f.id === "all" || f.id === "unlabeled" || c > 0;
+              }).map((f, i) => (
                 <button
                   key={f.id}
                   type="button"
-                  className={`flex w-full items-center justify-between rounded-none px-2 py-1.5 text-left text-xs ${
+                  className={`flex h-7 w-full items-center justify-between gap-2 px-2.5 text-left text-[12px] ${
+                    i > 0 ? "border-t border-ink-700" : ""
+                  } ${
                     folder === f.id
                       ? "bg-ink-700 text-mist-100"
                       : "text-mist-400 hover:bg-ink-800 hover:text-mist-100"
                   }`}
                   onClick={() => setFolder(f.id)}
                 >
-                  <span>{f.title}</span>
-                  <span className="font-mono text-[10px] tabular-nums text-mist-500">{count}</span>
+                  <span className="min-w-0 truncate">{f.title}</span>
+                  <span className="shrink-0 tabular-nums text-[11px] text-mist-500">
+                    {folderCounts[f.id] ?? 0}
+                  </span>
                 </button>
-              );
-            })}
+              ))}
+            </div>
           </div>
+
+          {tab === "saved" ? (
+            <div>
+              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-mist-500">
+                Verdict
+              </div>
+              <div className="grid grid-cols-4 overflow-hidden rounded border border-ink-700">
+                {VERDICT_FILTERS.map((v, i) => (
+                  <button
+                    key={v.id}
+                    type="button"
+                    className={`h-7 text-[11px] ${i > 0 ? "border-l border-ink-700" : ""} ${
+                      verdictFilter === v.id
+                        ? "bg-ink-700 text-mist-100"
+                        : "text-mist-500 hover:bg-ink-800 hover:text-mist-100"
+                    }`}
+                    onClick={() => setVerdictFilter(v.id)}
+                  >
+                    {v.id === "all" ? "Any" : v.title}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="flex shrink-0 items-center justify-between border-y border-ink-600 bg-ink-950 px-2.5 py-1.5">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-mist-400">
+            Clips
+          </span>
+          <span className="tabular-nums text-[11px] text-mist-500">{list.length}</span>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto bg-ink-950">
           {list.length === 0 ? (
-            <div className="p-4 text-sm text-mist-500">
+            <div className="p-3 text-[11px] text-mist-500">
               {tab === "saved"
-                ? "No kept clips here — Save a replay on Live."
+                ? "No kept clips — Save a replay on Live."
                 : "No events in this folder."}
             </div>
           ) : (
             list.map((item) => (
               <button
                 key={item.id}
-                className={`flex w-full items-center gap-2 border-b border-ink-800 px-3 py-2.5 text-left hover:bg-ink-800/80 ${
+                type="button"
+                className={`flex w-full items-center gap-2 border-b border-ink-800 px-2.5 py-2 text-left hover:bg-ink-800/80 ${
                   current?.id === item.id ? "bg-ink-800" : ""
                 }`}
                 onClick={() => setSelected(item.id)}
               >
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-sm font-medium">{clipTitle(item)}</div>
-                  <div className="truncate font-mono text-[10px] text-mist-500">
-                    {callTitle(item.banner || item.call)}
-                    {item.call_correct === true
-                      ? " · auto ✓"
-                      : item.call_correct === false
-                        ? " · auto ✗"
-                        : ""}
+                  <div className="truncate text-[12px] font-medium leading-tight">{clipTitle(item)}</div>
+                  <div className="truncate text-[10px] leading-tight text-mist-500">
+                    {item.place && item.place !== "uncategorized"
+                      ? `${item.place.replace(/_/g, " ")} · `
+                      : ""}
+                    {callTitle(item.outcome || item.folder || item.banner || item.call)}
+                    {item.verdict === "correct"
+                      ? " · ✓"
+                      : item.verdict === "incorrect"
+                        ? " · ✗"
+                        : item.call_correct === true
+                          ? " · ✓"
+                          : item.call_correct === false
+                            ? " · ✗"
+                            : ""}
                   </div>
                 </div>
                 {item.label?.label ? (
-                  <span className="chip border-pitch-500/30 text-pitch-400">
-                    {callTitle(item.label.label)}
-                  </span>
+                  <span className="shrink-0 text-[10px] text-pitch-400">{callTitle(item.label.label)}</span>
                 ) : (
-                  <span className="chip text-amber-warn">todo</span>
+                  <span className="shrink-0 text-[10px] text-amber-warn">todo</span>
                 )}
               </button>
             ))
           )}
         </div>
-        <div className="flex shrink-0 items-center justify-between border-t border-ink-700 px-3 py-2 text-[11px] text-mist-500">
-          <span>
-            {progress.labeled}/{progress.total_entries || library.length} labeled
+        <div className="flex shrink-0 items-center justify-between border-t border-ink-700 px-2 py-1 text-[10px] text-mist-500">
+          <span className="tabular-nums">
+            {progress.labeled}/{progress.total_entries || library.length}
           </span>
           <button
+            type="button"
             className="hover:text-mist-100"
             onClick={async () => {
               try {
@@ -623,7 +755,7 @@ export function LabelPage({ onToast }: { onToast: (t: Omit<Toast, "id">) => void
               }
             }}
           >
-            Sync manifest
+            Sync
           </button>
         </div>
       </aside>
@@ -645,7 +777,9 @@ export function LabelPage({ onToast }: { onToast: (t: Omit<Toast, "id">) => void
                 </div>
                 <div className="mt-0.5 font-mono text-[10px] text-mist-500">{current.id}</div>
               </div>
-              <span className="text-[11px] text-mist-500">Space/←→ scrub · 1–4 label · N/P</span>
+              <span className="text-[11px] text-mist-500">
+                Call outcomes · Space/←→ scrub · 1–4 label · S skip · [ ] next clip
+              </span>
             </div>
 
             <div className="mb-1">

@@ -9,10 +9,10 @@
 #
 set -euo pipefail
 
-SHARE_UNC="//192.168.137.1/HawkeyeShare"
+SHARE_UNC="//192.168.137.1/WreneyeShare"
 MOUNT="/mnt/share"
-CRED="/etc/hawkeye-smb.cred"
-HAWKEYE_DIR="${HAWKEYE_DIR:-$HOME/Hawkeye}"
+CRED="/etc/wreneye-smb.cred"
+WRENEYE_DIR="${WRENEYE_DIR:-$HOME/Wreneye}"
 LEFT="${LEFT:-0}"
 RIGHT="${RIGHT:-2}"
 PREVIEW_FPS="${PREVIEW_FPS:-15}"
@@ -29,11 +29,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ ! -d "$HAWKEYE_DIR" ]]; then
-  echo "Missing $HAWKEYE_DIR"
+if [[ ! -d "$WRENEYE_DIR" ]]; then
+  echo "Missing $WRENEYE_DIR"
   exit 1
 fi
-cd "$HAWKEYE_DIR"
+cd "$WRENEYE_DIR"
 
 SHARE_OK=0
 if [[ -f "$CRED" ]]; then
@@ -55,16 +55,16 @@ else
   echo "No $CRED — skipping share mount (TCP-only OK)"
 fi
 
-if [[ "$SHARE_OK" -eq 1 && -f "$MOUNT/hawkeye_sync/apply_on_pi.sh" ]]; then
+if [[ "$SHARE_OK" -eq 1 && -f "$MOUNT/wreneye_sync/apply_on_pi.sh" ]]; then
   echo "Syncing code from laptop share …"
-  bash "$MOUNT/hawkeye_sync/apply_on_pi.sh" || true
+  bash "$MOUNT/wreneye_sync/apply_on_pi.sh" || true
 fi
 
 if [[ -z "$OUT_DIR" ]]; then
   if [[ "$SHARE_OK" -eq 1 ]]; then
     OUT_DIR="$MOUNT/pi_events"
   else
-    OUT_DIR="$HOME/Hawkeye/pi_events_local"
+    OUT_DIR="$HOME/Wreneye/pi_events_local"
   fi
 fi
 
@@ -76,7 +76,7 @@ echo "LIVE + arm  = TCP :8765"
 echo "Clips       = TCP :8767 to laptop (share fallback: $OUT_DIR)"
 echo
 
-exec python -m hawkeye.edge \
+exec python -m wreneye.edge \
   --out "$OUT_DIR" \
   --left "$LEFT" \
   --right "$RIGHT" \

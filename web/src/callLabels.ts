@@ -5,6 +5,8 @@ const TITLES: Record<string, string> = {
   wide: "WIDE",
   post: "OFF THE POST",
   no_cross: "NO POINT",
+  no_ball: "NO BALL",
+  other: "OTHER",
   short: "TOO SHORT",
   busy: "BUSY",
 };
@@ -22,6 +24,7 @@ export function normalizeCall(raw: string | null | undefined): string {
   if (s === "no_goal" || s === "nocross" || s === "none") return "no_cross";
   if (s === "on_post" || s === "onpost") return "post";
   if (s === "point") return "goal";
+  if (s === "noball" || s === "empty" || s === "negative") return "no_ball";
   return s;
 }
 
@@ -45,4 +48,5 @@ export const LABEL_BUTTONS = [
   { id: "wide", key: "2", title: "Wide" },
   { id: "post", key: "3", title: "Off the post" },
   { id: "no_cross", key: "4", title: "No point" },
+  { id: "no_ball", key: "5", title: "No ball" },
 ] as const;

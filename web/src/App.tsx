@@ -7,12 +7,15 @@ import { CalibratePage } from "./pages/Calibrate";
 import { LabelPage } from "./pages/Label";
 import { LivePage } from "./pages/Live";
 import { SettingsPage } from "./pages/Settings";
+import { SetupPage } from "./pages/Setup";
+import { TrainPage } from "./pages/Train";
 import type { LogEntry, SessionState, TabId, Toast } from "./types";
 
 const TABS: { id: TabId; label: string }[] = [
-  { id: "live", label: "Live" },
-  { id: "label", label: "Label" },
-  { id: "calibrate", label: "Calibrate" },
+  { id: "live", label: "Watch" },
+  { id: "setup", label: "Setup" },
+  { id: "label", label: "Clips" },
+  { id: "train", label: "Train" },
   { id: "settings", label: "Settings" },
 ];
 
@@ -29,8 +32,17 @@ function revokeLater(url: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 400);
 }
 
+function setupDoneFlag(): boolean {
+  try {
+    return localStorage.getItem("wreneye_setup_done") === "1";
+  } catch {
+    return false;
+  }
+}
+
 export default function App() {
-  const [tab, setTab] = useState<TabId>("live");
+  const [tab, setTab] = useState<TabId>(() => (setupDoneFlag() ? "live" : "setup"));
+  const [showAdvancedCalib, setShowAdvancedCalib] = useState(false);
   const [state, setState] = useState<SessionState | null>(null);
   const [leftSrc, setLeftSrc] = useState("");
   const [rightSrc, setRightSrc] = useState("");
@@ -92,9 +104,10 @@ export default function App() {
     };
   }, [appendLog, pushToast]);
 
-  // Auto-open first demo once when idle
+  // Auto-open first demo once when idle (Watch only — Setup opens cams itself)
   const autoOpened = useRef(false);
   useEffect(() => {
+    if (tab === "setup") return;
     if (autoOpened.current) return;
     if (!state || state.source_ready || state.switching) return;
     if (state.mode === "demo" && state.phase === "idle") {
@@ -106,9 +119,8 @@ export default function App() {
         }
       });
     }
-  }, [state, pushToast]);
+  }, [state, pushToast, tab]);
 
-  // Global shortcuts on Live (never steal Space — replay owns that)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
@@ -116,28 +128,73 @@ export default function App() {
       if (e.key === " " || e.key === "Spacebar") return;
       if (e.repeat) return;
       const key = e.key.toLowerCase();
-      // Don't Arm/Align while scrubbing a Call
       if (state?.phase === "replay" || state?.phase === "deciding") {
         if (key === "escape") void postAction("close_call").catch(() => undefined);
         return;
       }
       if (key === "d") void postAction(state?.detect_armed ? "disarm" : "arm").catch(() => undefined);
-      if (key === "a") {
-        void postAction(state?.phase === "align" ? "align_save" : "align_start").catch(() => undefined);
-      }
       if (key === "escape") void postAction("close_call").catch(() => undefined);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [tab, state?.detect_armed, state?.phase]);
 
+  const needsSetup = state != null && !state.aligned;
+
   const page = useMemo(() => {
-    if (tab === "label") return <LabelPage onToast={pushToast} />;
-    if (tab === "calibrate")
+    if (showAdvancedCalib) {
       return (
-        <CalibratePage state={state} leftSrc={leftSrc} rightSrc={rightSrc} onToast={pushToast} />
+        <div className="flex flex-col gap-3">
+          <button
+            type="button"
+            className="btn-ghost self-start text-xs"
+            onClick={() => setShowAdvancedCalib(false)}
+          >
+            ← Back to Settings
+          </button>
+          <CalibratePage state={state} leftSrc={leftSrc} rightSrc={rightSrc} onToast={pushToast} />
+        </div>
       );
-    if (tab === "settings") return <SettingsPage onToast={pushToast} />;
+    }
+    if (tab === "setup") {
+      return (
+        <SetupPage
+          state={state}
+          leftSrc={leftSrc}
+          rightSrc={rightSrc}
+          onToast={pushToast}
+          onFinished={() => setTab("live")}
+        />
+      );
+    }
+    if (tab === "label") return <LabelPage onToast={pushToast} />;
+    if (tab === "train") return <TrainPage onToast={pushToast} />;
+    if (tab === "settings") {
+      return (
+        <div className="flex flex-col gap-3">
+          <div className="panel p-3 text-sm text-mist-400">
+            Everyday setup (cameras, centimetres, posts) lives under <strong className="text-mist-200">Setup</strong>.
+            These options are for fine-tuning.
+          </div>
+          <div className="panel flex flex-wrap items-center justify-between gap-2 p-3">
+            <div>
+              <div className="text-sm font-medium">Optional: sharper lenses</div>
+              <div className="text-xs text-mist-500">
+                Print a board and calibrate each camera — only if you want extra accuracy.
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn-secondary min-h-9 text-xs"
+              onClick={() => setShowAdvancedCalib(true)}
+            >
+              Lens calibration…
+            </button>
+          </div>
+          <SettingsPage onToast={pushToast} />
+        </div>
+      );
+    }
     return (
       <LivePage
         state={state}
@@ -145,29 +202,34 @@ export default function App() {
         rightSrc={rightSrc}
         onToast={pushToast}
         onOpenLabel={() => setTab("label")}
+        onOpenSetup={() => setTab("setup")}
+        needsSetup={needsSetup}
       />
     );
-  }, [tab, state, leftSrc, rightSrc, pushToast]);
+  }, [tab, state, leftSrc, rightSrc, pushToast, showAdvancedCalib, needsSetup]);
 
-  const live = tab === "live";
+  const fullBleed = tab === "live" || (tab === "train" && !showAdvancedCalib);
 
   return (
     <div className="flex h-full flex-col">
       <header className="shrink-0 border-b border-ink-700 bg-ink-950">
-        <div className="flex h-10 items-center gap-3 px-3">
+        <div className="flex h-11 items-center gap-2 px-3">
           <div className="font-display text-base font-semibold tracking-tight">
-            Hawk<span className="text-steel-400">eye</span>
+            Wren<span className="text-steel-400">eye</span>
           </div>
           <nav className="flex items-center">
             {TABS.map((t) => (
               <button
                 key={t.id}
-                className={`h-10 border-b-2 px-3 text-sm font-medium transition ${
-                  tab === t.id
+                className={`h-11 border-b-2 px-3 text-sm font-medium transition ${
+                  tab === t.id && !showAdvancedCalib
                     ? "border-steel-500 text-mist-100"
                     : "border-transparent text-mist-500 hover:text-mist-100"
                 }`}
-                onClick={() => setTab(t.id)}
+                onClick={() => {
+                  setShowAdvancedCalib(false);
+                  setTab(t.id);
+                }}
               >
                 {t.label}
               </button>
@@ -186,15 +248,14 @@ export default function App() {
       </header>
 
       {wsStatus !== "open" ? (
-        <div className="shrink-0 border-b border-amber-warn/30 bg-amber-warn/10 px-4 py-1 text-center text-xs text-amber-warn">
-          {wsStatus === "reconnecting" ? "Reconnecting…" : "Connecting…"} - run{" "}
-          <code className="text-mist-100">python -m hawkeye.web</code>
+        <div className="shrink-0 border-b border-amber-warn/30 bg-amber-warn/10 px-4 py-1.5 text-center text-xs text-amber-warn">
+          Connecting… Make sure Wreneye is running on this computer.
         </div>
       ) : null}
 
       <main
         className={`flex min-h-0 w-full flex-1 flex-col ${
-          live
+          fullBleed
             ? "overflow-hidden"
             : "mx-auto max-w-[1400px] overflow-y-auto overflow-x-hidden p-3"
         } ${logOpen ? "pb-[36vh]" : ""}`}

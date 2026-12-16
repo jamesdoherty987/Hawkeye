@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Run Hawkeye on a bundled demo under samples/demo_*/.
+Run Wreneye on a bundled demo under samples/demo_*/.
 
   python tools/run_demo.py                 # first demo (demo_goal)
   python tools/run_demo.py goal_2          # samples/demo_goal_2
@@ -20,12 +20,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from hawkeye.demo_clip import get_demo, list_demos
-from hawkeye.live import main as hawkeye_main
+from wreneye.demo_clip import get_demo, list_demos
+from wreneye.live import main as wreneye_main
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run a bundled Hawkeye demo clip")
+    parser = argparse.ArgumentParser(description="Run a bundled Wreneye demo clip")
     parser.add_argument(
         "name",
         nargs="?",
@@ -58,13 +58,13 @@ def main() -> int:
     print(f"  L = {demo.left}")
     print(f"  R = {demo.right}")
     sys.argv = [
-        str(ROOT / "hawkeye.py"),
+        str(ROOT / "wreneye.py"),
         "--video-left",
         str(demo.left),
         "--video-right",
         str(demo.right),
     ]
-    return int(hawkeye_main() or 0)
+    return int(wreneye_main() or 0)
 
 
 if __name__ == "__main__":

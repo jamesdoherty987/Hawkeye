@@ -1,5 +1,5 @@
-﻿# Hawkeye football dataset (Roboflow YOLOv8 export)
-path: C:\Users\jkdoh\VSCodeProjects\Hawkeye\dataset\football\yolo
+# Wreneye football dataset (Roboflow YOLOv8 export)
+path: .
 train: train/images
 val: train/images
 

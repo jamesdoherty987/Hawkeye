@@ -133,6 +133,188 @@ export async function patchSavedNote(id: string, note: string) {
   );
 }
 
+export type CategoryOutcome = { id: string; title: string };
+
+export async function getCategories() {
+  return parse<{
+    places: string[];
+    outcomes: CategoryOutcome[];
+    verdicts: CategoryOutcome[];
+  }>(await fetch("/api/categories"));
+}
+
+export async function addPlace(name: string) {
+  return parse<{
+    ok: boolean;
+    data?: { place: string; places: string[]; outcomes: CategoryOutcome[] };
+    place?: string;
+    places?: string[];
+  }>(
+    await fetch("/api/categories/places", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    }),
+  );
+}
+
+export async function patchSavedCategories(
+  id: string,
+  fields: {
+    place?: string;
+    outcome?: string;
+    verdict?: string;
+    title?: string;
+    note?: string;
+  },
+) {
+  return parse(
+    await fetch(`/api/saved/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(fields),
+    }),
+  );
+}
+
+export type TrainVideo = {
+  id: string;
+  name: string;
+  file?: string;
+  source?: "folder" | "saved" | "demo" | string;
+  place?: string;
+  outcome?: string;
+  verdict?: string;
+  good_for_negatives?: boolean;
+  n_frames: number;
+  fps: number;
+  width: number;
+  height: number;
+  ball: number;
+  negative: number;
+  skip: number;
+  done: number;
+  todo: number;
+};
+
+export type TrainStats = {
+  train_images: number;
+  with_ball: number;
+  negatives: number;
+  videos: number;
+  model_exists: boolean;
+  model_path: string | null;
+};
+
+export type TrainStripFrame = { i: number; status: string; boxes?: number[][] };
+
+export async function getTrainVideos() {
+  return parse<{ videos: TrainVideo[]; stats: TrainStats }>(await fetch("/api/train/videos"));
+}
+
+/** Path-safe video id (saved/demo use --- instead of /). */
+function trainVidEnc(videoId: string) {
+  return encodeURIComponent(videoId.replace(/\//g, "---"));
+}
+
+export async function getTrainVideoMeta(videoId: string) {
+  return parse<TrainVideo>(await fetch(`/api/train/videos/${trainVidEnc(videoId)}/meta`));
+}
+
+export async function getTrainStrip(videoId: string, start: number, count: number) {
+  return parse<{ frames: TrainStripFrame[] }>(
+    await fetch(`/api/train/videos/${trainVidEnc(videoId)}/strip?start=${start}&count=${count}`),
+  );
+}
+
+export async function getTrainOverview(videoId: string, buckets = 180) {
+  return parse<{ buckets: TrainStripFrame[]; n_frames: number }>(
+    await fetch(`/api/train/videos/${trainVidEnc(videoId)}/overview?buckets=${buckets}`),
+  );
+}
+
+export async function getTrainLabels(videoId: string) {
+  return parse<{
+    n_frames: number;
+    labels: Record<string, string>;
+    boxes: Record<string, number[][]>;
+    counts: { ball: number; negative: number; skip: number; todo: number; done: number };
+  }>(await fetch(`/api/train/videos/${trainVidEnc(videoId)}/labels`));
+}
+
+export async function getTrainNextTodo(videoId: string, after = -1) {
+  return parse<{ frame_i: number | null }>(
+    await fetch(`/api/train/videos/${trainVidEnc(videoId)}/next-todo?after=${after}`),
+  );
+}
+
+export async function postTrainLabel(
+  videoId: string,
+  frameI: number,
+  action: "ball" | "negative" | "skip" | "clear",
+  box?: { x: number; y: number; w: number; h: number } | null,
+) {
+  return parse<{
+    ok: boolean;
+    data: {
+      frame_i: number;
+      status: string;
+      file: string;
+      boxes: number[][];
+      next_todo: number | null;
+    };
+  }>(
+    await fetch(`/api/train/videos/${trainVidEnc(videoId)}/frame/${frameI}/label`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, box: box ?? null }),
+    }),
+  );
+}
+
+/** Skip unlabeled static frames (motion filter) so Train focuses on movers. */
+export async function postTrainSkipStatic(videoId: string) {
+  return parse<{
+    ok: boolean;
+    data: {
+      video_id: string;
+      n_frames: number;
+      skipped: number;
+      kept_todo: number;
+      already_labeled: number;
+      motion_frames: number;
+      next_todo: number | null;
+    };
+  }>(await fetch(`/api/train/videos/${trainVidEnc(videoId)}/skip-static`, { method: "POST" }));
+}
+
+export function trainFrameUrl(videoId: string, frameI: number, bust = 0) {
+  return `/api/train/videos/${trainVidEnc(videoId)}/frame/${frameI}?t=${bust}`;
+}
+
+export async function getTrainStatus() {
+  return parse<{
+    running: boolean;
+    started_at: number | null;
+    log_tail: string[];
+    last: { ok: boolean; code: number; finished_at: number } | null;
+    stats: TrainStats;
+  }>(await fetch("/api/train/status"));
+}
+
+export async function startTrain() {
+  return parse<{
+    ok: boolean;
+    data: {
+      running?: boolean;
+      stats?: TrainStats;
+      sync?: { checked: number; written: number; missing_video: number; errors: string[] };
+      log_tail?: string[];
+      last?: unknown;
+    };
+  }>(await fetch("/api/train/start", { method: "POST" }));
+}
+
 export async function getBoardInfo() {
   return parse<{ config: Record<string, unknown>; exists: boolean; path: string | null; min_captures: number }>(
     await fetch("/api/calib/board"),
