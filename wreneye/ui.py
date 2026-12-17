@@ -107,6 +107,11 @@ def _text_size(s: str, scale: float, thick: int = 1) -> tuple[int, int]:
     return tw, th
 
 
+# YOLO football boxes are often tight on the textured core, not the full disk.
+# Inflate the *painted* box around the same centre (triangulation unchanged).
+BALL_BOX_PAD_SCALE = 1.45
+
+
 def paint_ball_det(
     img: np.ndarray,
     det,
@@ -114,15 +119,30 @@ def paint_ball_det(
     *,
     xyz: tuple[float, float, float] | None = None,
     show_coords: bool = True,
+    box_pad: float = BALL_BOX_PAD_SCALE,
 ) -> None:
     """Draw YOLO ball box + centre (xyxy midpoint — same as trail)."""
     if det is None or img is None:
         return
     try:
-        x1, y1, x2, y2 = map(int, det[3])
-        cx = int(round(0.5 * (float(det[3][0]) + float(det[3][2]))))
-        cy = int(round(0.5 * (float(det[3][1]) + float(det[3][3]))))
-        # Box — crisp yellow outline
+        raw_x1 = float(det[3][0])
+        raw_y1 = float(det[3][1])
+        raw_x2 = float(det[3][2])
+        raw_y2 = float(det[3][3])
+        cx_f = 0.5 * (raw_x1 + raw_x2)
+        cy_f = 0.5 * (raw_y1 + raw_y2)
+        # Pad outward from centre so the outline covers more of the real ball
+        pad = float(box_pad) if float(box_pad) > 1.0 else 1.0
+        hw = 0.5 * (raw_x2 - raw_x1) * pad
+        hh = 0.5 * (raw_y2 - raw_y1) * pad
+        h, w = img.shape[:2]
+        x1 = int(round(max(0.0, cx_f - hw)))
+        y1 = int(round(max(0.0, cy_f - hh)))
+        x2 = int(round(min(float(w - 1), cx_f + hw)))
+        y2 = int(round(min(float(h - 1), cy_f + hh)))
+        cx = int(round(cx_f))
+        cy = int(round(cy_f))
+        # Box — crisp yellow outline (padded)
         cv2.rectangle(img, (x1, y1), (x2, y2), color, 2, cv2.LINE_AA)
         # Centre locked to box midpoint (trail endpoint)
         cv2.drawMarker(

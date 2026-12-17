@@ -106,6 +106,9 @@ PLANE_CROSS_M = 0.05
 POST_MARGIN_M = 0.02          # legacy soft edge (whole-ball helpers)
 # Centre-based Call: post hit band around each upright (± half baseline)
 POST_CENTER_EPS_M = 0.03
+# Football ~22 cm diameter — POINT needs the whole ball inside the posts.
+# Prefer stereo_config.BALL_RADIUS_M (from settings ball_diameter_m) at Call time.
+BALL_RADIUS_M = 0.11
 REPROJ_MAX_PX = 40.0          # reject 3D if it doesn't land on both detections
 CALL_LATCH_S = 1.2
 NEAR_PLANE_Z_M = 1.25         # |Z| below this → YOLO every NEAR_STRIDE frames
@@ -2938,26 +2941,29 @@ def inside_posts(x: float, baseline: float, radius: float = 0.0) -> bool:
     """
     True if the ball is between the posts.
 
-    radius=0 → centre strictly inside (matches live_ball_call GOAL band).
-    radius>0 → whole-ball disk must clear the uprights.
+    radius=0 → centre strictly inside.
+    radius>0 → whole ball must be inside: |X| + radius ≤ half
+    (football: radius=BALL_RADIUS_M ≈ 0.11 m → centre needs |X| ≤ half−0.11).
     """
     half = baseline / 2.0
-    if radius <= 1e-9:
+    r = float(radius)
+    if r <= 1e-9:
         return abs(float(x)) < half - POST_CENTER_EPS_M
-    return abs(float(x)) + radius <= half + POST_MARGIN_M
+    # Outer edge of the ball still short of each upright
+    return abs(float(x)) + r <= half - 1e-6
 
 
 def outside_posts(x: float, baseline: float, radius: float = 0.0) -> bool:
-    """True if clearly outside the posts (centre or whole-ball)."""
+    """True if the whole ball is clear outside the posts."""
     half = baseline / 2.0
-    if radius <= 1e-9:
+    r = float(radius)
+    if r <= 1e-9:
         return abs(float(x)) > half + POST_CENTER_EPS_M
-    return abs(float(x)) - radius >= half + POST_MARGIN_M
+    return abs(float(x)) - r >= half + 1e-6
 
 
 def on_post_line(x: float, baseline: float, radius: float = 0.0) -> bool:
-    """Centre (or disk) lands on an upright at X=±baseline/2."""
-    # Remainder band between inside/outside — avoids float holes at the edges
+    """Ball disk overlaps an upright at X=±baseline/2."""
     return (not inside_posts(x, baseline, radius)) and (
         not outside_posts(x, baseline, radius)
     )
@@ -2967,26 +2973,31 @@ def live_ball_call(
     x: float,
     z: float,
     baseline: float,
-    radius: float = 0.0,
+    radius: float | None = None,
 ) -> str:
     """
-    Call from triangulated ball *centre* at the goal plane.
+    Call at the goal plane. POINT only if the *full ball* is inside the posts.
 
-    At / through the plane (Z ≤ plane_cross), X vs posts decides:
-      goal  — centre strictly between the posts
-      post  — centre on an upright (± POST_CENTER_EPS_M)
-      wide  — centre outside / behind an upright (not a goal)
-
-    Decisive Calls should pass the interpolated Z=0 point's X here.
-    `radius` is ignored for the Call (kept for API compat); use centre only.
+    Default radius = BALL_RADIUS_M (half of config ball_diameter_m, ~0.11 m).
+      goal  — |X| + radius ≤ half  (whole disk inside)
+      post  — disk overlaps an upright
+      wide  — whole disk outside
     """
-    _ = radius
+    if radius is None:
+        try:
+            from wreneye import stereo_config as _cfg
+            r = float(getattr(_cfg, "BALL_RADIUS_M", BALL_RADIUS_M) or BALL_RADIUS_M)
+        except Exception:  # noqa: BLE001
+            r = float(BALL_RADIUS_M)
+    else:
+        r = float(radius)
+    if r < 0.0:
+        r = 0.0
     if z > PLANE_CROSS_M:
-        return "approaching" if inside_posts(x, baseline, 0.0) else "wide_field"
-    # On/through plane — X alone; behind the post laterally is WIDE
-    if inside_posts(x, baseline, 0.0):
+        return "approaching" if inside_posts(x, baseline, r) else "wide_field"
+    if inside_posts(x, baseline, r):
         return "goal"
-    if outside_posts(x, baseline, 0.0):
+    if outside_posts(x, baseline, r):
         return "wide"
     return "post"
 
@@ -3118,7 +3129,7 @@ def paint_ball_pair(
             f"(ignore call)"
         ), "reject"
 
-    raw = live_ball_call(x, z, baseline, 0.0)
+    raw = live_ball_call(x, z, baseline)  # full-ball radius default
     call = update_call_latch(raw, z, now, latch_state)
     color, banner, pulse = call_style(call)
     if banner:
@@ -3131,9 +3142,11 @@ def paint_ball_pair(
         paint_ball_box(disp_r, det_r, COL_BALL, "")
 
     half = baseline / 2.0
-    in_posts = inside_posts(x, baseline, 0.0)
+    r = float(BALL_RADIUS_M)
+    in_posts = inside_posts(x, baseline, r)
+    need = half - r
     line = (
-        f"dbg  X={x:+.2f} centre posts±{half:.2f} "
+        f"dbg  X={x:+.2f} full-ball need |X|≤{need:.2f} (r={r:.2f}) "
         f"{'IN' if in_posts else 'OUT'}  "
         f"Y={y:+.2f}  Z={z:+.2f} ({plane_side_label(z)})  "
         f"reproj {err_l:.0f}/{err_r:.0f}px"

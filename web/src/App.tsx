@@ -231,7 +231,7 @@ export default function App() {
       <header className="shrink-0 border-b border-ink-700 bg-ink-950">
         <div className="flex h-11 items-center gap-2 px-3">
           <div className="font-display text-base font-semibold tracking-tight">
-            Wren<span className="text-steel-400">eye</span>
+            Wren<span className="text-steel-400">Eye</span>
           </div>
           <nav className="flex items-center">
             {TABS.map((t) => (

@@ -50,7 +50,7 @@ BUFFER_SCALE = 0.5
 DEFAULT_IMGSZ = 800  # laptop from-Pi decide; edge Pi does not run YOLO
 MIN_STEREO_FOR_CALL = 2
 # Bump when Call/stereo rules change — shows in decide note so UI isn’t stale
-DECIDE_CODE = "bothbox-xyz-2dcall-v15"
+DECIDE_CODE = "smooth-fullball-v17"
 # Cap YOLO passes on long Pi clips (laptop decide — OK to be slow / thorough)
 MAX_YOLO_PASSES = 240
 # Keep the yellow box on brief YOLO / motion misses (offline Call path)
@@ -656,6 +656,144 @@ def _reject_uv_outliers(
     return out
 
 
+def _smooth_frame_xyz(
+    frame_xyz: list[tuple[float, float, float] | None],
+    *,
+    max_dev_m: float = 0.10,
+) -> list[tuple[float, float, float] | None]:
+    """
+    Strong path cleanup — no sharp random kinks.
+
+    1) Snap points that sit off the neighbour chord (bad stereo hit).
+    2) Kill sharp corners (heading change ≫ gentle curve).
+    3) Multi-pass 5-tap smooth so the trail reads as one continuous flight.
+    4) After plane through, Z must keep sinking (no bounce-up).
+    """
+    n = len(frame_xyz)
+    if n < 3:
+        return list(frame_xyz)
+
+    out: list[tuple[float, float, float] | None] = [
+        None if p is None else (float(p[0]), float(p[1]), float(p[2]))
+        for p in frame_xyz
+    ]
+
+    def _neigh(i: int, arr: list | None = None) -> tuple[
+        tuple[float, float, float] | None,
+        tuple[float, float, float] | None,
+        int | None,
+        int | None,
+    ]:
+        src = arr if arr is not None else out
+        prev = prev_i = None
+        for j in range(i - 1, -1, -1):
+            if src[j] is not None:
+                prev, prev_i = src[j], j
+                break
+        nxt = nxt_i = None
+        for j in range(i + 1, n):
+            if src[j] is not None:
+                nxt, nxt_i = src[j], j
+                break
+        return prev, nxt, prev_i, nxt_i
+
+    def _dist(a, b) -> float:
+        return math.sqrt(
+            (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2
+        )
+
+    # Pass 1: snap chord outliers (tight)
+    for i in range(1, n - 1):
+        p = out[i]
+        if p is None:
+            continue
+        prev, nxt, ia, ib = _neigh(i)
+        if prev is None or nxt is None or ia is None or ib is None:
+            continue
+        span_i = float(ib - ia)
+        if span_i < 1.0:
+            continue
+        t = float(i - ia) / span_i
+        pred = _lerp_xyz(prev, nxt, t)
+        err = _dist(p, pred)
+        neigh_dist = _dist(prev, nxt)
+        lim = max(float(max_dev_m), 0.35 * neigh_dist)
+        if err > lim:
+            out[i] = pred
+
+    # Pass 2: remove sharp turns — replace kink with chord mid
+    known = [i for i, p in enumerate(out) if p is not None]
+    for k in range(1, len(known) - 1):
+        i0, i1, i2 = known[k - 1], known[k], known[k + 1]
+        a, b, c = out[i0], out[i1], out[i2]
+        if a is None or b is None or c is None:
+            continue
+        v0 = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+        v1 = (c[0] - b[0], c[1] - b[1], c[2] - b[2])
+        n0 = math.sqrt(v0[0] ** 2 + v0[1] ** 2 + v0[2] ** 2)
+        n1 = math.sqrt(v1[0] ** 2 + v1[1] ** 2 + v1[2] ** 2)
+        if n0 < 1e-4 or n1 < 1e-4:
+            continue
+        dot = (v0[0] * v1[0] + v0[1] * v1[1] + v0[2] * v1[2]) / (n0 * n1)
+        # cosθ < 0.25 ≈ turn sharper than ~75° — not a real ball flight
+        if dot < 0.25:
+            t = float(i1 - i0) / float(max(i2 - i0, 1))
+            out[i1] = _lerp_xyz(a, c, t)
+
+    # Pass 3: multi-pass weighted smooth (5-tap on known samples)
+    for _ in range(3):
+        sm: list[tuple[float, float, float] | None] = list(out)
+        known = [i for i, p in enumerate(out) if p is not None]
+        for k, i in enumerate(known):
+            if k == 0 or k == len(known) - 1:
+                continue
+            # Collect up to 2 neighbours each side
+            idxs = known[max(0, k - 2): min(len(known), k + 3)]
+            weights = []
+            pts = []
+            for j in idxs:
+                d = abs(j - i)
+                w = 1.0 if d == 0 else (0.55 if d == 1 else 0.25)
+                weights.append(w)
+                pts.append(out[j])
+            wsum = sum(weights)
+            sm[i] = (
+                sum(w * p[0] for w, p in zip(weights, pts)) / wsum,
+                sum(w * p[1] for w, p in zip(weights, pts)) / wsum,
+                sum(w * p[2] for w, p in zip(weights, pts)) / wsum,
+            )
+        out = sm
+
+    # Pass 4: once through the plane, Z must keep sinking
+    known = [i for i, p in enumerate(out) if p is not None]
+    if len(known) >= 3:
+        through_i: int | None = None
+        for a, b in zip(known, known[1:]):
+            za, zb = float(out[a][2]), float(out[b][2])
+            if za > 0.0 and zb <= 0.0:
+                through_i = b
+                break
+        if through_i is not None:
+            for k in range(1, len(known)):
+                i = known[k]
+                if i < through_i:
+                    continue
+                prev = out[known[k - 1]]
+                cur = out[i]
+                if prev is None or cur is None:
+                    continue
+                if float(cur[2]) <= float(prev[2]):
+                    continue
+                if k >= 2 and out[known[k - 2]] is not None:
+                    dz = float(prev[2]) - float(out[known[k - 2]][2])
+                    new_z = float(prev[2]) + min(0.0, dz)
+                else:
+                    new_z = float(prev[2])
+                out[i] = (float(cur[0]), float(cur[1]), float(new_z))
+
+    return out
+
+
 def _fill_uv_gaps(
     uvs: list[tuple[float, float] | None],
 ) -> list[tuple[float, float] | None]:
@@ -1231,17 +1369,20 @@ def _try_2d_bar_cross_call(
 
     fi, label, cuv, x_est, kind = best
     crossing = (float(x_est), 0.0, 0.0)
-    raw = plane.live_ball_call(crossing[0], 0.0, call_baseline, 0.0)
+    ball_r = float(getattr(plane, "BALL_RADIUS_M", 0.11) or 0.11)
+    raw = plane.live_ball_call(crossing[0], 0.0, call_baseline, ball_r)
     ev = _call_to_event(raw)
     if ev is None:
         return None
+    half = 0.5 * float(call_baseline)
+    need = half - ball_r
     return (
         ev,
         crossing,
         cuv if label == "L" else None,
         cuv if label == "R" else None,
         int(fi),
-        f"2D {kind} {label} X={x_est:+.3f} {raw}",
+        f"2D {kind} {label} X={x_est:+.3f} full-ball need |X|≤{need:.3f} {raw}",
     )
 
 
@@ -1299,6 +1440,9 @@ def decide_from_dets(
                 for p in frame_xyz
             ]
 
+    # Outlier snap + smooth so a bad stereo hit doesn't kink the curve / raise Z
+    frame_xyz = _smooth_frame_xyz(frame_xyz)
+
     samples = [(i, p) for i, p in enumerate(frame_xyz) if p is not None]
     n_same = len(samples)
     note = f"{DECIDE_CODE}; both-cam stereo={n_same}/{len(dets)}"
@@ -1345,14 +1489,18 @@ def decide_from_dets(
                 crossing = None
                 cross_i_a = cross_i_b = None
             else:
-                raw = plane.live_ball_call(crossing[0], plane_z, call_baseline, 0.0)
+                ball_r = float(getattr(plane, "BALL_RADIUS_M", 0.11) or 0.11)
+                raw = plane.live_ball_call(
+                    crossing[0], plane_z, call_baseline, ball_r,
+                )
                 ev = _call_to_event(raw)
                 if ev is not None:
                     final = ev
                     half = float(call_baseline) * 0.5
+                    need = half - ball_r
                     note += (
                         f"; {tag} X={crossing[0]:+.3f} "
-                        f"(posts ±{half:.3f}m) {raw}"
+                        f"full-ball need |X|≤{need:.3f}m (r={ball_r:.2f}) {raw}"
                     )
                 else:
                     crossing = None
